@@ -121,7 +121,7 @@ url = "2.5"
 indoc = "2.0"
 insta = "1.49"
 pretty_assertions = "1.4"
-rstest = "0.28"
+rstest = "0.29"
 wiremock = "0.6"
 
 [target.'cfg(unix)'.dependencies]
