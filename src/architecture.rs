@@ -112,6 +112,8 @@ define_architecture! {
     /// Pure-Rust PDF page indexing and lossless vector page slicing (`pdf`).
     Pdf          => [Model] (owns_external: ["lopdf"]) (modules: {
         cmap => [],
+        font => [cmap],
+        text => [font],
     }),
     /// Math-preserving HTML5, JATS/RFCXML/Atom XML, RFC, TeX, and title extractors (`extract`).
     Extract      => [Archive, Model] (owns_external: ["cssparser", "cssparser_color", "scraper", "roxmltree", "pulldown_cmark"]) (modules: {

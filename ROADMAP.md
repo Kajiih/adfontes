@@ -4,7 +4,7 @@ Tracked follow-up directions and enhancements to evaluate after `v0.3.0`. Items 
 
 ## 1. First-Class Text Path for PDFs
 
-- **Shipped (manifest & slicer paths):** Staged companion Markdown (`<slug>.extracted.md` with `## Page N` anchors and `<slug>.pages.md` `L<start>-L<end>` anchors alongside `STAGED_PDF`), on-demand companion `.extracted.md` extraction in `slice_pdf` / `slice-pdf` anchored to original source pages, and reader-aware `TEXT_LAYER:` / `NAVIGATION:` manifest directives flagging scanned, sparse, and unindexed pages.
+- **Shipped (manifest, slicer & positioned text extraction):** Staged companion Markdown (`<slug>.extracted.md` with `## Page N` anchors and `<slug>.pages.md` `L<start>-L<end>` anchors alongside `STAGED_PDF`), on-demand companion `.extracted.md` extraction in `slice_pdf` / `slice-pdf` anchored to original source pages, ISO 32000-1 §9.4 positioned text extraction (`cm`/`Tm`/`Td`/`TJ`/`Tc` with font glyph widths, `/Encoding` `/Differences`, and embedded Type 1 `/FontFile` glyph vectors), and reader-aware `TEXT_LAYER:` / `NAVIGATION:` manifest directives flagging scanned, sparse, and unindexed pages.
 - **Agent skill guidance (remaining)**: Document the text-first + visual-fallback PDF workflow inside the collocated agent skill once Section 3 ships.
 
 ## 2. Large-PDF Support & Structured Size Limits

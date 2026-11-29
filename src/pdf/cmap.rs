@@ -18,7 +18,7 @@ const HEX_DIGITS_PER_UTF16_UNIT: usize = 4;
 const BITS_PER_HEX_NIBBLE: u32 = 4;
 const HEX_ALPHA_OFFSET: u8 = 10;
 
-/// Streaming outcome returned by [`ForwardToUnicodeCMap::decode_bounded`].
+/// Streaming outcome returned by [`ForwardToUnicodeCMap::decode_bounded_with_codes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DecodeOutcome {
     pub(super) input_bytes_consumed: usize,
@@ -51,17 +51,34 @@ impl ForwardToUnicodeCMap {
     }
 
     /// Decodes a PDF string operand into `out`, stopping cleanly once `out.len() > max_out_bytes`.
+    #[cfg(test)]
     pub(super) fn decode_bounded(
         &self,
         bytes: &[u8],
         out: &mut String,
         max_out_bytes: usize,
     ) -> DecodeOutcome {
+        self.decode_bounded_with_codes(bytes, out, max_out_bytes, |_, _| {})
+    }
+
+    /// Decodes a PDF string operand into `out` while invoking `on_code(code, code_len)` for each
+    /// segmented character code so callers can sum glyph advances in the same pass.
+    pub(super) fn decode_bounded_with_codes<F>(
+        &self,
+        bytes: &[u8],
+        out: &mut String,
+        max_out_bytes: usize,
+        mut on_code: F,
+    ) -> DecodeOutcome
+    where
+        F: FnMut(u32, u8),
+    {
         let mut code_len: u8 = 0;
         let mut code: u32 = 0;
 
         for (index, &byte) in bytes.iter().enumerate() {
             if code_len == MAX_CMAP_CODE_BYTES {
+                on_code(code, code_len);
                 self.emit_or_replace(code, code_len, out);
                 code = 0;
                 code_len = 0;
@@ -76,6 +93,7 @@ impl ForwardToUnicodeCMap {
             code_len += 1;
             code = (code << u8::BITS) | u32::from(byte);
             if self.try_emit_matched_code(code, code_len, out) {
+                on_code(code, code_len);
                 code = 0;
                 code_len = 0;
                 if out.len() > max_out_bytes {
@@ -88,6 +106,7 @@ impl ForwardToUnicodeCMap {
         }
 
         if code_len > 0 {
+            on_code(code, code_len);
             self.emit_or_replace(code, code_len, out);
             if out.len() > max_out_bytes {
                 return DecodeOutcome {

@@ -10,40 +10,32 @@
 architecture_component!(Pdf);
 
 mod cmap;
+mod font;
+mod text;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
-use std::rc::Rc;
 
-use lopdf::content::Content;
 use lopdf::{
-    DecompressError, Dictionary, Document, Encoding, Error as LopdfError, LoadOptions, Object,
-    ObjectId, decode_text_string,
+    DecompressError, Dictionary, Document, Error as LopdfError, LoadOptions, Object, ObjectId,
+    decode_text_string,
 };
 
-use self::cmap::ForwardToUnicodeCMap;
+use self::text::{
+    MAX_PDF_PAGE_TEXT_BYTES, PageExtractionOutcome, PdfExtractionBudget, normalize_pdf_page_text,
+};
 use crate::model::{
-    AdfontesError, PageSpan, PdfIndex, PdfOutlineEntry, PdfPageSummary, PdfPageText,
-    truncate_chars, truncate_utf8_bytes,
+    AdfontesError, PageSpan, PdfIndex, PdfOutlineEntry, PdfPageSummary, PdfPageText, truncate_chars,
 };
 
 const PDF_FORMAT_LABEL: &str = "PDF";
 const KEY_FIRST: &[u8] = b"First";
 const KEY_DESTS: &[u8] = b"Dests";
 const KEY_NAMES: &[u8] = b"Names";
-const KEY_TO_UNICODE: &[u8] = b"ToUnicode";
 const PDF_MAGIC: &[u8] = b"%PDF-";
 const PDF_MAGIC_SCAN_WINDOW: usize = 1024;
 const MAX_PDF_LOAD_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PDF_PAGE_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
-const MAX_PDF_CMAP_BYTES: usize = 1024 * 1024;
-const MAX_PDF_PAGE_TEXT_BYTES: usize = 512 * 1024;
-const MAX_PDF_PAGE_RAW_TEXT_BYTES: usize = 2 * 1024 * 1024;
-const MAX_PDF_TEXT_ARRAY_DEPTH: usize = 8;
-const MAX_CMAP_AMPLIFICATION_RATIO: usize = 8;
-const SIMPLE_DECODE_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_PDF_DOCUMENT_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INDEXED_PDF_PAGES: usize = 250;
 const MAX_PARENT_TREE_DEPTH: usize = 64;
@@ -202,7 +194,7 @@ pub fn slice_pdf_bytes(raw_bytes: &[u8], span: PageSpan) -> Result<SlicedPdf, Ad
                 continue;
             };
             materialize_inherited_page_attributes(&mut doc, page_id);
-            let raw_text = extraction_budget.extract_page_text(&doc, page_number, page_id)?;
+            let raw_text = extraction_budget.extract_page_for_slice(&doc, page_number, page_id)?;
             let normalized = normalize_pdf_page_text(&raw_text, MAX_PDF_PAGE_TEXT_BYTES);
             page_texts.push(ExtractedPdfPage::new(page_nz, normalized));
             strip_cross_page_page_keys(&mut doc, page_id);
@@ -266,13 +258,27 @@ fn index_pdf_bytes_with_budget(
     max_indexed_pages: usize,
     max_document_text_bytes: usize,
 ) -> Result<IndexedPdf, AdfontesError> {
+    index_pdf_bytes_with_budgets(
+        bytes,
+        max_indexed_pages,
+        max_document_text_bytes,
+        PdfExtractionBudget::new(),
+    )
+}
+
+fn index_pdf_bytes_with_budgets(
+    bytes: &[u8],
+    max_indexed_pages: usize,
+    max_document_text_bytes: usize,
+    mut extraction_budget: PdfExtractionBudget,
+) -> Result<IndexedPdf, AdfontesError> {
     let mut doc = load_decrypted_pdf(bytes)?;
     let page_ids = doc.get_pages();
     let page_count = u32::try_from(page_ids.len()).unwrap_or(u32::MAX);
     let outlines = extract_outlines(&doc, &page_ids);
 
-    let mut extraction_budget = PdfExtractionBudget::new();
     let mut remaining_text_bytes = max_document_text_bytes;
+    let mut decompression_exhausted = false;
     let mut pages = Vec::with_capacity(page_ids.len());
     let mut page_texts = Vec::with_capacity(page_ids.len().min(max_indexed_pages));
 
@@ -280,12 +286,23 @@ fn index_pdf_bytes_with_budget(
         let Some(page_nz) = NonZeroU32::new(page_number) else {
             continue;
         };
-        if index >= max_indexed_pages || remaining_text_bytes == 0 {
+        if index >= max_indexed_pages || remaining_text_bytes == 0 || decompression_exhausted {
             pages.push(unindexed_page_summary(page_nz));
             continue;
         }
         materialize_inherited_page_attributes(&mut doc, page_id);
-        let raw_text = extraction_budget.extract_page_text(&doc, page_number, page_id)?;
+        let raw_text = match extraction_budget.extract_page_for_index(&doc, page_number, page_id)? {
+            PageExtractionOutcome::Extracted(text) => text,
+            PageExtractionOutcome::PageTooDense => {
+                pages.push(unindexed_page_summary(page_nz));
+                continue;
+            }
+            PageExtractionOutcome::BudgetExhausted => {
+                decompression_exhausted = true;
+                pages.push(unindexed_page_summary(page_nz));
+                continue;
+            }
+        };
         let normalized = normalize_pdf_page_text(&raw_text, MAX_PDF_PAGE_TEXT_BYTES);
         if normalized.len() > remaining_text_bytes {
             remaining_text_bytes = 0;
@@ -402,324 +419,6 @@ impl Drop for PdfLoadBudgetGuard {
         PDF_LOAD_BUDGET_REMAINING.with(|cell| cell.set(MAX_PDF_LOAD_DECOMPRESSED_BYTES));
         PDF_LOAD_SAFETY_TRIPPED.with(|cell| cell.set(false));
     }
-}
-
-struct PdfExtractionBudget {
-    remaining_decompressed: usize,
-    cached_cmaps: BTreeMap<ObjectId, Option<Rc<ForwardToUnicodeCMap>>>,
-}
-
-impl PdfExtractionBudget {
-    const fn new() -> Self {
-        Self {
-            remaining_decompressed: MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES,
-            cached_cmaps: BTreeMap::new(),
-        }
-    }
-
-    fn extract_page_text(
-        &mut self,
-        doc: &Document,
-        page_number: u32,
-        page_id: ObjectId,
-    ) -> Result<String, AdfontesError> {
-        if self.remaining_decompressed == 0 {
-            return Err(AdfontesError::SafetyBlock {
-                reason: format!(
-                    "PDF text extraction exceeded cumulative {MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES}-byte decompression ceiling"
-                ),
-            });
-        }
-
-        let mut fallback_dicts: Vec<(Vec<u8>, Dictionary)> = Vec::new();
-        let mut encodings: BTreeMap<Vec<u8>, PageFontEncoding<'_>> = BTreeMap::new();
-        if let Ok(fonts) = doc.get_page_fonts(page_id) {
-            for (font_name, font) in fonts {
-                let Ok(to_unicode_raw) = font.get(KEY_TO_UNICODE) else {
-                    if let Some(encoding) = parse_lopdf_font_encoding(doc, font, page_number)? {
-                        encodings.insert(font_name, PageFontEncoding::Lopdf(encoding));
-                    }
-                    continue;
-                };
-                if let Some(cmap) = self.load_to_unicode_cmap(doc, to_unicode_raw, page_number)? {
-                    encodings.insert(font_name, PageFontEncoding::ToUnicode(cmap));
-                } else {
-                    let mut stripped = font.clone();
-                    stripped.remove(KEY_TO_UNICODE);
-                    fallback_dicts.push((font_name, stripped));
-                }
-            }
-        }
-
-        let content_limit = self
-            .remaining_decompressed
-            .min(MAX_PDF_PAGE_DECOMPRESSED_BYTES);
-        let content_bytes = match doc.get_page_content_with_limit(page_id, content_limit) {
-            Ok(bytes) => bytes,
-            Err(LopdfError::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
-                return Err(AdfontesError::SafetyBlock {
-                    reason: format!(
-                        "PDF page {page_number} decompressed content exceeded cumulative {MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES}-byte ceiling"
-                    ),
-                });
-            }
-            Err(_) => return Ok(String::new()),
-        };
-
-        if content_bytes.len() > self.remaining_decompressed {
-            return Err(AdfontesError::SafetyBlock {
-                reason: format!(
-                    "PDF page {page_number} decompressed content exceeded cumulative {MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES}-byte ceiling"
-                ),
-            });
-        }
-        self.remaining_decompressed = self
-            .remaining_decompressed
-            .saturating_sub(content_bytes.len());
-
-        for (font_name, stripped) in &fallback_dicts {
-            if let Some(encoding) = parse_lopdf_font_encoding(doc, stripped, page_number)? {
-                encodings.insert(font_name.clone(), PageFontEncoding::Lopdf(encoding));
-            }
-        }
-
-        decode_bounded_page_content(&content_bytes, &encodings, page_number)
-    }
-
-    fn load_to_unicode_cmap(
-        &mut self,
-        doc: &Document,
-        to_unicode_raw: &Object,
-        page_number: u32,
-    ) -> Result<Option<Rc<ForwardToUnicodeCMap>>, AdfontesError> {
-        let Ok((resolved_id, resolved_object)) = doc.dereference(to_unicode_raw) else {
-            return Ok(None);
-        };
-        let Object::Stream(stream) = resolved_object else {
-            return Ok(None);
-        };
-        if let Some(cmap_id) = resolved_id
-            && let Some(cached) = self.cached_cmaps.get(&cmap_id)
-        {
-            return Ok(cached.as_ref().map(Rc::clone));
-        }
-
-        let parsed =
-            parse_to_unicode_stream(stream, page_number, &mut self.remaining_decompressed)?;
-        if let Some(cmap_id) = resolved_id {
-            self.cached_cmaps
-                .insert(cmap_id, parsed.as_ref().map(Rc::clone));
-        }
-        Ok(parsed)
-    }
-}
-
-enum PageFontEncoding<'a> {
-    ToUnicode(Rc<ForwardToUnicodeCMap>),
-    Lopdf(Encoding<'a>),
-}
-
-fn parse_to_unicode_stream(
-    stream: &lopdf::Stream,
-    page_number: u32,
-    remaining_decompressed: &mut usize,
-) -> Result<Option<Rc<ForwardToUnicodeCMap>>, AdfontesError> {
-    let (byte_len, decompressed) = match stream.get_plain_content_with_limit(MAX_PDF_CMAP_BYTES) {
-        Ok(data) => (data.len(), Some(data)),
-        Err(LopdfError::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
-            return Err(AdfontesError::SafetyBlock {
-                reason: format!(
-                    "PDF page {page_number} font ToUnicode CMap exceeded {MAX_PDF_CMAP_BYTES}-byte safety ceiling"
-                ),
-            });
-        }
-        Err(_) => (stream.content.len(), None),
-    };
-    if byte_len > *remaining_decompressed {
-        return Err(AdfontesError::SafetyBlock {
-            reason: format!(
-                "PDF page {page_number} font ToUnicode CMap decompression exceeded cumulative {MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES}-byte ceiling"
-            ),
-        });
-    }
-    *remaining_decompressed = remaining_decompressed.saturating_sub(byte_len);
-
-    let Some(data) = decompressed else {
-        return Ok(None);
-    };
-    Ok(ForwardToUnicodeCMap::parse(&data, page_number)?.map(Rc::new))
-}
-
-fn parse_lopdf_font_encoding<'a>(
-    doc: &'a Document,
-    font: &'a Dictionary,
-    page_number: u32,
-) -> Result<Option<Encoding<'a>>, AdfontesError> {
-    match font.get_font_encoding_with_limit(doc, MAX_PDF_CMAP_BYTES) {
-        Ok(encoding) => Ok(Some(encoding)),
-        Err(LopdfError::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
-            Err(AdfontesError::SafetyBlock {
-                reason: format!(
-                    "PDF page {page_number} font encoding stream exceeded {MAX_PDF_CMAP_BYTES}-byte safety ceiling"
-                ),
-            })
-        }
-        Err(_) => Ok(None),
-    }
-}
-
-fn decode_bounded_page_content(
-    content_bytes: &[u8],
-    encodings: &BTreeMap<Vec<u8>, PageFontEncoding<'_>>,
-    page_number: u32,
-) -> Result<String, AdfontesError> {
-    let mut out = String::new();
-    let mut decoded_input_bytes: usize = 0;
-    let mut current_encoding: Option<&PageFontEncoding<'_>> = None;
-
-    for op_result in Content::decode_iter(content_bytes) {
-        let Ok(operation) = op_result else {
-            break;
-        };
-        match operation.operator.as_ref() {
-            "Tf" => {
-                current_encoding = operation
-                    .operands
-                    .first()
-                    .and_then(|operand| operand.as_name().ok())
-                    .and_then(|font_name| encodings.get(font_name));
-            }
-            "Tj" | "TJ" | "'" | "\"" => {
-                let operator = operation.operator.as_ref();
-                if matches!(operator, "'" | "\"") && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                let operands = if operator == "\"" {
-                    operation
-                        .operands
-                        .get(2)
-                        .map_or(&[][..], std::slice::from_ref)
-                } else {
-                    operation.operands.as_slice()
-                };
-                if let Some(encoding) = current_encoding
-                    && collect_bounded_text(
-                        encoding,
-                        operands,
-                        &mut out,
-                        &mut decoded_input_bytes,
-                        page_number,
-                        0,
-                    )? == CollectStep::Truncated
-                {
-                    break;
-                }
-            }
-            "T*" | "ET" if !out.ends_with('\n') => out.push('\n'),
-            _ => {}
-        }
-    }
-    Ok(out)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CollectStep {
-    Continue,
-    Truncated,
-}
-
-fn collect_bounded_text(
-    encoding: &PageFontEncoding<'_>,
-    operands: &[Object],
-    out: &mut String,
-    decoded_input_bytes: &mut usize,
-    page_number: u32,
-    depth: usize,
-) -> Result<CollectStep, AdfontesError> {
-    for operand in operands {
-        if collect_bounded_operand(
-            encoding,
-            operand,
-            out,
-            decoded_input_bytes,
-            page_number,
-            depth,
-        )? == CollectStep::Truncated
-        {
-            return Ok(CollectStep::Truncated);
-        }
-    }
-    Ok(CollectStep::Continue)
-}
-
-fn collect_bounded_operand(
-    encoding: &PageFontEncoding<'_>,
-    operand: &Object,
-    out: &mut String,
-    decoded_input_bytes: &mut usize,
-    page_number: u32,
-    depth: usize,
-) -> Result<CollectStep, AdfontesError> {
-    match operand {
-        Object::String(bytes, _) => {
-            decode_bounded_string(encoding, bytes, out, decoded_input_bytes, page_number)
-        }
-        Object::Array(items) if depth < MAX_PDF_TEXT_ARRAY_DEPTH => {
-            if collect_bounded_text(
-                encoding,
-                items,
-                out,
-                decoded_input_bytes,
-                page_number,
-                depth + 1,
-            )? == CollectStep::Truncated
-            {
-                return Ok(CollectStep::Truncated);
-            }
-            out.push(' ');
-            Ok(CollectStep::Continue)
-        }
-        Object::Integer(kerning) if *kerning < -100 => {
-            out.push(' ');
-            Ok(CollectStep::Continue)
-        }
-        _ => Ok(CollectStep::Continue),
-    }
-}
-
-fn decode_bounded_string(
-    encoding: &PageFontEncoding<'_>,
-    bytes: &[u8],
-    out: &mut String,
-    decoded_input_bytes: &mut usize,
-    page_number: u32,
-) -> Result<CollectStep, AdfontesError> {
-    match encoding {
-        PageFontEncoding::ToUnicode(cmap) => {
-            let outcome = cmap.decode_bounded(bytes, out, MAX_PDF_PAGE_RAW_TEXT_BYTES);
-            *decoded_input_bytes = decoded_input_bytes.saturating_add(outcome.input_bytes_consumed);
-            if outcome.truncated {
-                if out.len() > decoded_input_bytes.saturating_mul(MAX_CMAP_AMPLIFICATION_RATIO) {
-                    return Err(AdfontesError::SafetyBlock {
-                        reason: format!(
-                            "PDF page {page_number} text decoding amplified output past {MAX_CMAP_AMPLIFICATION_RATIO}x and {MAX_PDF_PAGE_RAW_TEXT_BYTES}-byte ceiling"
-                        ),
-                    });
-                }
-                return Ok(CollectStep::Truncated);
-            }
-        }
-        PageFontEncoding::Lopdf(lopdf_encoding) => {
-            for chunk in bytes.chunks(SIMPLE_DECODE_CHUNK_BYTES) {
-                let _ = lopdf_encoding.write_to_string(chunk, out);
-                *decoded_input_bytes = decoded_input_bytes.saturating_add(chunk.len());
-                if out.len() > MAX_PDF_PAGE_RAW_TEXT_BYTES {
-                    return Ok(CollectStep::Truncated);
-                }
-            }
-        }
-    }
-    Ok(CollectStep::Continue)
 }
 
 fn materialize_inherited_page_attributes(doc: &mut Document, page_id: ObjectId) {
@@ -1003,63 +702,6 @@ const fn unindexed_page_summary(page_number: NonZeroU32) -> PdfPageSummary {
     }
 }
 
-fn normalize_pdf_page_text(raw: &str, max_bytes: usize) -> String {
-    if max_bytes == 0 || raw.is_empty() {
-        return String::new();
-    }
-    let mut expanded = String::with_capacity(raw.len().min(max_bytes));
-    let mut chars = raw.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    let _ = chars.next();
-                }
-                expanded.push('\n');
-            }
-            '\x0c' => expanded.push('\n'),
-            '\u{00AD}' => {}
-            '\u{FB00}' => expanded.push_str("ff"),
-            '\u{FB01}' => expanded.push_str("fi"),
-            '\u{FB02}' => expanded.push_str("fl"),
-            '\u{FB03}' => expanded.push_str("ffi"),
-            '\u{FB04}' => expanded.push_str("ffl"),
-            '\u{FB05}' | '\u{FB06}' => expanded.push_str("st"),
-            '\n' | '\t' => expanded.push(character),
-            other if other.is_control() => {}
-            other => expanded.push(other),
-        }
-    }
-
-    let mut normalized = String::with_capacity(expanded.len().min(max_bytes));
-    let mut consecutive_blanks: usize = 0;
-    for line in expanded.split('\n') {
-        if normalized.len() >= max_bytes {
-            break;
-        }
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() {
-            if normalized.is_empty() {
-                continue;
-            }
-            consecutive_blanks += 1;
-            if consecutive_blanks <= 1 {
-                normalized.push('\n');
-            }
-            continue;
-        }
-        consecutive_blanks = 0;
-        if !normalized.is_empty() {
-            normalized.push('\n');
-        }
-        let remaining = max_bytes.saturating_sub(normalized.len());
-        normalized.push_str(truncate_utf8_bytes(trimmed, remaining));
-    }
-
-    let bounded = truncate_utf8_bytes(&normalized, max_bytes);
-    bounded.trim_end().to_owned()
-}
-
 fn summarize_page_text(page_number: NonZeroU32, text: &str, char_count: usize) -> PdfPageSummary {
     let mut headings = Vec::new();
     let mut preview = String::new();
@@ -1163,6 +805,8 @@ mod tests {
     use lopdf::content::{Content, Operation};
     use lopdf::{Dictionary, Document, Object, Stream, StringFormat};
 
+    use super::font::MAX_PDF_CMAP_BYTES;
+    use super::text::MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES;
     use super::*;
 
     /// Builds a hermetic multi-page PDF whose `/MediaBox` and `/Resources` live ONLY on the
@@ -1477,10 +1121,27 @@ mod tests {
 
     #[test]
     fn blocks_compressed_pdf_page_content_bomb() {
+        let oversized_bomb =
+            build_compressed_space_bomb_pdf(MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES + 4096);
+        let mid_sized_ratio_bomb = build_compressed_space_bomb_pdf(2 * 1024 * 1024);
+
+        let oversized_index_error = index_pdf_bytes(&oversized_bomb).unwrap_err();
+        let mid_index_error = index_pdf_bytes(&mid_sized_ratio_bomb).unwrap_err();
+        let mid_slice_error =
+            slice_pdf_bytes(&mid_sized_ratio_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
+
+        assert!(matches!(
+            oversized_index_error,
+            AdfontesError::SafetyBlock { .. }
+        ));
+        assert!(matches!(mid_index_error, AdfontesError::SafetyBlock { .. }));
+        assert!(matches!(mid_slice_error, AdfontesError::SafetyBlock { .. }));
+    }
+
+    fn build_compressed_space_bomb_pdf(payload_len: usize) -> Vec<u8> {
         let mut doc = Document::with_version("1.5");
         let pages_root = doc.new_object_id();
-        let huge_payload = vec![b' '; MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES + 4096];
-        let mut stream = Stream::new(Dictionary::new(), huge_payload);
+        let mut stream = Stream::new(Dictionary::new(), vec![b' '; payload_len]);
         stream.compress().unwrap();
         let stream_id = doc.add_object(stream);
         let page_id = doc.add_object(Dictionary::from_iter([
@@ -1504,11 +1165,7 @@ mod tests {
 
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
-
-        assert!(matches!(
-            index_pdf_bytes(&bytes).unwrap_err(),
-            AdfontesError::SafetyBlock { .. }
-        ));
+        bytes
     }
 
     pub(super) fn build_cmap_bomb_pdf() -> Vec<u8> {
@@ -2102,6 +1759,142 @@ mod tests {
     }
 
     #[test]
+    fn extracts_real_tj_displacements_td_tm_lines_and_type1_builtin_ligatures() {
+        let bytes = build_type1_positioned_test_pdf();
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        assert_eq!(
+            indexed.page_texts[0].text(),
+            "Bayesian analysis specificity\ncutoff\u{2013}\u{03C0}"
+        );
+    }
+
+    const TYPE1_CMR_TEST_HEADER: &str = indoc::indoc! {r"
+        %!PS-AdobeFont-1.0: CMR10
+        /Encoding 256 array
+        0 1 255 {1 index exch /.notdef put} for
+        dup 11 /ff put
+        dup 12 /fi put
+        dup 25 /pi put
+        dup 45 /hyphen put
+        dup 66 /B put
+        dup 97 /a put
+        dup 99 /c put
+        dup 101 /e put
+        dup 105 /i put
+        dup 108 /l put
+        dup 110 /n put
+        dup 111 /o put
+        dup 112 /p put
+        dup 115 /s put
+        dup 116 /t put
+        dup 117 /u put
+        dup 121 /y put
+        dup 123 /endash put
+        readonly def
+        currentfile eexec
+        0000
+    "};
+
+    fn build_type1_positioned_test_pdf() -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_root = doc.new_object_id();
+        let font_file_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            TYPE1_CMR_TEST_HEADER.as_bytes().to_vec(),
+        ));
+        let descriptor_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"FontDescriptor".to_vec())),
+            ("FontFile", Object::Reference(font_file_id)),
+            ("MissingWidth", Object::Integer(500)),
+        ]));
+        let font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"ABCDEF+CMR10".to_vec())),
+            ("FirstChar", Object::Integer(11)),
+            ("LastChar", Object::Integer(123)),
+            ("Widths", Object::Array(vec![Object::Integer(500); 113])),
+            ("FontDescriptor", Object::Reference(descriptor_id)),
+        ]));
+        let resources = Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter([("F1", Object::Reference(font_id))])),
+        )]);
+        let content = Content {
+            operations: vec![
+                Operation::new(
+                    "cm",
+                    vec![
+                        Object::Real(0.1),
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Real(0.1),
+                        Object::Integer(0),
+                        Object::Integer(0),
+                    ],
+                ),
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), Object::Integer(1)]),
+                Operation::new(
+                    "Tm",
+                    vec![
+                        Object::Integer(100),
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Integer(100),
+                        Object::Integer(720),
+                        Object::Integer(7200),
+                    ],
+                ),
+                Operation::new(
+                    "TJ",
+                    vec![Object::Array(vec![
+                        Object::String(b"Ba".to_vec(), StringFormat::Literal),
+                        Object::Real(-27.5),
+                        Object::String(b"yesian".to_vec(), StringFormat::Literal),
+                        Object::Real(-433.2),
+                        Object::String(b"analysis".to_vec(), StringFormat::Literal),
+                        Object::Real(-433.2),
+                        Object::String(b"speci\x0ccity".to_vec(), StringFormat::Literal),
+                    ])],
+                ),
+                Operation::new("TD", vec![Object::Integer(0), Object::Real(-1.4)]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::String(
+                        b"cuto\x0b\x7b\x19".to_vec(),
+                        StringFormat::Literal,
+                    )],
+                ),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let stream_id = doc.add_object(Stream::new(Dictionary::new(), content.encode().unwrap()));
+        let page_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Page".to_vec())),
+            ("Parent", Object::Reference(pages_root)),
+            ("Contents", Object::Reference(stream_id)),
+            ("Resources", Object::Dictionary(resources)),
+        ]));
+        doc.objects.insert(
+            pages_root,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+                ("Count", Object::Integer(1)),
+            ])),
+        );
+        let catalog_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_root)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
     fn resolves_outline_pages_across_dest_array_goto_action_and_named_dests() {
         let bytes = build_outline_destinations_test_pdf();
         let indexed = index_pdf_bytes(&bytes).unwrap();
@@ -2226,6 +2019,193 @@ mod tests {
             ("Names", Object::Reference(names)),
         ]));
         doc.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn cuts_off_cumulative_indexing_decompression_gracefully_without_aborting() {
+        let pdf_bytes = build_inherited_multipage_pdf(&[
+            "Page 1 body text for indexing",
+            "Page 2 body text for indexing",
+            "Page 3 body text for indexing",
+        ]);
+        // Budget enough for ~1 page content stream (~75 B) so page 1 indexes and pages 2..3 cut off.
+        let indexed = index_pdf_bytes_with_budgets(
+            &pdf_bytes,
+            MAX_INDEXED_PDF_PAGES,
+            MAX_PDF_DOCUMENT_TEXT_BYTES,
+            PdfExtractionBudget::with_total_limit(110),
+        )
+        .unwrap();
+
+        assert_eq!(indexed.index.page_count, 3);
+        assert_eq!(indexed.page_texts.len(), 1);
+        assert_eq!(indexed.page_texts[0].page_number().get(), 1);
+        assert_eq!(
+            indexed.index.pages[1..],
+            [
+                PdfPageSummary {
+                    page_number: NonZeroU32::new(2).unwrap(),
+                    text: PdfPageText::Unindexed,
+                },
+                PdfPageSummary {
+                    page_number: NonZeroU32::new(3).unwrap(),
+                    text: PdfPageText::Unindexed,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_positive_char_spacing_quartz_tj_word_boundaries() {
+        let mut doc = Document::with_version("1.5");
+        let pages_root = doc.new_object_id();
+        let font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+            ("FirstChar", Object::Integer(32)),
+            ("LastChar", Object::Integer(122)),
+            ("Widths", Object::Array(vec![Object::Integer(500); 91])),
+        ]));
+        let resources_id = doc.add_object(Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter([("F1", Object::Reference(font_id))])),
+        )]));
+        // Quartz PDFWriter pattern: sets `0.2672 Tc` so adjacent glyphs in one string or small
+        // `TJ` values form word spaces, while `+262..+272` in `TJ` cancels `Tc` inside words.
+        let content = concat!(
+            "BT 0.2672 Tc 9 0 0 9 72 700 Tm /F1 1 Tf ",
+            "[(p) 268 (o) 268 (s) 268 (t) 268 (e) 268 (r) 268 (i) 268 (o) 268 ",
+            "(rd) 262 (i) 271 (s) 271 (t) 265 (r) 268 (i) 271 (b) 262 (u) 262 (t) 265 (i) 271 (o) 272 (n) ",
+            "8 (o) 272 (f) 6 (d) 268 (a) 268 (t) 268 (a)] TJ 0 Tc ET",
+        );
+        let stream_id = doc.add_object(Stream::new(Dictionary::new(), content.as_bytes().to_vec()));
+        let page_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Page".to_vec())),
+            ("Parent", Object::Reference(pages_root)),
+            ("Resources", Object::Reference(resources_id)),
+            ("Contents", Object::Reference(stream_id)),
+        ]));
+        doc.objects.insert(
+            pages_root,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+                ("Count", Object::Integer(1)),
+            ])),
+        );
+        let catalog = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_root)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog));
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        assert_eq!(
+            indexed.page_texts[0].text(),
+            "posterior distribution of data"
+        );
+    }
+
+    #[test]
+    fn skips_single_legitimate_dense_vector_page_and_continues_indexing() {
+        let bytes = build_dense_middle_page_pdf();
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        let indexed_pages: Vec<(u32, &str)> = indexed
+            .page_texts
+            .iter()
+            .map(|page| (page.page_number().get(), page.text()))
+            .collect();
+        assert_eq!(
+            indexed_pages,
+            vec![
+                (1, "Page 1 prose before dense figure"),
+                (3, "Page 3 prose after dense figure"),
+            ]
+        );
+        assert_eq!(
+            indexed.index.pages[1],
+            PdfPageSummary {
+                page_number: NonZeroU32::new(2).unwrap(),
+                text: PdfPageText::Unindexed,
+            }
+        );
+    }
+
+    #[test]
+    fn slice_pdf_preserves_legitimate_dense_vector_page() {
+        let bytes = build_dense_middle_page_pdf();
+        let sliced = slice_pdf_bytes(&bytes, PageSpan::new(1, 3).unwrap()).unwrap();
+        let slice_texts: Vec<&str> = sliced
+            .page_texts
+            .iter()
+            .map(ExtractedPdfPage::text)
+            .collect();
+        assert_eq!(
+            slice_texts,
+            vec![
+                "Page 1 prose before dense figure",
+                "",
+                "Page 3 prose after dense figure",
+            ]
+        );
+    }
+
+    fn build_dense_middle_page_pdf() -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_root = doc.new_object_id();
+        let font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ]));
+        let resources_id = doc.add_object(Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter([("F1", Object::Reference(font_id))])),
+        )]));
+
+        let stream_p1 = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (Page 1 prose before dense figure) Tj ET".to_vec(),
+        ));
+        let dense_payload = vec![b' '; text::MAX_PDF_PAGE_DECOMPRESSED_BYTES + 64];
+        let stream_p2 = doc.add_object(Stream::new(Dictionary::new(), dense_payload));
+        let stream_p3 = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (Page 3 prose after dense figure) Tj ET".to_vec(),
+        ));
+
+        let kids: Vec<Object> = [stream_p1, stream_p2, stream_p3]
+            .into_iter()
+            .map(|content_id| {
+                Object::Reference(doc.add_object(Dictionary::from_iter([
+                    ("Type", Object::Name(b"Page".to_vec())),
+                    ("Parent", Object::Reference(pages_root)),
+                    ("Resources", Object::Reference(resources_id)),
+                    ("Contents", Object::Reference(content_id)),
+                ])))
+            })
+            .collect();
+        doc.objects.insert(
+            pages_root,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Kids", Object::Array(kids)),
+                ("Count", Object::Integer(3)),
+            ])),
+        );
+        let catalog = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_root)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog));
+
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         bytes
