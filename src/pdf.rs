@@ -502,10 +502,10 @@ fn extract_outlines(doc: &Document, page_ids: &BTreeMap<u32, ObjectId>) -> Vec<P
     let mut stack: Vec<(ObjectId, usize)> = vec![(first_id, 0)];
 
     while let Some((node_id, depth)) = stack.pop() {
-        if entries.len() >= MAX_OUTLINE_ITEMS
-            || depth > MAX_OUTLINE_DEPTH
-            || !visited.insert(node_id)
-        {
+        if entries.len() >= MAX_OUTLINE_ITEMS {
+            break;
+        }
+        if depth > MAX_OUTLINE_DEPTH || !visited.insert(node_id) {
             continue;
         }
         let Ok(node) = doc.get_dictionary(node_id) else {
@@ -2476,5 +2476,184 @@ mod tests {
 
         let indexed = index_pdf_bytes(&bytes).unwrap();
         assert_eq!(indexed.page_texts[0].text(), "specificity\nword");
+    }
+
+    fn build_multilevel_dests_name_tree(doc: &mut Document, page_ids: &[ObjectId]) -> ObjectId {
+        // 1. `pruned_kid` has out-of-range `/Limits` (`sec.a..sec.c`) containing a decoy `sec.m` -> p.1.
+        // 2. `cyclic_kid` loops on itself via `/Kids` for `sec.c..sec.d`.
+        // 3. `target_kid -> leaf_kid` holds the real `sec.m` -> p.2.
+        let pruned_kid = doc.add_object(Dictionary::from_iter([
+            (
+                "Limits",
+                Object::Array(vec![
+                    Object::string_literal("sec.a"),
+                    Object::string_literal("sec.c"),
+                ]),
+            ),
+            (
+                "Names",
+                Object::Array(vec![
+                    Object::string_literal("sec.m"),
+                    Object::Array(vec![
+                        Object::Reference(page_ids[0]),
+                        Object::Name(b"Fit".to_vec()),
+                    ]),
+                ]),
+            ),
+        ]));
+        let cyclic_kid = doc.new_object_id();
+        doc.objects.insert(
+            cyclic_kid,
+            Object::Dictionary(Dictionary::from_iter([
+                (
+                    "Limits",
+                    Object::Array(vec![
+                        Object::string_literal("sec.c"),
+                        Object::string_literal("sec.d"),
+                    ]),
+                ),
+                ("Kids", Object::Array(vec![Object::Reference(cyclic_kid)])),
+            ])),
+        );
+        let leaf_kid = doc.add_object(Dictionary::from_iter([
+            (
+                "Limits",
+                Object::Array(vec![
+                    Object::string_literal("sec.l"),
+                    Object::string_literal("sec.n"),
+                ]),
+            ),
+            (
+                "Names",
+                Object::Array(vec![
+                    Object::string_literal("sec.m"),
+                    Object::Array(vec![
+                        Object::Reference(page_ids[1]),
+                        Object::Name(b"Fit".to_vec()),
+                    ]),
+                ]),
+            ),
+        ]));
+        let target_kid = doc.add_object(Dictionary::from_iter([
+            (
+                "Limits",
+                Object::Array(vec![
+                    Object::string_literal("sec.k"),
+                    Object::string_literal("sec.z"),
+                ]),
+            ),
+            ("Kids", Object::Array(vec![Object::Reference(leaf_kid)])),
+        ]));
+        let dests_root = doc.add_object(Dictionary::from_iter([(
+            "Kids",
+            Object::Array(vec![
+                Object::Reference(pruned_kid),
+                Object::Reference(cyclic_kid),
+                Object::Reference(target_kid),
+            ]),
+        )]));
+        doc.add_object(Dictionary::from_iter([(
+            "Dests",
+            Object::Reference(dests_root),
+        )]))
+    }
+
+    #[test]
+    fn terminates_on_cyclic_outlines_and_resolves_multilevel_dests_name_tree() {
+        let mut doc = Document::with_version("1.5");
+        let pages_root = doc.new_object_id();
+        let page_ids: Vec<ObjectId> = (1..=3)
+            .map(|_| {
+                doc.add_object(Dictionary::from_iter([
+                    ("Type", Object::Name(b"Page".to_vec())),
+                    ("Parent", Object::Reference(pages_root)),
+                ]))
+            })
+            .collect();
+        doc.objects.insert(
+            pages_root,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                (
+                    "Kids",
+                    Object::Array(page_ids.iter().copied().map(Object::Reference).collect()),
+                ),
+                ("Count", Object::Integer(3)),
+            ])),
+        );
+        let names_catalog = build_multilevel_dests_name_tree(&mut doc, &page_ids);
+
+        // Cyclic `/Outlines`: child points `/First` to itself and `/Next` to parent; sibling loops back.
+        let item_a = doc.new_object_id();
+        let child_a = doc.new_object_id();
+        let item_b = doc.new_object_id();
+        doc.objects.insert(
+            item_a,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Title", Object::string_literal("Root A")),
+                ("Dest", Object::string_literal("sec.m")),
+                ("First", Object::Reference(child_a)),
+                ("Next", Object::Reference(item_b)),
+            ])),
+        );
+        doc.objects.insert(
+            child_a,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Title", Object::string_literal("Child A")),
+                (
+                    "Dest",
+                    Object::Array(vec![
+                        Object::Reference(page_ids[2]),
+                        Object::Name(b"Fit".to_vec()),
+                    ]),
+                ),
+                ("First", Object::Reference(child_a)),
+                ("Next", Object::Reference(item_a)),
+            ])),
+        );
+        doc.objects.insert(
+            item_b,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Title", Object::string_literal("Root B")),
+                ("Dest", Object::string_literal("sec.cycle")),
+                ("Next", Object::Reference(item_a)),
+            ])),
+        );
+        let outlines_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Outlines".to_vec())),
+            ("First", Object::Reference(item_a)),
+        ]));
+        let catalog = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_root)),
+            ("Outlines", Object::Reference(outlines_id)),
+            ("Names", Object::Reference(names_catalog)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog));
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        assert_eq!(
+            indexed.index.outlines,
+            vec![
+                PdfOutlineEntry {
+                    title: "Root A".to_owned(),
+                    page: NonZeroU32::new(2),
+                    depth: 0,
+                },
+                PdfOutlineEntry {
+                    title: "Child A".to_owned(),
+                    page: NonZeroU32::new(3),
+                    depth: 1,
+                },
+                PdfOutlineEntry {
+                    title: "Root B".to_owned(),
+                    page: None,
+                    depth: 0,
+                },
+            ]
+        );
     }
 }

@@ -1830,4 +1830,56 @@ mod tests {
         assert!(compact.len() <= MAX_COMPACT_INDEX_BYTES);
         assert!(compact.contains("entries omitted"));
     }
+
+    #[test]
+    fn renders_outline_page_numbers_and_nested_indentation_in_manifest_and_page_index() {
+        let outlines = vec![
+            PdfOutlineEntry {
+                title: "Part I".to_owned(),
+                page: NonZeroU32::new(1),
+                depth: 0,
+            },
+            PdfOutlineEntry {
+                title: "1.1 Priors".to_owned(),
+                page: NonZeroU32::new(3),
+                depth: 1,
+            },
+            PdfOutlineEntry {
+                title: "1.1.1 Conjugate".to_owned(),
+                page: None,
+                depth: 2,
+            },
+        ];
+        let pdf_index = PdfIndex {
+            page_count: 10,
+            outlines,
+            pages: vec![],
+        };
+        let outcome = StagedOutcome::Pdf {
+            staged_pdf_path: PathBuf::from("/tmp/book.pdf"),
+            page_index_path: Some(PathBuf::from("/tmp/book.pages.md")),
+            byte_count: 4096,
+            pdf_index: pdf_index.clone(),
+            text_summary: PdfTextSummary::without_text(10, 0),
+            fallback_skips: Vec::new(),
+        };
+
+        let compact = format_compact_index(&WorkMetadata::default(), &outcome);
+        let page_index_doc = format_pdf_page_index_document(
+            &WorkMetadata::default(),
+            &pdf_index,
+            &PdfTextSummary::without_text(10, 0),
+        );
+
+        assert!(compact.contains(indoc::indoc! {r"
+            - Bookmark: Part I (p.1)
+            - Bookmark: 1.1 Priors (p.3)
+            - Bookmark: 1.1.1 Conjugate
+        "}));
+        assert!(page_index_doc.contains(indoc::indoc! {r"
+            - Part I (p. 1)
+              - 1.1 Priors (p. 3)
+                - 1.1.1 Conjugate
+        "}));
+    }
 }
