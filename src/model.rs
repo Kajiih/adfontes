@@ -1259,13 +1259,24 @@ enum PdfTextLayer {
     },
 }
 
+/// Single PDF outline/bookmark entry with optional resolved 1-indexed destination page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfOutlineEntry {
+    /// Bookmark display title.
+    pub title: String,
+    /// Resolved 1-indexed destination page when `/Dest` or `/A /GoTo` targets a page.
+    pub page: Option<NonZeroU32>,
+    /// 0-indexed nesting depth within the `/Outlines` tree.
+    pub depth: u8,
+}
+
 /// Structural index over a staged PDF document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdfIndex {
     /// Total number of pages in the PDF.
     pub page_count: u32,
-    /// Top-level PDF outline/bookmark titles when present.
-    pub outline_titles: Vec<String>,
+    /// PDF outline/bookmark entries in pre-order when present.
+    pub outlines: Vec<PdfOutlineEntry>,
     /// Per-page text hints across the document.
     pub pages: Vec<PdfPageSummary>,
 }

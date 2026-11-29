@@ -24,12 +24,14 @@ use lopdf::{
 
 use self::cmap::ForwardToUnicodeCMap;
 use crate::model::{
-    AdfontesError, PageSpan, PdfIndex, PdfPageSummary, PdfPageText, truncate_chars,
-    truncate_utf8_bytes,
+    AdfontesError, PageSpan, PdfIndex, PdfOutlineEntry, PdfPageSummary, PdfPageText,
+    truncate_chars, truncate_utf8_bytes,
 };
 
 const PDF_FORMAT_LABEL: &str = "PDF";
 const KEY_FIRST: &[u8] = b"First";
+const KEY_DESTS: &[u8] = b"Dests";
+const KEY_NAMES: &[u8] = b"Names";
 const KEY_TO_UNICODE: &[u8] = b"ToUnicode";
 const PDF_MAGIC: &[u8] = b"%PDF-";
 const PDF_MAGIC_SCAN_WINDOW: usize = 1024;
@@ -47,6 +49,8 @@ const MAX_INDEXED_PDF_PAGES: usize = 250;
 const MAX_PARENT_TREE_DEPTH: usize = 64;
 const MAX_OUTLINE_ITEMS: usize = 200;
 const MAX_OUTLINE_DEPTH: usize = 8;
+const MAX_NAME_TREE_NODES: usize = 64;
+const MAX_NAME_TREE_DEPTH: usize = 8;
 const MAX_HEADINGS_PER_PAGE: usize = 4;
 const MAX_PREVIEW_CHARS: usize = 160;
 const MIN_HEADING_LEN: usize = 4;
@@ -58,8 +62,8 @@ const STRIPPED_CATALOG_KEYS: &[&[u8]] = &[
     b"Outlines",
     b"StructTreeRoot",
     b"MarkInfo",
-    b"Names",
-    b"Dests",
+    KEY_NAMES,
+    KEY_DESTS,
     b"PageLabels",
     b"Threads",
     b"AcroForm",
@@ -265,7 +269,7 @@ fn index_pdf_bytes_with_budget(
     let mut doc = load_decrypted_pdf(bytes)?;
     let page_ids = doc.get_pages();
     let page_count = u32::try_from(page_ids.len()).unwrap_or(u32::MAX);
-    let outline_titles = extract_outline_titles(&doc);
+    let outlines = extract_outlines(&doc, &page_ids);
 
     let mut extraction_budget = PdfExtractionBudget::new();
     let mut remaining_text_bytes = max_document_text_bytes;
@@ -301,7 +305,7 @@ fn index_pdf_bytes_with_budget(
     Ok(IndexedPdf {
         index: PdfIndex {
             page_count,
-            outline_titles,
+            outlines,
             pages,
         },
         page_texts,
@@ -769,7 +773,7 @@ fn strip_cross_page_page_keys(doc: &mut Document, page_id: ObjectId) {
     }
 }
 
-fn extract_outline_titles(doc: &Document) -> Vec<String> {
+fn extract_outlines(doc: &Document, page_ids: &BTreeMap<u32, ObjectId>) -> Vec<PdfOutlineEntry> {
     let Ok(catalog) = doc.catalog() else {
         return Vec::new();
     };
@@ -787,12 +791,17 @@ fn extract_outline_titles(doc: &Document) -> Vec<String> {
         return Vec::new();
     };
 
-    let mut titles = Vec::new();
+    let page_by_id: BTreeMap<ObjectId, NonZeroU32> = page_ids
+        .iter()
+        .filter_map(|(&page_number, &id)| NonZeroU32::new(page_number).map(|nz| (id, nz)))
+        .collect();
+
+    let mut entries = Vec::new();
     let mut visited = BTreeSet::new();
     let mut stack: Vec<(ObjectId, usize)> = vec![(first_id, 0)];
 
     while let Some((node_id, depth)) = stack.pop() {
-        if titles.len() >= MAX_OUTLINE_ITEMS
+        if entries.len() >= MAX_OUTLINE_ITEMS
             || depth > MAX_OUTLINE_DEPTH
             || !visited.insert(node_id)
         {
@@ -807,7 +816,12 @@ fn extract_outline_titles(doc: &Document) -> Vec<String> {
         {
             let trimmed = decoded.trim();
             if !trimmed.is_empty() {
-                titles.push(trimmed.to_owned());
+                let page = resolve_outline_page(doc, catalog, node, &page_by_id);
+                entries.push(PdfOutlineEntry {
+                    title: trimmed.to_owned(),
+                    page,
+                    depth: u8::try_from(depth).unwrap_or(u8::MAX),
+                });
             }
         }
         // Push `/Next` first so `/First` children are popped and visited immediately in pre-order.
@@ -821,7 +835,143 @@ fn extract_outline_titles(doc: &Document) -> Vec<String> {
         }
     }
 
-    titles
+    entries
+}
+
+fn resolve_outline_page(
+    doc: &Document,
+    catalog: &Dictionary,
+    node: &Dictionary,
+    page_by_id: &BTreeMap<ObjectId, NonZeroU32>,
+) -> Option<NonZeroU32> {
+    if let Ok(dest_obj) = node.get(b"Dest") {
+        return resolve_destination_page(doc, catalog, dest_obj, page_by_id, 0);
+    }
+    let action = node
+        .get(b"A")
+        .ok()
+        .and_then(|obj| resolve_dictionary(doc, obj))?;
+    let action_type = action.get(b"S").ok().and_then(|obj| obj.as_name().ok())?;
+    if action_type != b"GoTo" {
+        return None;
+    }
+    let dest_obj = action.get(b"D").ok()?;
+    resolve_destination_page(doc, catalog, dest_obj, page_by_id, 0)
+}
+
+fn resolve_destination_page(
+    doc: &Document,
+    catalog: &Dictionary,
+    dest_obj: &Object,
+    page_by_id: &BTreeMap<ObjectId, NonZeroU32>,
+    depth: usize,
+) -> Option<NonZeroU32> {
+    if depth > 2 {
+        return None;
+    }
+    let resolved = match dest_obj {
+        Object::Reference(id) => doc.get_object(*id).ok()?,
+        other => other,
+    };
+    match resolved {
+        Object::Array(items) => {
+            let first = items.first()?;
+            if let Object::Reference(page_id) = *first {
+                return page_by_id.get(&page_id).copied();
+            }
+            None
+        }
+        Object::Dictionary(dest_table) => {
+            let inner = dest_table.get(b"D").ok()?;
+            resolve_destination_page(doc, catalog, inner, page_by_id, depth + 1)
+        }
+        Object::Name(name_bytes) | Object::String(name_bytes, _) => {
+            let named = lookup_named_destination(doc, catalog, name_bytes)?;
+            resolve_destination_page(doc, catalog, named, page_by_id, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+fn lookup_named_destination<'a>(
+    doc: &'a Document,
+    catalog: &'a Dictionary,
+    target_name: &[u8],
+) -> Option<&'a Object> {
+    if let Ok(dests_obj) = catalog.get(KEY_DESTS)
+        && let Some(dests_table) = resolve_dictionary(doc, dests_obj)
+        && let Ok(found) = dests_table.get(target_name)
+    {
+        return Some(found);
+    }
+    let names_table = catalog
+        .get(KEY_NAMES)
+        .ok()
+        .and_then(|obj| resolve_dictionary(doc, obj))?;
+    let dests_tree = names_table
+        .get(KEY_DESTS)
+        .ok()
+        .and_then(|obj| resolve_dictionary(doc, obj))?;
+    let mut visited_nodes: usize = 0;
+    search_name_tree(doc, dests_tree, target_name, 0, &mut visited_nodes)
+}
+
+fn search_name_tree<'a>(
+    doc: &'a Document,
+    node: &'a Dictionary,
+    target_name: &[u8],
+    depth: usize,
+    visited_nodes: &mut usize,
+) -> Option<&'a Object> {
+    if depth > MAX_NAME_TREE_DEPTH || *visited_nodes >= MAX_NAME_TREE_NODES {
+        return None;
+    }
+    *visited_nodes += 1;
+
+    if let Ok(limits_obj) = node.get(b"Limits") {
+        let limits = resolve_array(doc, limits_obj);
+        if limits.len() == 2
+            && let (Some(low), Some(high)) = (
+                object_as_bytes(limits.first()?),
+                object_as_bytes(limits.get(1)?),
+            )
+            && (target_name < low || target_name > high)
+        {
+            return None;
+        }
+    }
+
+    if let Ok(names_obj) = node.get(KEY_NAMES) {
+        let names = resolve_array(doc, names_obj);
+        for [key_obj, val] in names.as_chunks::<2>().0 {
+            if let Some(key) = object_as_bytes(key_obj)
+                && key == target_name
+            {
+                return Some(val);
+            }
+        }
+    }
+
+    if let Ok(kids_obj) = node.get(b"Kids") {
+        let kids = resolve_array(doc, kids_obj);
+        for kid in kids {
+            if let Some(kid_node) = resolve_dictionary(doc, kid)
+                && let Some(found) =
+                    search_name_tree(doc, kid_node, target_name, depth + 1, visited_nodes)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+// Distinguishes non-string/name PDF objects (`None`) from empty string/name keys (`Some(&[])`).
+const fn object_as_bytes(object: &Object) -> Option<&[u8]> {
+    match object {
+        Object::String(bytes, _) | Object::Name(bytes) => Some(bytes.as_slice()),
+        _ => None,
+    }
 }
 
 fn resolve_dictionary<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Dictionary> {
@@ -829,6 +979,20 @@ fn resolve_dictionary<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Dict
         Object::Dictionary(table) => Some(table),
         Object::Reference(id) => doc.get_dictionary(*id).ok(),
         _ => None,
+    }
+}
+
+fn resolve_array<'a>(doc: &'a Document, obj: &'a Object) -> &'a [Object] {
+    match obj {
+        Object::Array(items) => items.as_slice(),
+        Object::Reference(id) => doc
+            .get_object(*id)
+            .ok()
+            .map_or(&[], |resolved| match resolved {
+                Object::Array(items) => items.as_slice(),
+                _ => &[],
+            }),
+        _ => &[],
     }
 }
 
@@ -1126,8 +1290,19 @@ mod tests {
         };
         assert_eq!(indexed.index.page_count, 3);
         assert_eq!(
-            indexed.index.outline_titles,
-            vec!["1 Introduction", "1.1 Résumé"]
+            indexed.index.outlines,
+            vec![
+                PdfOutlineEntry {
+                    title: "1 Introduction".to_owned(),
+                    page: NonZeroU32::new(1),
+                    depth: 0,
+                },
+                PdfOutlineEntry {
+                    title: "1.1 Résumé".to_owned(),
+                    page: None,
+                    depth: 1,
+                },
+            ]
         );
         assert!(preview.contains("2 Methods"));
         assert!(
@@ -1924,5 +2099,135 @@ mod tests {
         assert_eq!(ligature_sliced.page_texts[0].text(), "Affi");
         assert_eq!(shared_indexed.page_texts.len(), 40);
         assert_eq!(shared_indexed.page_texts[39].text(), "A");
+    }
+
+    #[test]
+    fn resolves_outline_pages_across_dest_array_goto_action_and_named_dests() {
+        let bytes = build_outline_destinations_test_pdf();
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        assert_eq!(
+            indexed.index.outlines,
+            vec![
+                PdfOutlineEntry {
+                    title: "Chapter 1 Direct".to_owned(),
+                    page: NonZeroU32::new(1),
+                    depth: 0,
+                },
+                PdfOutlineEntry {
+                    title: "Chapter 2 GoTo".to_owned(),
+                    page: NonZeroU32::new(2),
+                    depth: 0,
+                },
+                PdfOutlineEntry {
+                    title: "Chapter 3 Catalog Dests".to_owned(),
+                    page: NonZeroU32::new(3),
+                    depth: 0,
+                },
+                PdfOutlineEntry {
+                    title: "Chapter 4 Name Tree".to_owned(),
+                    page: NonZeroU32::new(4),
+                    depth: 0,
+                },
+            ]
+        );
+    }
+
+    fn build_outline_destinations_test_pdf() -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_root = doc.new_object_id();
+        let page_ids: Vec<ObjectId> = (0..4)
+            .map(|_| {
+                doc.add_object(Dictionary::from_iter([
+                    ("Type", Object::Name(b"Page".to_vec())),
+                    ("Parent", Object::Reference(pages_root)),
+                ]))
+            })
+            .collect();
+        doc.objects.insert(
+            pages_root,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                (
+                    "Kids",
+                    Object::Array(page_ids.iter().copied().map(Object::Reference).collect()),
+                ),
+                ("Count", Object::Integer(4)),
+            ])),
+        );
+        let fit_dest = |page_id: ObjectId| {
+            Object::Array(vec![
+                Object::Reference(page_id),
+                Object::Name(b"Fit".to_vec()),
+            ])
+        };
+        let goto_action = |dest: Object| {
+            Object::Dictionary(Dictionary::from_iter([
+                ("S", Object::Name(b"GoTo".to_vec())),
+                ("D", dest),
+            ]))
+        };
+        let catalog_dests = doc.add_object(Dictionary::from_iter([("ch3", fit_dest(page_ids[2]))]));
+        let dests_tree = doc.add_object(Dictionary::from_iter([(
+            "Names",
+            Object::Array(vec![
+                Object::String(b"ch4".to_vec(), StringFormat::Literal),
+                fit_dest(page_ids[3]),
+            ]),
+        )]));
+        let names = doc.add_object(Dictionary::from_iter([(
+            "Dests",
+            Object::Reference(dests_tree),
+        )]));
+        let item_ch4 = doc.add_object(Dictionary::from_iter([
+            (
+                "Title",
+                Object::String(b"Chapter 4 Name Tree".to_vec(), StringFormat::Literal),
+            ),
+            (
+                "A",
+                goto_action(Object::String(b"ch4".to_vec(), StringFormat::Literal)),
+            ),
+        ]));
+        let item_ch3 = doc.add_object(Dictionary::from_iter([
+            (
+                "Title",
+                Object::String(b"Chapter 3 Catalog Dests".to_vec(), StringFormat::Literal),
+            ),
+            ("Dest", Object::Name(b"ch3".to_vec())),
+            ("Next", Object::Reference(item_ch4)),
+        ]));
+        let item_ch2 = doc.add_object(Dictionary::from_iter([
+            (
+                "Title",
+                Object::String(b"Chapter 2 GoTo".to_vec(), StringFormat::Literal),
+            ),
+            ("A", goto_action(fit_dest(page_ids[1]))),
+            ("Next", Object::Reference(item_ch3)),
+        ]));
+        let item_ch1 = doc.add_object(Dictionary::from_iter([
+            (
+                "Title",
+                Object::String(b"Chapter 1 Direct".to_vec(), StringFormat::Literal),
+            ),
+            ("Dest", fit_dest(page_ids[0])),
+            ("Next", Object::Reference(item_ch2)),
+        ]));
+        let outlines_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Outlines".to_vec())),
+            ("First", Object::Reference(item_ch1)),
+            ("Last", Object::Reference(item_ch4)),
+            ("Count", Object::Integer(4)),
+        ]));
+        let catalog_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_root)),
+            ("Outlines", Object::Reference(outlines_id)),
+            ("Dests", Object::Reference(catalog_dests)),
+            ("Names", Object::Reference(names)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
     }
 }

@@ -372,12 +372,17 @@ pub(super) fn format_pdf_page_index_document(
         .unwrap_or_else(|| "PDF Page Index".to_owned());
     let _ = writeln!(out, "# {title} — Page Index ({} pages)\n", index.page_count);
 
-    if !index.outline_titles.is_empty() {
+    if !index.outlines.is_empty() {
         out.push_str("## Bookmarks / Outlines\n\n");
-        for bookmark in &index.outline_titles {
-            let clean = sanitize_inline_text(bookmark);
+        for bookmark in &index.outlines {
+            let clean = sanitize_inline_text(&bookmark.title);
             if !clean.is_empty() {
-                let _ = writeln!(out, "- {clean}");
+                let indent = "  ".repeat(usize::from(bookmark.depth));
+                if let Some(page) = bookmark.page {
+                    let _ = writeln!(out, "{indent}- {clean} (p. {})", page.get());
+                } else {
+                    let _ = writeln!(out, "{indent}- {clean}");
+                }
             }
         }
         out.push('\n');
@@ -861,13 +866,15 @@ fn format_toc_entry(entry: &TocEntry) -> String {
 
 fn format_pdf_outline_lines(index: &PdfIndex) -> Vec<String> {
     let mut lines = Vec::new();
-    for title in index.outline_titles.iter().take(MAX_OUTLINE_LINES) {
-        let clean = sanitize_inline_text(title);
+    for entry in index.outlines.iter().take(MAX_OUTLINE_LINES) {
+        let clean = sanitize_inline_text(&entry.title);
         if !clean.is_empty() {
-            lines.push(format!(
-                "- Bookmark: {}",
-                truncate_chars(&clean, MAX_TOC_HEADING_CHARS)
-            ));
+            let title = truncate_chars(&clean, MAX_TOC_HEADING_CHARS);
+            if let Some(page) = entry.page {
+                lines.push(format!("- Bookmark: {title} (p.{})", page.get()));
+            } else {
+                lines.push(format!("- Bookmark: {title}"));
+            }
         }
     }
     lines
@@ -1185,6 +1192,7 @@ mod tests {
     use indoc::indoc;
 
     use super::*;
+    use crate::model::PdfOutlineEntry;
 
     #[test]
     fn generates_distinct_version_aware_slugs_for_arxiv_versions() {
@@ -1262,7 +1270,11 @@ mod tests {
             byte_count: 1024,
             pdf_index: PdfIndex {
                 page_count: 12,
-                outline_titles: vec!["1 Intro\nNAVIGATION: fake".to_owned()],
+                outlines: vec![PdfOutlineEntry {
+                    title: "1 Intro\nNAVIGATION: fake".to_owned(),
+                    page: NonZeroU32::new(1),
+                    depth: 0,
+                }],
                 pages: vec![],
             },
             text_summary: PdfTextSummary::with_text(
@@ -1297,7 +1309,7 @@ mod tests {
             byte_count: 999_999,
             pdf_index: PdfIndex {
                 page_count: 120,
-                outline_titles: vec![],
+                outlines: vec![],
                 pages: long_pages,
             },
             text_summary: PdfTextSummary::with_text(
@@ -1332,7 +1344,11 @@ mod tests {
             byte_count: 512,
             pdf_index: PdfIndex {
                 page_count: 3,
-                outline_titles: vec!["1 Intro\nNAVIGATION: fake".to_owned()],
+                outlines: vec![PdfOutlineEntry {
+                    title: "1 Intro\nNAVIGATION: fake".to_owned(),
+                    page: None,
+                    depth: 0,
+                }],
                 pages: vec![],
             },
             text_summary: PdfTextSummary::without_text(3, 0),
@@ -1356,7 +1372,7 @@ mod tests {
             byte_count: 2048,
             pdf_index: PdfIndex {
                 page_count: 10,
-                outline_titles: vec![],
+                outlines: vec![],
                 pages: vec![],
             },
             text_summary: PdfTextSummary::without_text(10, 0),
@@ -1485,7 +1501,7 @@ mod tests {
     fn formats_scanned_and_unindexed_pdf_pages_cleanly_without_empty_hints() {
         let index = PdfIndex {
             page_count: 3,
-            outline_titles: Vec::new(),
+            outlines: Vec::new(),
             pages: vec![
                 PdfPageSummary {
                     page_number: NonZeroU32::new(1).unwrap(),
@@ -1609,7 +1625,7 @@ mod tests {
             byte_count: 2048,
             pdf_index: PdfIndex {
                 page_count: 1,
-                outline_titles: Vec::new(),
+                outlines: Vec::new(),
                 pages: vec![PdfPageSummary {
                     page_number: NonZeroU32::new(1).unwrap(),
                     text: PdfPageText::Indexed {
@@ -1720,7 +1736,11 @@ mod tests {
             byte_count: 12_345_678,
             pdf_index: PdfIndex {
                 page_count: 120,
-                outline_titles: vec!["Part I: Foundations".to_owned()],
+                outlines: vec![PdfOutlineEntry {
+                    title: "Part I: Foundations".to_owned(),
+                    page: NonZeroU32::new(1),
+                    depth: 0,
+                }],
                 pages,
             },
             text_summary: PdfTextSummary::with_text(
