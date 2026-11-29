@@ -9,7 +9,7 @@ use crate::extract::{
 };
 use crate::model::{
     AdfontesError, ExtractedDocument, ExtractedPayload, HttpUrl, TextFormat, UnavailableReason,
-    WorkMetadata,
+    WorkMetadata, is_pdf_media_type,
 };
 use crate::pdf::is_pdf_magic;
 use crate::transport::HttpResponse;
@@ -245,10 +245,7 @@ pub(super) fn extract_arxiv_html_response(resp: HttpResponse) -> Result<ArxivHtm
 /// Returns `true` when `resp` carries a verified PDF MIME/magic payload.
 pub(super) fn is_pdf_response(resp: &HttpResponse) -> bool {
     let mime = resp.mime_type();
-    if matches!(
-        mime.as_str(),
-        "application/pdf" | "application/x-pdf" | "application/acrobat"
-    ) {
+    if is_pdf_media_type(&mime) {
         return is_pdf_magic(&resp.body);
     }
     if is_html_mime(&mime)

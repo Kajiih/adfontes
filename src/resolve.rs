@@ -31,8 +31,8 @@ use crate::extract::{
     extract_rfc_xml, parse_arxiv_atom_feed,
 };
 use crate::model::{
-    AdfontesError, ArxivId, Doi, ExtractedDocument, HttpUrl, ParsedTarget, PmcId, Pmid, RfcNumber,
-    ScholarlyId, TextFormat, WorkMetadata, classify_known_scholarly_url,
+    AdfontesError, ArxivId, Doi, ExtractedDocument, HttpUrl, ParsedTarget, PdfByteLimit, PmcId,
+    Pmid, RfcNumber, ScholarlyId, TextFormat, WorkMetadata, classify_known_scholarly_url,
 };
 use crate::transport::{HttpClient, HttpResponse};
 
@@ -148,19 +148,22 @@ impl ResolverConfig {
     }
 }
 
-/// Resolves any validated [`ParsedTarget`] through its keyless open-access retrieval waterfall.
+/// Resolves any validated [`ParsedTarget`] through its keyless open-access retrieval waterfall
+/// with an explicit per-request [`PdfByteLimit`].
 ///
 /// # Errors
 ///
 /// Propagates [`AdfontesError::SafetyBlock`] immediately if any transport, archive, or XML safety
-/// ceiling trips, or returns [`AdfontesError::Transport`] when all upstream endpoints fail without
-/// yielding even bibliographic metadata.
+/// ceiling trips, [`AdfontesError::PayloadTooLarge`] when a direct URL exceeds its byte limit, or
+/// [`AdfontesError::Transport`] when all upstream endpoints fail without yielding bibliographic
+/// metadata.
 pub async fn resolve_target(
     target: &ParsedTarget,
     client: &HttpClient,
     config: &ResolverConfig,
+    pdf_limit: PdfByteLimit,
 ) -> Result<ExtractedDocument, AdfontesError> {
-    let budget = ResolveBudget::new(client);
+    let budget = ResolveBudget::new(client, pdf_limit);
     match target {
         ParsedTarget::Scholarly(id) => resolve_work(id, &[], &budget, config).await,
         ParsedTarget::Url(url) => resolve_url(url, &budget, config).await,
@@ -169,15 +172,17 @@ pub async fn resolve_target(
 
 struct ResolveBudget<'a> {
     client: &'a HttpClient,
+    pdf_limit: PdfByteLimit,
     started_at: Instant,
     requests_made: AtomicUsize,
     last_transport_error: Mutex<Option<String>>,
 }
 
 impl<'a> ResolveBudget<'a> {
-    fn new(client: &'a HttpClient) -> Self {
+    fn new(client: &'a HttpClient, pdf_limit: PdfByteLimit) -> Self {
         Self {
             client,
+            pdf_limit,
             started_at: Instant::now(),
             requests_made: AtomicUsize::new(0),
             last_transport_error: Mutex::new(None),
@@ -221,9 +226,13 @@ impl<'a> ResolveBudget<'a> {
                 detail,
             });
         }
-        let result = self.client.get(url, accept, &[]).await;
-        if let Err(AdfontesError::Transport { ref detail, .. }) = result {
-            self.record_transport_error(detail);
+        let result = self.client.get(url, accept, &[], self.pdf_limit).await;
+        match &result {
+            Err(AdfontesError::Transport { detail, .. }) => self.record_transport_error(detail),
+            Err(error @ AdfontesError::PayloadTooLarge { .. }) => {
+                self.record_transport_error(&concise_error_detail(error));
+            }
+            _ => {}
         }
         result
     }
@@ -268,7 +277,7 @@ async fn resolve_url(
     let response = if let Some(ref raw_github) = initial_raw_github {
         match budget.get(raw_github, Some(ACCEPT_WEB_PREFERRED)).await {
             Ok(resp) if resp.status == HTTP_OK => resp,
-            Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
+            Err(error) if should_propagate_direct_url_error(&error) => return Err(error),
             _ => budget.get(url, Some(ACCEPT_WEB_PREFERRED)).await?,
         }
     } else {
@@ -289,7 +298,7 @@ async fn resolve_url(
     {
         match budget.get(&raw_github, Some(ACCEPT_WEB_PREFERRED)).await {
             Ok(raw_resp) if raw_resp.status == HTTP_OK => raw_resp,
-            Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
+            Err(error) if should_propagate_direct_url_error(&error) => return Err(error),
             Ok(_) | Err(_) => response,
         }
     } else {
@@ -304,6 +313,13 @@ async fn resolve_url(
     }
 
     dispatch_http_response(response)
+}
+
+const fn should_propagate_direct_url_error(error: &AdfontesError) -> bool {
+    matches!(
+        error,
+        AdfontesError::SafetyBlock { .. } | AdfontesError::PayloadTooLarge { .. }
+    )
 }
 
 fn reclassify_redirect_hops(initial_url: &HttpUrl, response: &HttpResponse) -> Vec<ScholarlyId> {
@@ -1195,6 +1211,7 @@ fn concise_error_detail(error: &AdfontesError) -> String {
         AdfontesError::InvalidTarget { reason, .. } | AdfontesError::SafetyBlock { reason } => {
             reason.clone()
         }
+        AdfontesError::PayloadTooLarge { limit, .. } => limit.concise_detail(),
         AdfontesError::Io { .. } => error.to_string(),
     }
 }
@@ -1270,7 +1287,7 @@ mod tests {
     use wiremock::{Mock, MockServer, Request as WiremockRequest, ResponseTemplate};
 
     use super::*;
-    use crate::model::{ExtractedPayload, UnavailableReason};
+    use crate::model::{ExtractedPayload, PayloadSizeLimit, UnavailableReason};
     use crate::transport::TransportConfig;
 
     fn resolver_config_for(base_url: &str, contact_email: Option<&str>) -> ResolverConfig {
@@ -1440,6 +1457,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -1477,6 +1495,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -1521,6 +1540,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -1585,6 +1605,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -1664,6 +1685,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -1734,6 +1756,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -1777,6 +1800,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -1838,6 +1862,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -1889,6 +1914,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -1947,6 +1973,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -2004,6 +2031,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -2043,8 +2071,12 @@ mod tests {
 
         let md_target = ParsedTarget::parse(&format!("{}/doc.md", server.uri())).unwrap();
         let bin_target = ParsedTarget::parse(&format!("{}/blob.bin", server.uri())).unwrap();
-        let md_doc = resolve_target(&md_target, &client, &config).await.unwrap();
-        let bin_doc = resolve_target(&bin_target, &client, &config).await.unwrap();
+        let md_doc = resolve_target(&md_target, &client, &config, PdfByteLimit::DEFAULT)
+            .await
+            .unwrap();
+        let bin_doc = resolve_target(&bin_target, &client, &config, PdfByteLimit::DEFAULT)
+            .await
+            .unwrap();
 
         assert!(matches!(
             md_doc.payload,
@@ -2086,6 +2118,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap_err();
@@ -2112,6 +2145,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap_err();
@@ -2150,8 +2184,10 @@ mod tests {
 
         let web_target = ParsedTarget::parse(&format!("{}/guide.html", server.uri())).unwrap();
         let arxiv_target = ParsedTarget::parse("2409.13740").unwrap();
-        let web_doc = resolve_target(&web_target, &client, &config).await.unwrap();
-        let arxiv_doc = resolve_target(&arxiv_target, &client, &config)
+        let web_doc = resolve_target(&web_target, &client, &config, PdfByteLimit::DEFAULT)
+            .await
+            .unwrap();
+        let arxiv_doc = resolve_target(&arxiv_target, &client, &config, PdfByteLimit::DEFAULT)
             .await
             .unwrap();
 
@@ -2203,7 +2239,9 @@ mod tests {
         let client = http_client_for(&[*paywall_server.address(), *oa_server.address()]);
 
         let target = ParsedTarget::parse("10.1038/paywall-test").unwrap();
-        let doc = resolve_target(&target, &client, &config).await.unwrap();
+        let doc = resolve_target(&target, &client, &config, PdfByteLimit::DEFAULT)
+            .await
+            .unwrap();
         assert_eq!(
             doc.payload,
             ExtractedPayload::MetadataOnly {
@@ -2259,6 +2297,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -2307,10 +2346,11 @@ mod tests {
         let client = http_client_for(&[*server.address()]);
         let config = resolver_config_for(&server.uri(), None);
         let missing_target = ParsedTarget::parse("PMID:99999999").unwrap();
-        let missing_error = resolve_target(&missing_target, &client, &config)
-            .await
-            .unwrap_err();
-        let budget = ResolveBudget::new(&client);
+        let missing_error =
+            resolve_target(&missing_target, &client, &config, PdfByteLimit::DEFAULT)
+                .await
+                .unwrap_err();
+        let budget = ResolveBudget::new(&client, PdfByteLimit::DEFAULT);
         let pmid = ScholarlyId::parse("PMID:99999999").unwrap();
         let seed = ScholarlyId::parse("2409.13740").unwrap();
         let seeded_doc = resolve_work(&pmid, &[seed], &budget, &config)
@@ -2353,6 +2393,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -2392,6 +2433,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -2428,10 +2470,10 @@ mod tests {
         };
         let doi_target = ParsedTarget::parse("10.1000/proxy-check").unwrap();
         let arxiv_target = ParsedTarget::parse("2409.13740").unwrap();
-        let doi_failure = resolve_target(&doi_target, &client, &config)
+        let doi_failure = resolve_target(&doi_target, &client, &config, PdfByteLimit::DEFAULT)
             .await
             .unwrap_err();
-        let arxiv_failure = resolve_target(&arxiv_target, &client, &config)
+        let arxiv_failure = resolve_target(&arxiv_target, &client, &config, PdfByteLimit::DEFAULT)
             .await
             .unwrap_err();
 
@@ -2474,6 +2516,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -2517,6 +2560,7 @@ mod tests {
             &target,
             &http_client_for(&[*server.address()]),
             &resolver_config_for(&server.uri(), Some("alice+tag@university.edu")),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -2585,8 +2629,12 @@ mod tests {
         let config = resolver_config_for(&server.uri(), None);
         let pmc_target = ParsedTarget::parse("PMC10016948").unwrap();
         let doi_target = ParsedTarget::parse("10.1111/rssc.12435").unwrap();
-        let pmc_doc = resolve_target(&pmc_target, &client, &config).await.unwrap();
-        let doi_doc = resolve_target(&doi_target, &client, &config).await.unwrap();
+        let pmc_doc = resolve_target(&pmc_target, &client, &config, PdfByteLimit::DEFAULT)
+            .await
+            .unwrap();
+        let doi_doc = resolve_target(&doi_target, &client, &config, PdfByteLimit::DEFAULT)
+            .await
+            .unwrap();
 
         server.verify().await;
         assert!(matches!(pmc_doc.payload, ExtractedPayload::Pdf { .. }));
@@ -2609,6 +2657,7 @@ mod tests {
             &target,
             &http_client_for(&[addr]),
             &resolver_config_for(&format!("http://{addr}"), None),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -2635,6 +2684,7 @@ mod tests {
             &target,
             &http_client_for(&[addr]),
             &resolver_config_for(&format!("http://{addr}"), Some("researcher@university.edu")),
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -2676,7 +2726,9 @@ mod tests {
         let client = http_client_for(&[*server.address()]);
         let config = resolver_config_for(&server.uri(), None);
         let started = Instant::now();
-        let failure = resolve_target(&target, &client, &config).await.unwrap_err();
+        let failure = resolve_target(&target, &client, &config, PdfByteLimit::DEFAULT)
+            .await
+            .unwrap_err();
         let elapsed = started.elapsed();
 
         assert!(matches!(failure, AdfontesError::SafetyBlock { .. }));
@@ -2733,6 +2785,7 @@ mod tests {
             &ParsedTarget::parse("10.1000/landing-html").unwrap(),
             &client,
             &config,
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -2740,6 +2793,7 @@ mod tests {
             &ParsedTarget::parse("10.1000/landing-pdf").unwrap(),
             &client,
             &config,
+            PdfByteLimit::DEFAULT,
         )
         .await
         .unwrap();
@@ -2852,5 +2906,81 @@ mod tests {
         );
         assert_eq!(same_non_scholarly, Vec::<ScholarlyId>::new());
         assert_eq!(same_scholarly, Vec::<ScholarlyId>::new());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waterfall_skips_oversized_oa_pdf_mirror_and_uses_next_mirror() {
+        let server = MockServer::start().await;
+        let openalex_json = serde_json::json!({
+            "title": "Large Textbook Chapter",
+            "publication_year": 2020,
+            "locations": [
+                { "is_oa": true, "pdf_url": format!("{}/huge.pdf", server.uri()) },
+                { "is_oa": true, "pdf_url": format!("{}/compact.pdf", server.uri()) }
+            ]
+        });
+        let oversized_pdf = vec![b'P'; 1_048_577];
+        Mock::given(method("GET"))
+            .and(path("/openalex/works/https://doi.org/10.1000/oversized-oa"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(openalex_json))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/huge.pdf"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(oversized_pdf, "application/pdf"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/compact.pdf"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(b"%PDF-1.5\ncompact-mirror-bytes", "application/pdf"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let config = resolver_config_for(&server.uri(), None);
+        let one_mib = PdfByteLimit::from_mib(1).unwrap();
+        let doi_target = ParsedTarget::parse("10.1000/oversized-oa").unwrap();
+        let direct_huge = ParsedTarget::parse(&format!("{}/huge.pdf", server.uri())).unwrap();
+
+        let doi_doc = resolve_target(&doi_target, &client, &config, one_mib)
+            .await
+            .unwrap();
+        let direct_failure = resolve_target(&direct_huge, &client, &config, one_mib)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            doi_doc.payload,
+            ExtractedPayload::Pdf { ref bytes, .. } if bytes == b"%PDF-1.5\ncompact-mirror-bytes"
+        ));
+        assert!(matches!(
+            direct_failure,
+            AdfontesError::PayloadTooLarge {
+                limit: PayloadSizeLimit::Pdf(limit),
+                ..
+            } if limit == one_mib
+        ));
+    }
+
+    #[test]
+    fn direct_url_github_rewrite_propagates_safety_and_payload_too_large_only() {
+        let safety = AdfontesError::SafetyBlock {
+            reason: "blocked".to_owned(),
+        };
+        let oversized_pdf = AdfontesError::PayloadTooLarge {
+            url: "https://raw.githubusercontent.com/org/repo/main/book.pdf".to_owned(),
+            declared_bytes: Some(150 * 1024 * 1024),
+            limit: PayloadSizeLimit::Pdf(PdfByteLimit::DEFAULT),
+        };
+        let transport = AdfontesError::Transport {
+            url: "https://raw.githubusercontent.com/org/repo/main/book.pdf".to_owned(),
+            detail: "HTTP 404".to_owned(),
+        };
+        assert!(should_propagate_direct_url_error(&safety));
+        assert!(should_propagate_direct_url_error(&oversized_pdf));
+        assert!(!should_propagate_direct_url_error(&transport));
     }
 }

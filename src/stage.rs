@@ -153,7 +153,7 @@ pub fn stage_document(
 ///
 /// Returns [`AdfontesError::SafetyBlock`] if slicing is disabled by `ADFONTES_DISABLE_PDF_SLICE`, if
 /// `pdf_path` escapes allowed staging roots, traverses a symlink, is a FIFO/non-regular file, or
-/// exceeds `100 MiB`, if any retained page trips decompression or `CMap` limits during slicing or
+/// exceeds `256 MiB`, if any retained page trips decompression or `CMap` limits during slicing or
 /// text extraction, or if `output_dir` fails confinement; returns [`AdfontesError::InvalidTarget`]
 /// or [`AdfontesError::Extraction`] on invalid page bounds or PDF errors, or [`AdfontesError::Io`]
 /// on write or stale-file cleanup failures.

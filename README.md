@@ -36,6 +36,7 @@ adfontes fetch PMC11456789                         # PubMed Central (or PMID:381
 adfontes fetch "RFC 9110"                          # IETF RFC
 adfontes fetch https://example.org/article         # web page, Markdown, GitHub blob, or PDF
 adfontes fetch 2409.13740 -o /tmp/lit              # custom staging directory
+adfontes fetch https://example.org/book.pdf --max-pdf-mib 150  # PDF size limit (1-256 MiB, default 100)
 ```
 
 Extract a lossless `1`–`8`-page vector slice and companion extracted Markdown text from a staged PDF:

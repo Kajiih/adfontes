@@ -21,9 +21,9 @@ use rustix::fs::{CWD, Mode, OFlags, fchmod, mkdirat, openat};
 use rustix::io::Errno;
 use tempfile::Builder as TempFileBuilder;
 
-use crate::model::AdfontesError;
+use crate::model::{AdfontesError, MAX_ALLOWED_PDF_BYTES};
 
-const MAX_LOCAL_PDF_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_LOCAL_PDF_BYTES: u64 = MAX_ALLOWED_PDF_BYTES as u64;
 const DEFAULT_STAGING_NAME: &str = "adfontes";
 #[cfg(unix)]
 const LABEL_STAGING_ROOT: &str = "staging root";

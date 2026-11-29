@@ -9,9 +9,8 @@ Tracked follow-up directions and enhancements to evaluate after `v0.3.0`. Items 
 
 ## 2. Large-PDF Support & Structured Size Limits
 
-- **Aligned, configurable download ceilings**: Raise the default HTTP size ceiling for PDFs to match the `100 MiB` local PDF limit (while keeping tighter defaults for HTML/XML/JSON) and expose bounded environment overrides (`ADFONTES_MAX_RESPONSE_BYTES`, `ADFONTES_TIMEOUT_SECS`) for book-length sources.
-- **Outline page numbers (remaining; whole-page indexing cutoff shipped)**: Resolve PDF `/Outlines` destinations (`/Dest` and `/A`) to 1-indexed page numbers so agents can jump directly to chapters in multi-hundred-page books (`index_pdf_bytes` already cuts off text indexing cleanly on whole-page boundaries once the `250`-page or `8 MiB` normalized-text budget is reached without aborting staging, while keeping per-stream decompression and `CMap` checks fail-closed).
-- **Structured oversized-payload outcome**: Return a compact manifest (`STATUS: METADATA_ONLY` with an explicit size-limit reason, or `STATUS: TOO_LARGE`) reporting actual size, active limit, and next steps instead of a bare tool error when a direct target exceeds the configured download ceiling.
+- **Shipped (aligned PDF ceilings, per-call overrides & outline page numbers):** Default HTTP download ceiling raised to `100 MiB` for PDFs with a decoupled `90s` body deadline and `20s` header/idle timeout (while keeping tighter defaults for HTML/XML/JSON), per-call `--max-pdf-mib` CLI flag and `max_pdf_mib` MCP argument (`1..=256 MiB`, aligned with the `256 MiB` local `slice-pdf` ceiling), distinct `PayloadTooLarge` error handling (mirror-skippable across scholarly waterfalls, actionable on direct URLs), graceful whole-page cutoff for cumulative indexing decompression (`32 MiB`) alongside page-count (`250`) and normalized-text (`8 MiB`) budgets, and PDF `/Outlines` destination resolution (`/Dest`, `/A /GoTo`, `/Dests`, and `/Names /Dests` name trees) to 1-indexed page numbers.
+- **Structured oversized-payload manifest (remaining, evaluate)**: Evaluate returning a compact manifest (`STATUS: METADATA_ONLY` or `STATUS: TOO_LARGE`) instead of an actionable `PayloadTooLarge` error when a direct target exceeds the active ceiling.
 
 ## 3. Agent Skill Collocation
 

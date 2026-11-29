@@ -26,15 +26,20 @@ use reqwest::header::{
 use tokio::sync::Semaphore;
 
 use crate::archive::{is_gzip_magic, safe_gunzip_bytes, safe_inflate_bytes};
-use crate::model::{AdfontesError, HttpUrl, UrlHost};
+use crate::model::{
+    AdfontesError, HttpUrl, PayloadSizeLimit, PdfByteLimit, UrlHost, is_pdf_media_type,
+};
 
-/// Default end-to-end HTTP request timeout (`20 s`, shared across redirect hops).
+/// Default end-to-end HTTP header, redirect, per-chunk idle, and non-PDF body timeout (`20 s`).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Default total streaming deadline for PDF response bodies once headers arrive (`90 s`).
+pub const DEFAULT_PDF_BODY_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Default maximum HTTP redirect hops followed per request.
 pub const DEFAULT_MAX_REDIRECTS: usize = 6;
 
-/// Default maximum response body size (`25 MiB`, covering large open-access academic PDFs).
+/// Default maximum non-PDF response body size (`25 MiB`).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 25 * 1024 * 1024;
 
 /// Default descriptive `User-Agent` sent on outbound scholarly API requests.
@@ -209,11 +214,13 @@ impl ProxyConfig {
 /// Runtime configuration for [`HttpClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportConfig {
-    /// End-to-end deadline shared across DNS resolution and all redirect hops.
+    /// End-to-end deadline for DNS, redirects, headers, non-PDF bodies, and per-chunk idle reads.
     pub timeout: Duration,
+    /// Total streaming deadline for PDF response bodies once headers arrive.
+    pub pdf_body_timeout: Duration,
     /// Maximum number of `3xx` redirects to follow.
     pub max_redirects: usize,
-    /// Maximum wire and decompressed response body bytes permitted.
+    /// Maximum wire and decompressed response body bytes permitted for non-PDF responses.
     pub max_response_bytes: usize,
     /// `User-Agent` header value (must be visible ASCII without CRLF).
     pub user_agent: String,
@@ -246,6 +253,7 @@ impl Default for TransportConfig {
     fn default() -> Self {
         Self {
             timeout: DEFAULT_TIMEOUT,
+            pdf_body_timeout: DEFAULT_PDF_BODY_TIMEOUT,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             user_agent: DEFAULT_USER_AGENT.to_owned(),
@@ -323,23 +331,26 @@ impl HttpClient {
         }
     }
 
-    /// Executes a validated `GET` request with optional `Accept` header and extra headers.
+    /// Executes a validated `GET` request with an explicit per-request [`PdfByteLimit`].
     ///
-    /// Sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`) in `extra_headers`
-    /// are automatically stripped across cross-origin redirects or `https` → `http` downgrades.
+    /// Non-PDF responses remain bounded by [`TransportConfig::max_response_bytes`]; PDF responses
+    /// (`application/pdf`, `application/x-pdf`, `application/acrobat`) use `pdf_limit` and
+    /// [`TransportConfig::pdf_body_timeout`] (with [`TransportConfig::timeout`] per-chunk idle
+    /// protection).
     ///
     /// # Errors
     ///
-    /// Returns [`AdfontesError::SafetyBlock`] if any hop targets a forbidden host/IP, exceeds the
-    /// redirect cap, or exceeds `max_response_bytes`; returns [`AdfontesError::Transport`] on
-    /// network, DNS, header, proxy, or TLS failures.
+    /// Returns [`AdfontesError::SafetyBlock`] on SSRF, redirect-cap, or decompression-bomb blocks;
+    /// [`AdfontesError::PayloadTooLarge`] when the response exceeds its media-type byte ceiling;
+    /// or [`AdfontesError::Transport`] on network, DNS, header, proxy, timeout, or TLS failures.
     pub async fn get(
         &self,
         url: &HttpUrl,
         accept: Option<&str>,
         extra_headers: &[(&str, &str)],
+        pdf_limit: PdfByteLimit,
     ) -> Result<HttpResponse, AdfontesError> {
-        self.execute(url, accept, extra_headers).await
+        self.execute(url, accept, extra_headers, pdf_limit).await
     }
 
     /// Validates `url` against static SSRF and configured blocked-host rules without performing
@@ -362,6 +373,7 @@ impl HttpClient {
         initial_url: &HttpUrl,
         accept: Option<&str>,
         extra_headers: &[(&str, &str)],
+        pdf_limit: PdfByteLimit,
     ) -> Result<HttpResponse, AdfontesError> {
         validate_header_value("User-Agent", &self.config.user_agent, initial_url.as_str())?;
         validate_extra_headers(extra_headers, initial_url.as_str())?;
@@ -421,17 +433,20 @@ impl HttpClient {
                 extract_content_encoding_tokens(response.headers(), current_url.as_str())?;
             let mut headers = collect_response_headers(response.headers());
             let content_type = headers.get(CONTENT_TYPE.as_str()).cloned();
-            let raw_body = read_bounded_http_body(
-                response,
-                self.config.max_response_bytes,
-                current_url.as_str(),
-            )
-            .await?;
+            let body_policy = select_body_read_policy(
+                content_type.as_deref(),
+                pdf_limit,
+                &self.config,
+                deadline,
+                Instant::now(),
+            );
+            let raw_body =
+                read_bounded_http_body(response, body_policy, current_url.as_str()).await?;
             let decoded = decode_content_encoding(
                 raw_body,
                 &content_encodings,
                 content_type.as_deref(),
-                self.config.max_response_bytes,
+                body_policy.limit.bytes(),
             )?;
             if decoded.was_decoded {
                 headers.remove(CONTENT_ENCODING.as_str());
@@ -613,17 +628,6 @@ fn url_origin(url: &HttpUrl) -> UrlOrigin {
     }
 }
 
-fn remaining_timeout(deadline: Instant, url: &str) -> Result<Duration, AdfontesError> {
-    let now = Instant::now();
-    if now >= deadline {
-        return Err(AdfontesError::Transport {
-            url: url.to_owned(),
-            detail: "HTTP request exceeded end-to-end timeout deadline".to_owned(),
-        });
-    }
-    Ok(deadline.saturating_duration_since(now))
-}
-
 fn validate_extra_headers(headers: &[(&str, &str)], url: &str) -> Result<(), AdfontesError> {
     for &(name, value) in headers {
         let valid_name = !name.is_empty()
@@ -747,7 +751,6 @@ fn base_client_builder(
     let built_tls = tls_config.as_ref().map_err(Clone::clone)?;
     Ok(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(transport_config.timeout)
         .connect_timeout(transport_config.timeout)
         .user_agent(&transport_config.user_agent)
         .no_gzip()
@@ -899,7 +902,6 @@ async fn send_single_hop(
 ) -> Result<reqwest::Response, AdfontesError> {
     let mut request = client
         .get(url.as_str())
-        .timeout(hop_timeout)
         .header(ACCEPT_ENCODING, "gzip, deflate");
     if let Some(accept_value) = accept {
         request = request.header(ACCEPT, accept_value);
@@ -907,9 +909,12 @@ async fn send_single_hop(
     for &(name, value) in extra_headers {
         request = request.header(name, value);
     }
-    request
-        .send()
+    tokio::time::timeout(hop_timeout, request.send())
         .await
+        .map_err(|_| AdfontesError::Transport {
+            url: url.to_string(),
+            detail: "HTTP request timed out waiting for response headers".to_owned(),
+        })?
         .map_err(|http_error| map_reqwest_error(&http_error, url))
 }
 
@@ -1000,41 +1005,97 @@ fn collect_response_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
     map
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BodyReadPolicy {
+    limit: PayloadSizeLimit,
+    deadline: Instant,
+    idle_timeout: Duration,
+}
+
+fn select_body_read_policy(
+    content_type: Option<&str>,
+    pdf_limit: PdfByteLimit,
+    config: &TransportConfig,
+    header_deadline: Instant,
+    now: Instant,
+) -> BodyReadPolicy {
+    let media_type = content_type.map_or_default(parse_media_type);
+    let is_pdf = is_pdf_media_type(&media_type);
+    let limit = if is_pdf {
+        PayloadSizeLimit::Pdf(pdf_limit)
+    } else {
+        PayloadSizeLimit::NonPdfBytes(config.max_response_bytes)
+    };
+    let deadline = if is_pdf {
+        now.checked_add(config.pdf_body_timeout).unwrap_or(now)
+    } else {
+        header_deadline
+    };
+    BodyReadPolicy {
+        limit,
+        deadline,
+        idle_timeout: config.timeout,
+    }
+}
+
 async fn read_bounded_http_body(
     mut response: reqwest::Response,
-    max_bytes: usize,
+    policy: BodyReadPolicy,
     url: &str,
 ) -> Result<Vec<u8>, AdfontesError> {
+    let max_bytes = policy.limit.bytes();
     if let Some(declared_len) = response.content_length()
         && declared_len > max_bytes as u64
     {
-        return Err(AdfontesError::SafetyBlock {
-            reason: format!("HTTP Content-Length {declared_len} exceeds {max_bytes}-byte limit"),
+        return Err(AdfontesError::PayloadTooLarge {
+            url: url.to_owned(),
+            declared_bytes: Some(declared_len),
+            limit: policy.limit,
         });
     }
 
     let mut output = Vec::new();
-    while let Some(chunk) =
-        response
-            .chunk()
+    loop {
+        let remaining_total = remaining_timeout(policy.deadline, url)?;
+        let chunk_timeout = remaining_total.min(policy.idle_timeout);
+        let next_chunk = tokio::time::timeout(chunk_timeout, response.chunk())
             .await
+            .map_err(|_| AdfontesError::Transport {
+                url: url.to_owned(),
+                detail: "HTTP response body read timed out".to_owned(),
+            })?
             .map_err(|http_error| AdfontesError::Transport {
                 url: url.to_owned(),
                 detail: format!(
                     "failed reading HTTP body: {}",
                     format_error_chain(&http_error)
                 ),
-            })?
-    {
+            })?;
+        let Some(chunk) = next_chunk else {
+            break;
+        };
         let remaining = max_bytes.saturating_sub(output.len());
         if chunk.len() > remaining {
-            return Err(AdfontesError::SafetyBlock {
-                reason: format!("HTTP response body exceeded {max_bytes}-byte limit"),
+            return Err(AdfontesError::PayloadTooLarge {
+                url: url.to_owned(),
+                declared_bytes: None,
+                limit: policy.limit,
             });
         }
         output.extend_from_slice(&chunk);
     }
     Ok(output)
+}
+
+fn remaining_timeout(deadline: Instant, url: &str) -> Result<Duration, AdfontesError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(AdfontesError::Transport {
+            url: url.to_owned(),
+            detail: "HTTP request exceeded end-to-end timeout deadline".to_owned(),
+        });
+    }
+    Ok(deadline.saturating_duration_since(now))
 }
 
 fn format_error_chain(error: &(dyn StdError + 'static)) -> String {
@@ -1628,7 +1689,12 @@ mod tests {
         let client = loopback_client(&[*start_server.address(), *dest_server.address()], 4096);
         let url = HttpUrl::parse(&format!("{}/start", start_server.uri())).unwrap();
         let response = client
-            .get(&url, None, &[("Authorization", "Bearer secret")])
+            .get(
+                &url,
+                None,
+                &[("Authorization", "Bearer secret")],
+                PdfByteLimit::DEFAULT,
+            )
             .await
             .unwrap();
         start_server.verify().await;
@@ -1655,7 +1721,10 @@ mod tests {
 
         let client = loopback_client(&[*server.address()], 4096);
         let url = HttpUrl::parse(&format!("{}/latin1", server.uri())).unwrap();
-        let response = client.get(&url, None, &[]).await.unwrap();
+        let response = client
+            .get(&url, None, &[], PdfByteLimit::DEFAULT)
+            .await
+            .unwrap();
 
         assert_eq!(response.decode_text(), "Café");
         assert!(!response.headers.contains_key("content-encoding"));
@@ -1678,7 +1747,10 @@ mod tests {
 
         let client = loopback_client(&[*server.address()], 4096);
         let url = HttpUrl::parse(&format!("{}/src/2409.13740", server.uri())).unwrap();
-        let response = client.get(&url, None, &[]).await.unwrap();
+        let response = client
+            .get(&url, None, &[], PdfByteLimit::DEFAULT)
+            .await
+            .unwrap();
 
         assert_eq!(response.body, expected);
     }
@@ -1706,13 +1778,23 @@ mod tests {
         let client = loopback_client(&[*server.address()], 256);
         let stacked_url = HttpUrl::parse(&format!("{}/stacked", server.uri())).unwrap();
         let big_url = HttpUrl::parse(&format!("{}/big", server.uri())).unwrap();
-        let stacked_failure = client.get(&stacked_url, None, &[]).await.unwrap_err();
-        let oversized_failure = client.get(&big_url, None, &[]).await.unwrap_err();
+        let stacked_failure = client
+            .get(&stacked_url, None, &[], PdfByteLimit::DEFAULT)
+            .await
+            .unwrap_err();
+        let oversized_failure = client
+            .get(&big_url, None, &[], PdfByteLimit::DEFAULT)
+            .await
+            .unwrap_err();
 
         assert!(matches!(stacked_failure, AdfontesError::SafetyBlock { .. }));
         assert!(matches!(
             oversized_failure,
-            AdfontesError::SafetyBlock { .. }
+            AdfontesError::PayloadTooLarge {
+                declared_bytes: Some(512),
+                limit: PayloadSizeLimit::NonPdfBytes(256),
+                ..
+            }
         ));
     }
 
@@ -1732,7 +1814,10 @@ mod tests {
 
         let client = loopback_client(&[*server.address()], 256);
         let url = HttpUrl::parse(&format!("{}/bomb", server.uri())).unwrap();
-        let failure = client.get(&url, None, &[]).await.unwrap_err();
+        let failure = client
+            .get(&url, None, &[], PdfByteLimit::DEFAULT)
+            .await
+            .unwrap_err();
 
         assert!(matches!(failure, AdfontesError::SafetyBlock { .. }));
     }
@@ -1751,7 +1836,10 @@ mod tests {
 
         let client = loopback_client(&[*server.address()], 4096);
         let url = HttpUrl::parse(&format!("{}/hop", server.uri())).unwrap();
-        let failure = client.get(&url, None, &[]).await.unwrap_err();
+        let failure = client
+            .get(&url, None, &[], PdfByteLimit::DEFAULT)
+            .await
+            .unwrap_err();
 
         assert!(matches!(failure, AdfontesError::SafetyBlock { .. }));
     }
@@ -1919,8 +2007,14 @@ mod tests {
 
         let client = loopback_client(&[addr], 4096);
         let url = HttpUrl::parse(&format!("http://{addr}/ping")).unwrap();
-        let first = client.get(&url, None, &[]).await.unwrap();
-        let second = client.get(&url, None, &[]).await.unwrap();
+        let first = client
+            .get(&url, None, &[], PdfByteLimit::DEFAULT)
+            .await
+            .unwrap();
+        let second = client
+            .get(&url, None, &[], PdfByteLimit::DEFAULT)
+            .await
+            .unwrap();
         drop(client);
         server.join().unwrap();
 
@@ -1969,7 +2063,12 @@ mod tests {
         let client = loopback_client(&[*origin_server.address(), *mid_server.address()], 4096);
         let start_url = HttpUrl::parse(&format!("{}/start", origin_server.uri())).unwrap();
         let response = client
-            .get(&start_url, None, &[("Authorization", "Bearer secret")])
+            .get(
+                &start_url,
+                None,
+                &[("Authorization", "Bearer secret")],
+                PdfByteLimit::DEFAULT,
+            )
             .await
             .unwrap();
         origin_server.verify().await;
@@ -2031,7 +2130,11 @@ mod tests {
 
         let client = loopback_client(&[closed_addr], LOOPBACK_BUFFER_BYTES);
         let url = HttpUrl::parse(&format!("http://{closed_addr}/unreachable")).unwrap();
-        let error_text = client.get(&url, None, &[]).await.unwrap_err().to_string();
+        let error_text = client
+            .get(&url, None, &[], PdfByteLimit::DEFAULT)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
             error_text.starts_with("transport failure for "),
             "unexpected error variant: {error_text}"
@@ -2073,5 +2176,89 @@ mod tests {
         let client = loopback_client(&[addr], LOOPBACK_BUFFER_BYTES);
         let trailing_dot_url = HttpUrl::parse("http://localhost.:8443/paper").unwrap();
         assert!(client.is_loopback_target_allowed(&trailing_dot_url));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn applies_separate_pdf_byte_limit_and_reports_payload_too_large() {
+        let server = MockServer::start().await;
+        let pdf_body = vec![b'P'; 2048];
+        Mock::given(method("GET"))
+            .and(path("/book.pdf"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(pdf_body.clone(), "application/pdf"),
+            )
+            .mount(&server)
+            .await;
+        let oversized_pdf = vec![b'P'; 1_048_577];
+        Mock::given(method("GET"))
+            .and(path("/huge.pdf"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(oversized_pdf, "application/pdf"))
+            .mount(&server)
+            .await;
+
+        // Non-PDF cap is tiny (256 B), yet the 2 KiB PDF succeeds under PdfByteLimit::from_mib(1).
+        let client = loopback_client(&[*server.address()], 256);
+        let pdf_url = HttpUrl::parse(&format!("{}/book.pdf", server.uri())).unwrap();
+        let huge_url = HttpUrl::parse(&format!("{}/huge.pdf", server.uri())).unwrap();
+        let one_mib = PdfByteLimit::from_mib(1).unwrap();
+
+        let ok = client.get(&pdf_url, None, &[], one_mib).await.unwrap();
+        let failure = client.get(&huge_url, None, &[], one_mib).await.unwrap_err();
+
+        assert_eq!(ok.body.len(), pdf_body.len());
+        assert!(matches!(
+            failure,
+            AdfontesError::PayloadTooLarge {
+                declared_bytes: Some(1_048_577),
+                limit: PayloadSizeLimit::Pdf(limit),
+                ..
+            } if limit == one_mib
+        ));
+        assert!(failure.to_string().contains("max_pdf_mib"));
+    }
+
+    #[test]
+    fn selects_distinct_byte_and_timeout_policies_for_pdf_versus_html() {
+        let now = Instant::now();
+        let header_deadline = now + Duration::from_secs(12);
+        let config = TransportConfig {
+            timeout: Duration::from_secs(20),
+            pdf_body_timeout: Duration::from_secs(90),
+            max_response_bytes: 25 * 1024 * 1024,
+            ..TransportConfig::default()
+        };
+        let pdf_limit = PdfByteLimit::from_mib(150).unwrap();
+
+        let pdf_policy = select_body_read_policy(
+            Some("application/pdf; charset=binary"),
+            pdf_limit,
+            &config,
+            header_deadline,
+            now,
+        );
+        let html_policy = select_body_read_policy(
+            Some("text/html; charset=utf-8"),
+            pdf_limit,
+            &config,
+            header_deadline,
+            now,
+        );
+
+        assert_eq!(
+            pdf_policy,
+            BodyReadPolicy {
+                limit: PayloadSizeLimit::Pdf(pdf_limit),
+                deadline: now + Duration::from_secs(90),
+                idle_timeout: Duration::from_secs(20),
+            }
+        );
+        assert_eq!(
+            html_policy,
+            BodyReadPolicy {
+                limit: PayloadSizeLimit::NonPdfBytes(25 * 1024 * 1024),
+                deadline: header_deadline,
+                idle_timeout: Duration::from_secs(20),
+            }
+        );
     }
 }

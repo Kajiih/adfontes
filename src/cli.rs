@@ -11,7 +11,7 @@ use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Parser, Subcommand};
 
 use crate::mcp::serve_io_until;
-use crate::model::{AdfontesError, ExtractedDocument, PageSpan, ParsedTarget};
+use crate::model::{AdfontesError, ExtractedDocument, PageSpan, ParsedTarget, PdfByteLimit};
 use crate::resolve::{ResolverConfig, resolve_target};
 use crate::stage::{StagingPolicy, slice_staged_pdf, stage_document, validate_staging_dir_policy};
 use crate::transport::{HttpClient, TransportConfig};
@@ -174,6 +174,9 @@ enum CliCommand {
         /// Skip writing companion `<slug>.pages.md` for binary PDFs.
         #[arg(long = "no-pdf-index")]
         no_pdf_index: bool,
+        /// Maximum PDF download size in MiB (`1..=256`, default `100`).
+        #[arg(long = "max-pdf-mib")]
+        max_pdf_mib: Option<u16>,
     },
     /// Extract a lossless 1..=8-page vector PDF slice and companion extracted text from a confined staged PDF.
     SlicePdf {
@@ -207,15 +210,18 @@ where
             target,
             output_dir,
             no_pdf_index,
+            max_pdf_mib,
         } => {
             let parsed_target = ParsedTarget::parse(&target)?;
+            let pdf_limit =
+                max_pdf_mib.map_or(Ok(PdfByteLimit::DEFAULT), PdfByteLimit::from_mib)?;
             validate_staging_dir_policy(output_dir.as_deref(), &env.staging_policy)?;
             let runtime = build_async_runtime()?;
             let client = HttpClient::new(env.transport_config.clone());
             let outcome = block_on_interruptible(
                 &runtime,
                 &mut should_stop,
-                resolve_target(&parsed_target, &client, &env.resolver_config),
+                resolve_target(&parsed_target, &client, &env.resolver_config, pdf_limit),
             );
             drop(client);
             runtime.shutdown_background();
@@ -245,12 +251,13 @@ where
             let outcome = {
                 let resolver_config = &env.resolver_config;
                 let mut fetcher = |target: &ParsedTarget,
+                                   pdf_limit: PdfByteLimit,
                                    stop: &mut dyn FnMut() -> bool|
                  -> Result<ExtractedDocument, AdfontesError> {
                     block_on_interruptible(
                         &runtime,
                         stop,
-                        resolve_target(target, &client, resolver_config),
+                        resolve_target(target, &client, resolver_config, pdf_limit),
                     )
                 };
                 serve_io_until(
@@ -697,5 +704,51 @@ mod tests {
             cancel_elapsed < Duration::from_millis(750),
             "cancellation took {cancel_elapsed:?}, expected < 750ms"
         );
+    }
+
+    #[test]
+    fn rejects_out_of_range_max_pdf_mib_before_network() {
+        let sandbox = TestSandbox::new();
+        let env = test_env(sandbox.path());
+        let mut zero_stderr = Vec::new();
+        let mut over_stderr = Vec::new();
+
+        let zero_code = run_from_args_with_io(
+            [
+                "adfontes",
+                "fetch",
+                "https://example.org/book.pdf",
+                "--max-pdf-mib",
+                "0",
+            ],
+            &env,
+            Cursor::new(b""),
+            &mut Vec::new(),
+            &mut zero_stderr,
+            || false,
+        );
+        let over_code = run_from_args_with_io(
+            [
+                "adfontes",
+                "fetch",
+                "https://example.org/book.pdf",
+                "--max-pdf-mib",
+                "300",
+            ],
+            &env,
+            Cursor::new(b""),
+            &mut Vec::new(),
+            &mut over_stderr,
+            || false,
+        );
+
+        assert_eq!(zero_code, EXIT_ERROR);
+        assert_eq!(over_code, EXIT_ERROR);
+        assert!(
+            String::from_utf8(zero_stderr)
+                .unwrap()
+                .contains("max_pdf_mib")
+        );
+        assert!(String::from_utf8(over_stderr).unwrap().contains("256 MiB"));
     }
 }

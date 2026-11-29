@@ -16,7 +16,10 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::model::{AdfontesError, ExtractedDocument, PageSpan, ParsedTarget};
+use crate::model::{
+    AdfontesError, DEFAULT_MAX_PDF_MIB, ExtractedDocument, MAX_ALLOWED_PDF_MIB, PageSpan,
+    ParsedTarget, PdfByteLimit,
+};
 use crate::stage::{StagingPolicy, slice_staged_pdf, stage_document, validate_staging_dir_policy};
 
 const PROTOCOL_V2025_06_18: &str = "2025-06-18";
@@ -38,6 +41,7 @@ const TOOL_SLICE_PDF: &str = "slice_pdf";
 const ARG_TARGET: &str = "target";
 const ARG_OUTPUT_DIR: &str = "output_dir";
 const ARG_INCLUDE_PDF_INDEX: &str = "include_pdf_index";
+const ARG_MAX_PDF_MIB: &str = "max_pdf_mib";
 const ARG_PDF_PATH: &str = "pdf_path";
 const ARG_START_PAGE: &str = "start_page";
 const ARG_END_PAGE: &str = "end_page";
@@ -51,6 +55,8 @@ const FIELD_TOOLS: &str = "tools";
 const FIELD_TYPE: &str = "type";
 const FIELD_TEXT: &str = "text";
 const FIELD_DESCRIPTION: &str = "description";
+const FIELD_MINIMUM: &str = "minimum";
+const FIELD_DEFAULT: &str = "default";
 
 const SCHEMA_STRING: &str = "string";
 const SCHEMA_INTEGER: &str = "integer";
@@ -88,7 +94,11 @@ pub fn serve_io_until<R, W, F, S>(
 where
     R: BufRead,
     W: Write,
-    F: FnMut(&ParsedTarget, &mut dyn FnMut() -> bool) -> Result<ExtractedDocument, AdfontesError>,
+    F: FnMut(
+        &ParsedTarget,
+        PdfByteLimit,
+        &mut dyn FnMut() -> bool,
+    ) -> Result<ExtractedDocument, AdfontesError>,
     S: FnMut() -> bool,
 {
     let mut session = McpSession {
@@ -145,7 +155,11 @@ struct McpSession<'a, F, S> {
 
 impl<F, S> McpSession<'_, F, S>
 where
-    F: FnMut(&ParsedTarget, &mut dyn FnMut() -> bool) -> Result<ExtractedDocument, AdfontesError>,
+    F: FnMut(
+        &ParsedTarget,
+        PdfByteLimit,
+        &mut dyn FnMut() -> bool,
+    ) -> Result<ExtractedDocument, AdfontesError>,
     S: FnMut() -> bool,
 {
     fn handle_raw_frame(&mut self, frame_bytes: &[u8]) -> Result<Option<Value>, McpInterrupted> {
@@ -353,11 +367,18 @@ where
             Ok(parsed) => parsed,
             Err(error) => return Ok(tool_text_response(request_id, &error.to_string(), true)),
         };
+        let pdf_limit = match args
+            .max_pdf_mib
+            .map_or(Ok(PdfByteLimit::DEFAULT), PdfByteLimit::from_mib)
+        {
+            Ok(limit) => limit,
+            Err(error) => return Ok(tool_text_response(request_id, &error.to_string(), true)),
+        };
         let output_path = args.output_dir.map(Path::new);
         if let Err(error) = validate_staging_dir_policy(output_path, self.staging_policy) {
             return Ok(tool_text_response(request_id, &error.to_string(), true));
         }
-        let extracted = match (self.fetcher)(&target, &mut *self.should_stop) {
+        let extracted = match (self.fetcher)(&target, pdf_limit, &mut *self.should_stop) {
             Ok(document) => document,
             Err(AdfontesError::Io { source, .. })
                 if source.kind() == io::ErrorKind::Interrupted =>
@@ -621,6 +642,8 @@ struct FetchArgs<'a> {
     output_dir: Option<&'a str>,
     #[serde(default)]
     include_pdf_index: Option<bool>,
+    #[serde(default)]
+    max_pdf_mib: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -651,6 +674,12 @@ fn build_tools_list_result() -> Value {
                     ARG_INCLUDE_PDF_INDEX: bool_property(
                         true,
                         "When the retrieved document is a PDF, write a companion <slug>.pages.md page map.",
+                    ),
+                    ARG_MAX_PDF_MIB: bounded_int_property(
+                        1,
+                        MAX_ALLOWED_PDF_MIB,
+                        DEFAULT_MAX_PDF_MIB,
+                        "Optional maximum PDF size in MiB (1..=256, default 100).",
                     ),
                 }),
                 "Fetch Literature",
@@ -718,7 +747,17 @@ fn string_property(description: &str) -> Value {
 fn positive_int_property(description: &str) -> Value {
     json!({
         FIELD_TYPE: SCHEMA_INTEGER,
-        "minimum": 1,
+        FIELD_MINIMUM: 1,
+        FIELD_DESCRIPTION: description,
+    })
+}
+
+fn bounded_int_property(min: u16, max: u16, default: u16, description: &str) -> Value {
+    json!({
+        FIELD_TYPE: SCHEMA_INTEGER,
+        FIELD_MINIMUM: min,
+        "maximum": max,
+        FIELD_DEFAULT: default,
         FIELD_DESCRIPTION: description,
     })
 }
@@ -726,7 +765,7 @@ fn positive_int_property(description: &str) -> Value {
 fn bool_property(default: bool, description: &str) -> Value {
     json!({
         FIELD_TYPE: "boolean",
-        "default": default,
+        FIELD_DEFAULT: default,
         FIELD_DESCRIPTION: description,
     })
 }
@@ -850,6 +889,7 @@ mod tests {
 
     fn unexpected_fetcher(
         target: &ParsedTarget,
+        _pdf_limit: PdfByteLimit,
         _should_stop: &mut dyn FnMut() -> bool,
     ) -> Result<ExtractedDocument, AdfontesError> {
         Err(AdfontesError::Transport {
@@ -862,6 +902,7 @@ mod tests {
     where
         F: FnMut(
             &ParsedTarget,
+            PdfByteLimit,
             &mut dyn FnMut() -> bool,
         ) -> Result<ExtractedDocument, AdfontesError>,
     {
@@ -1271,21 +1312,22 @@ mod tests {
             {ok_call}
         "};
 
-        let responses = run_mcp_session_with(&input, &policy, |_target, _should_stop| {
-            fetcher_hits.fetch_add(1, Ordering::SeqCst);
-            Ok(ExtractedDocument {
-                metadata: WorkMetadata {
-                    title: Some("Grounded Paper".to_owned()),
-                    source_url: HttpUrl::parse("https://example.org/paper.md").ok(),
-                    ..WorkMetadata::default()
-                },
-                payload: ExtractedPayload::FullText {
-                    format: TextFormat::Markdown,
-                    markdown: body.to_owned(),
-                },
-                raw_bytes_fetched: body.len(),
-            })
-        });
+        let responses =
+            run_mcp_session_with(&input, &policy, |_target, _pdf_limit, _should_stop| {
+                fetcher_hits.fetch_add(1, Ordering::SeqCst);
+                Ok(ExtractedDocument {
+                    metadata: WorkMetadata {
+                        title: Some("Grounded Paper".to_owned()),
+                        source_url: HttpUrl::parse("https://example.org/paper.md").ok(),
+                        ..WorkMetadata::default()
+                    },
+                    payload: ExtractedPayload::FullText {
+                        format: TextFormat::Markdown,
+                        markdown: body.to_owned(),
+                    },
+                    raw_bytes_fetched: body.len(),
+                })
+            });
         let summary = responses[2]
             .pointer("/result/content/0/text")
             .and_then(Value::as_str)
@@ -1319,12 +1361,13 @@ mod tests {
             {interrupted_call}
         "};
 
-        let responses = run_mcp_session_with(&input, &policy, |_target, _should_stop| {
-            Err(AdfontesError::Io {
-                context: "interrupted during network I/O".to_owned(),
-                source: io::Error::new(io::ErrorKind::Interrupted, "operation interrupted"),
-            })
-        });
+        let responses =
+            run_mcp_session_with(&input, &policy, |_target, _pdf_limit, _should_stop| {
+                Err(AdfontesError::Io {
+                    context: "interrupted during network I/O".to_owned(),
+                    source: io::Error::new(io::ErrorKind::Interrupted, "operation interrupted"),
+                })
+            });
 
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].get("id"), Some(&json!(1)));
@@ -1434,7 +1477,7 @@ mod tests {
             Cursor::new(batch_call.as_bytes()),
             &mut output,
             &policy,
-            |_target, _should_stop| {
+            |_target, _pdf_limit, _should_stop| {
                 Err(AdfontesError::Io {
                     context: "polling interrupted fetch".to_owned(),
                     source: io::Error::new(io::ErrorKind::Interrupted, "SIGINT"),
@@ -1482,19 +1525,20 @@ mod tests {
             {fetch_call}
         "};
 
-        let responses = run_mcp_session_with(&input, &policy, |_target, _should_stop| {
-            Ok(ExtractedDocument {
-                metadata: WorkMetadata {
-                    title: Some("Preprint PDF".to_owned()),
-                    ..WorkMetadata::default()
-                },
-                payload: ExtractedPayload::Pdf {
-                    bytes: pdf_bytes.clone(),
-                    fallback_skips: Vec::new(),
-                },
-                raw_bytes_fetched: pdf_bytes.len(),
-            })
-        });
+        let responses =
+            run_mcp_session_with(&input, &policy, |_target, _pdf_limit, _should_stop| {
+                Ok(ExtractedDocument {
+                    metadata: WorkMetadata {
+                        title: Some("Preprint PDF".to_owned()),
+                        ..WorkMetadata::default()
+                    },
+                    payload: ExtractedPayload::Pdf {
+                        bytes: pdf_bytes.clone(),
+                        fallback_skips: Vec::new(),
+                    },
+                    raw_bytes_fetched: pdf_bytes.len(),
+                })
+            });
         let fetch_text = responses[1]
             .pointer("/result/content/0/text")
             .and_then(Value::as_str)
@@ -1503,6 +1547,77 @@ mod tests {
         assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(false)));
         assert!(fetch_text.contains("EXTRACTED_TEXT_PATH:"));
         assert!(fetch_text.contains("TEXT_LAYER: READABLE"));
+    }
+
+    #[test]
+    fn forwards_validated_max_pdf_mib_and_rejects_out_of_range_values() {
+        let sandbox = TestSandbox::new();
+        let policy = sandbox.policy();
+        let captured_limit = std::cell::Cell::new(None);
+        let ok_call = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": {
+                    "target": "https://example.org/book.pdf",
+                    "max_pdf_mib": 180
+                }
+            }
+        });
+        let zero_call = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": {
+                    "target": "https://example.org/book.pdf",
+                    "max_pdf_mib": 0
+                }
+            }
+        });
+        let over_call = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": {
+                    "target": "https://example.org/book.pdf",
+                    "max_pdf_mib": 300
+                }
+            }
+        });
+        let input = formatdoc! {"
+            {INIT_2025_06_18}
+            {ok_call}
+            {zero_call}
+            {over_call}
+        "};
+
+        let responses = run_mcp_session_with(&input, &policy, |_target, pdf_limit, _stop| {
+            captured_limit.set(Some(pdf_limit.bytes()));
+            Ok(ExtractedDocument {
+                metadata: WorkMetadata::default(),
+                payload: ExtractedPayload::FullText {
+                    format: TextFormat::Markdown,
+                    markdown: indoc! {"
+                        # OK
+
+                        Body text.
+                    "}
+                    .to_owned(),
+                },
+                raw_bytes_fetched: 16,
+            })
+        });
+
+        assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(false)));
+        assert_eq!(captured_limit.get(), Some(180 * 1024 * 1024));
+        assert_eq!(responses[2].pointer("/result/isError"), Some(&json!(true)));
+        assert_eq!(responses[3].pointer("/result/isError"), Some(&json!(true)));
     }
 
     #[test]

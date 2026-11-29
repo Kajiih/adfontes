@@ -26,6 +26,27 @@ pub const DIRECT_PDF_READ_MAX_PAGES: u32 = 20;
 /// Minimum non-whitespace character count for an extracted PDF page to be considered readable text.
 pub const MIN_READABLE_PDF_PAGE_CHARS: usize = 50;
 
+/// Default maximum PDF size (`100 MiB`) allowed during HTTP retrieval.
+pub const DEFAULT_MAX_PDF_MIB: u16 = 100;
+
+/// Hard upper bound (`256 MiB`) for per-request PDF retrieval and local PDF slicing.
+pub const MAX_ALLOWED_PDF_MIB: u16 = 256;
+
+/// Bytes per binary mebibyte (`1,048,576`).
+const BYTES_PER_MIB: usize = 1024 * 1024;
+
+/// Hard maximum PDF payload size in bytes (`256 MiB`), shared by HTTP PDF fetch and local slicing.
+pub const MAX_ALLOWED_PDF_BYTES: usize = (MAX_ALLOWED_PDF_MIB as usize) * BYTES_PER_MIB;
+
+/// Returns `true` when `media_type` (lowercased, without parameters) denotes a PDF document.
+#[must_use]
+pub fn is_pdf_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "application/pdf" | "application/x-pdf" | "application/acrobat"
+    )
+}
+
 const ARXIV_SCHEME_PREFIX: &str = "arxiv:";
 const DOI_SCHEME_PREFIX: &str = "doi:";
 const DOI_DIRECTORY_PREFIX: &str = "10.";
@@ -104,6 +125,20 @@ pub enum AdfontesError {
     SafetyBlock {
         /// Explanation of the security or resource boundary that tripped.
         reason: String,
+    },
+
+    /// Upstream HTTP response body exceeded the active size ceiling.
+    #[error(
+        "payload too large for `{url}`: {}",
+        format_payload_too_large(*declared_bytes, *limit)
+    )]
+    PayloadTooLarge {
+        /// Target URL whose response exceeded the configured byte ceiling.
+        url: String,
+        /// Declared HTTP `Content-Length`, when provided by the server.
+        declared_bytes: Option<u64>,
+        /// Active media-type-scoped byte limit that was exceeded.
+        limit: PayloadSizeLimit,
     },
 
     /// Upstream HTTP or network transport error.
@@ -960,6 +995,85 @@ impl FromStr for PageSpan {
     }
 }
 
+/// Validated per-request PDF byte ceiling (`1..=256 MiB`, default `100 MiB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PdfByteLimit(u16);
+
+impl PdfByteLimit {
+    /// Default PDF download limit (`100 MiB`).
+    pub const DEFAULT: Self = Self(DEFAULT_MAX_PDF_MIB);
+
+    /// Constructs a validated PDF limit from whole binary mebibytes (`1..=256`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdfontesError::InvalidTarget`] if `mib == 0` or `mib > MAX_ALLOWED_PDF_MIB`.
+    pub fn from_mib(mib: u16) -> Result<Self, AdfontesError> {
+        if mib == 0 {
+            return Err(AdfontesError::InvalidTarget {
+                input: mib.to_string(),
+                reason: format!("max_pdf_mib must be between 1 and {MAX_ALLOWED_PDF_MIB}"),
+            });
+        }
+        if mib > MAX_ALLOWED_PDF_MIB {
+            return Err(AdfontesError::InvalidTarget {
+                input: mib.to_string(),
+                reason: format!(
+                    "max_pdf_mib ({mib} MiB) exceeds the {MAX_ALLOWED_PDF_MIB} MiB maximum ceiling"
+                ),
+            });
+        }
+        Ok(Self(mib))
+    }
+
+    /// Returns the limit in whole binary mebibytes (`1..=256`).
+    #[must_use]
+    pub const fn mib(self) -> u16 {
+        self.0
+    }
+
+    /// Returns the limit in bytes (`mib * 1,048,576`).
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        (self.0 as usize) * BYTES_PER_MIB
+    }
+}
+
+impl Default for PdfByteLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Active HTTP response byte ceiling categorized by whether the response is a PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadSizeLimit {
+    /// Per-request PDF ceiling (`1..=256 MiB`).
+    Pdf(PdfByteLimit),
+    /// Non-PDF response ceiling in bytes.
+    NonPdfBytes(usize),
+}
+
+impl PayloadSizeLimit {
+    /// Returns the active ceiling in bytes.
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Pdf(limit) => limit.bytes(),
+            Self::NonPdfBytes(bytes) => bytes,
+        }
+    }
+
+    /// Formats a short human-readable detail string suitable for waterfall fallback notes.
+    #[must_use]
+    pub fn concise_detail(self) -> String {
+        match self {
+            Self::Pdf(limit) => format!("PDF exceeds {} MiB limit", limit.mib()),
+            Self::NonPdfBytes(bytes) => format!("payload exceeds {bytes}-byte limit"),
+        }
+    }
+}
+
 /// Digital text source format from which normalized Markdown was extracted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextFormat {
@@ -1417,6 +1531,31 @@ pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
         boundary -= 1;
     }
     input.get(..boundary).unwrap_or_default()
+}
+
+fn format_payload_too_large(declared_bytes: Option<u64>, limit: PayloadSizeLimit) -> String {
+    let actual = declared_bytes.map_or_else(
+        || "HTTP response body".to_owned(),
+        |len| format!("HTTP Content-Length {len}"),
+    );
+    match limit {
+        PayloadSizeLimit::Pdf(pdf_limit) => {
+            let limit_bytes = pdf_limit.bytes();
+            let limit_mib = pdf_limit.mib();
+            if limit_mib < MAX_ALLOWED_PDF_MIB {
+                format!(
+                    "{actual} exceeds {limit_bytes}-byte PDF limit ({limit_mib} MiB); retry with `--max-pdf-mib` / `max_pdf_mib` up to {MAX_ALLOWED_PDF_MIB}"
+                )
+            } else {
+                format!(
+                    "{actual} exceeds {limit_bytes}-byte maximum PDF limit ({MAX_ALLOWED_PDF_MIB} MiB)"
+                )
+            }
+        }
+        PayloadSizeLimit::NonPdfBytes(limit_bytes) => {
+            format!("{actual} exceeds {limit_bytes}-byte limit")
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
