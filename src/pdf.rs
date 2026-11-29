@@ -11,6 +11,7 @@ architecture_component!(Pdf);
 
 mod cmap;
 mod font;
+mod object;
 mod text;
 
 use std::cell::Cell;
@@ -22,6 +23,7 @@ use lopdf::{
     decode_text_string,
 };
 
+use self::object::{resolve_array, resolve_dictionary};
 use self::text::{
     MAX_PDF_PAGE_TEXT_BYTES, PageExtractionOutcome, PdfExtractionBudget, normalize_pdf_page_text,
 };
@@ -670,28 +672,6 @@ const fn object_as_bytes(object: &Object) -> Option<&[u8]> {
     match object {
         Object::String(bytes, _) | Object::Name(bytes) => Some(bytes.as_slice()),
         _ => None,
-    }
-}
-
-fn resolve_dictionary<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Dictionary> {
-    match obj {
-        Object::Dictionary(table) => Some(table),
-        Object::Reference(id) => doc.get_dictionary(*id).ok(),
-        _ => None,
-    }
-}
-
-fn resolve_array<'a>(doc: &'a Document, obj: &'a Object) -> &'a [Object] {
-    match obj {
-        Object::Array(items) => items.as_slice(),
-        Object::Reference(id) => doc
-            .get_object(*id)
-            .ok()
-            .map_or(&[], |resolved| match resolved {
-                Object::Array(items) => items.as_slice(),
-                _ => &[],
-            }),
-        _ => &[],
     }
 }
 

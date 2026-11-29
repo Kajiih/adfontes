@@ -111,9 +111,10 @@ define_architecture! {
     Transport    => [Archive, Model] (owns_external: ["reqwest", "rustls", "rustls_platform_verifier", "ipnet", "mime", "encoding_rs"]),
     /// Pure-Rust PDF page indexing and lossless vector page slicing (`pdf`).
     Pdf          => [Model] (owns_external: ["lopdf"]) (modules: {
-        cmap => [],
-        font => [cmap],
-        text => [font],
+        cmap   => [],
+        object => [],
+        font   => [cmap, object],
+        text   => [font, object],
     }),
     /// Math-preserving HTML5, JATS/RFCXML/Atom XML, RFC, TeX, and title extractors (`extract`).
     Extract      => [Archive, Model] (owns_external: ["cssparser", "cssparser_color", "scraper", "roxmltree", "pulldown_cmark"]) (modules: {

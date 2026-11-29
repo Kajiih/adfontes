@@ -12,6 +12,7 @@ use lopdf::content::Content;
 use lopdf::{DecompressError, Document, Error as LopdfError, Object, ObjectId, Stream};
 
 use super::font::{CollectStep, FontCache, PageFont, StringDecodeState};
+use super::object::object_as_f64;
 use crate::model::{AdfontesError, truncate_utf8_bytes};
 
 pub(super) const MAX_PDF_PAGE_TEXT_BYTES: usize = 512 * 1024;
@@ -762,18 +763,6 @@ fn parse_matrix_operands(operands: &[Object]) -> Option<Affine2D> {
             offset_x,
             offset_y,
         })
-}
-
-fn object_as_f64(object: &Object) -> Option<f64> {
-    match *object {
-        Object::Real(value) => Some(f64::from(value)),
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "PDF numeric coordinates are bounded 2D page-space values"
-        )]
-        Object::Integer(value) => Some(value as f64),
-        _ => None,
-    }
 }
 
 fn unit_baseline(matrix: Affine2D) -> BaselineDir {

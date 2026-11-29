@@ -9,6 +9,7 @@ use lopdf::{
 };
 
 use super::cmap::ForwardToUnicodeCMap;
+use super::object::{object_as_f64, resolve_array, resolve_dictionary};
 use crate::model::AdfontesError;
 
 #[cfg(test)]
@@ -1182,39 +1183,5 @@ fn agl_greek_and_latin_glyph(name: &str) -> Option<&'static str> {
         "Odieresis" => Some("\u{00D6}"),
         "Udieresis" => Some("\u{00DC}"),
         _ => None,
-    }
-}
-
-fn object_as_f64(object: &Object) -> Option<f64> {
-    match *object {
-        Object::Real(value) => Some(f64::from(value)),
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "PDF font metrics are bounded numeric values"
-        )]
-        Object::Integer(value) => Some(value as f64),
-        _ => None,
-    }
-}
-
-fn resolve_dictionary<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Dictionary> {
-    match obj {
-        Object::Dictionary(table) => Some(table),
-        Object::Reference(id) => doc.get_dictionary(*id).ok(),
-        _ => None,
-    }
-}
-
-fn resolve_array<'a>(doc: &'a Document, obj: &'a Object) -> &'a [Object] {
-    match obj {
-        Object::Array(items) => items.as_slice(),
-        Object::Reference(id) => doc
-            .get_object(*id)
-            .ok()
-            .map_or(&[], |resolved| match resolved {
-                Object::Array(items) => items.as_slice(),
-                _ => &[],
-            }),
-        _ => &[],
     }
 }
