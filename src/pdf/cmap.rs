@@ -58,28 +58,31 @@ impl ForwardToUnicodeCMap {
         out: &mut String,
         max_out_bytes: usize,
     ) -> DecodeOutcome {
-        self.decode_bounded_with_codes(bytes, out, max_out_bytes, |_, _| {})
+        self.decode_bounded_with_codes(bytes, out, max_out_bytes, |_, _, _, _| {})
     }
 
-    /// Decodes a PDF string operand into `out` while invoking `on_code(code, code_len)` for each
-    /// segmented character code so callers can sum glyph advances in the same pass.
+    /// Decodes a PDF string operand into `out` while invoking
+    /// `on_glyph(code, code_len, before_len, out)` after each segmented glyph is emitted so
+    /// callers can accumulate glyph advances and apply per-glyph spacing without splitting
+    /// multi-character ligatures.
     pub(super) fn decode_bounded_with_codes<F>(
         &self,
         bytes: &[u8],
         out: &mut String,
         max_out_bytes: usize,
-        mut on_code: F,
+        mut on_glyph: F,
     ) -> DecodeOutcome
     where
-        F: FnMut(u32, u8),
+        F: FnMut(u32, u8, usize, &mut String),
     {
         let mut code_len: u8 = 0;
         let mut code: u32 = 0;
 
         for (index, &byte) in bytes.iter().enumerate() {
             if code_len == MAX_CMAP_CODE_BYTES {
-                on_code(code, code_len);
+                let before_len = out.len();
                 self.emit_or_replace(code, code_len, out);
+                on_glyph(code, code_len, before_len, out);
                 code = 0;
                 code_len = 0;
                 if out.len() > max_out_bytes {
@@ -92,8 +95,9 @@ impl ForwardToUnicodeCMap {
 
             code_len += 1;
             code = (code << u8::BITS) | u32::from(byte);
+            let before_len = out.len();
             if self.try_emit_matched_code(code, code_len, out) {
-                on_code(code, code_len);
+                on_glyph(code, code_len, before_len, out);
                 code = 0;
                 code_len = 0;
                 if out.len() > max_out_bytes {
@@ -106,8 +110,9 @@ impl ForwardToUnicodeCMap {
         }
 
         if code_len > 0 {
-            on_code(code, code_len);
+            let before_len = out.len();
             self.emit_or_replace(code, code_len, out);
+            on_glyph(code, code_len, before_len, out);
             if out.len() > max_out_bytes {
                 return DecodeOutcome {
                     input_bytes_consumed: bytes.len(),

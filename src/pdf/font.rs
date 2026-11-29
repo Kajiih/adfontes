@@ -83,8 +83,7 @@ impl FontCache {
     where
         F: FnOnce(&BTreeMap<Vec<u8>, PageFont<'_>>) -> Result<T, AdfontesError>,
     {
-        let mut fallback_fonts: Vec<(Vec<u8>, Dictionary, FontMetrics, Option<ByteGlyphTable>)> =
-            Vec::new();
+        let mut fallback_fonts: Vec<(Vec<u8>, Dictionary, FontMetrics)> = Vec::new();
         let mut fonts_by_name: BTreeMap<Vec<u8>, PageFont<'_>> = BTreeMap::new();
 
         if let Ok(page_fonts) = doc.get_page_fonts(page_id) {
@@ -110,8 +109,7 @@ impl FontCache {
                         CmapLoadOutcome::Loaded(None) => {
                             let mut stripped = font.clone();
                             stripped.remove(KEY_TO_UNICODE);
-                            let diffs = parse_encoding_differences(doc, &stripped);
-                            fallback_fonts.push((font_name, stripped, metrics, diffs));
+                            fallback_fonts.push((font_name, stripped, metrics));
                             continue;
                         }
                         CmapLoadOutcome::BudgetExhausted => return Ok(None),
@@ -126,15 +124,10 @@ impl FontCache {
             }
         }
 
-        for (font_name, stripped, metrics, diffs) in &fallback_fonts {
-            if let Some(base) = parse_lopdf_font_encoding(doc, stripped, page_number)? {
-                let encoding = match diffs {
-                    Some(table) => PageFontEncoding::Differences {
-                        overrides: table.clone(),
-                        base,
-                    },
-                    None => PageFontEncoding::Lopdf(base),
-                };
+        for (font_name, stripped, metrics) in &fallback_fonts {
+            if let Some(encoding) =
+                self.resolve_non_cmap_encoding(doc, stripped, page_number, remaining_decompressed)?
+            {
                 fonts_by_name.insert(
                     font_name.clone(),
                     PageFont {
@@ -478,12 +471,16 @@ fn decode_to_unicode_string(
     remaining_budget: usize,
 ) -> Result<DecodedString, AdfontesError> {
     let mut metrics = StringMetrics::default();
+    let insert_tc_spaces = state.intra_string_tc_is_space;
     let outcome = cmap.decode_bounded_with_codes(
         bytes,
         state.segment_out,
         remaining_budget,
-        |code, code_len| {
+        |code, code_len, before_len, out| {
             metrics.record_code(font_metrics, code, code_len);
+            if insert_tc_spaces {
+                insert_tc_space_at_glyph_boundary(out, before_len);
+            }
         },
     );
     *state.decoded_input_bytes = state
@@ -510,9 +507,6 @@ fn decode_to_unicode_string(
             step: CollectStep::Truncated,
         });
     }
-    if state.intra_string_tc_is_space && metrics.glyph_count > 1 {
-        insert_intra_string_tc_spaces(state.segment_out, remaining_budget);
-    }
     Ok(DecodedString {
         metrics,
         step: CollectStep::Continue,
@@ -534,13 +528,8 @@ where
         metrics.record_code(font_metrics, u32::from(byte), 1);
         let before_len = state.segment_out.len();
         write_glyph(byte, state.segment_out);
-        if state.intra_string_tc_is_space && before_len > 0 && state.segment_out.len() > before_len
-        {
-            let prev_ws = state.segment_out[..before_len].ends_with(char::is_whitespace);
-            let next_ws = state.segment_out[before_len..].starts_with(char::is_whitespace);
-            if !prev_ws && !next_ws {
-                state.segment_out.insert(before_len, ' ');
-            }
+        if state.intra_string_tc_is_space {
+            insert_tc_space_at_glyph_boundary(state.segment_out, before_len);
         }
         *state.decoded_input_bytes = state.decoded_input_bytes.saturating_add(1);
         if state.segment_out.len() > remaining_budget {
@@ -583,24 +572,15 @@ fn decode_lopdf_chunked_string(
     }
 }
 
-fn insert_intra_string_tc_spaces(segment: &mut String, max_bytes: usize) {
-    let mut spaced = String::with_capacity(segment.len().saturating_mul(2).min(max_bytes));
-    let mut prev_non_ws = false;
-    for character in segment.chars() {
-        let is_ws = character.is_whitespace();
-        if prev_non_ws && !is_ws {
-            if spaced.len() >= max_bytes {
-                break;
-            }
-            spaced.push(' ');
-        }
-        if spaced.len().saturating_add(character.len_utf8()) > max_bytes {
-            break;
-        }
-        spaced.push(character);
-        prev_non_ws = !is_ws;
+fn insert_tc_space_at_glyph_boundary(segment_out: &mut String, before_len: usize) {
+    if before_len == 0 || segment_out.len() <= before_len {
+        return;
     }
-    *segment = spaced;
+    let prev_ws = segment_out[..before_len].ends_with(char::is_whitespace);
+    let next_ws = segment_out[before_len..].starts_with(char::is_whitespace);
+    if !prev_ws && !next_ws {
+        segment_out.insert(before_len, ' ');
+    }
 }
 
 fn parse_lopdf_font_encoding<'a>(
@@ -730,6 +710,7 @@ fn parse_composite_font_metrics(doc: &Document, font: &Dictionary) -> FontMetric
     if let Ok(raw_widths) = cid_font.get(b"W") {
         let width_items = resolve_array(doc, raw_widths);
         parse_cid_w_array(doc, width_items, &mut ranges);
+        ranges = normalize_cid_width_ranges(ranges);
     }
 
     let space_width = lookup_cid_width(&ranges, ASCII_SPACE_CODE)
@@ -797,11 +778,33 @@ fn parse_cid_w_array(doc: &Document, w_array: &[Object], ranges: &mut Vec<CidWid
     }
 }
 
+fn normalize_cid_width_ranges(mut ranges: Vec<CidWidthRange>) -> Vec<CidWidthRange> {
+    ranges.sort_by_key(|range| range.start);
+    let mut normalized: Vec<CidWidthRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(prev) = normalized.last() {
+            if range.start > prev.end {
+                normalized.push(range);
+            } else if range.end > prev.end
+                && let Some(trimmed_start) = prev.end.checked_add(1)
+            {
+                normalized.push(CidWidthRange {
+                    start: trimmed_start,
+                    end: range.end,
+                    width: range.width,
+                });
+            }
+        } else {
+            normalized.push(range);
+        }
+    }
+    normalized
+}
+
 fn lookup_cid_width(ranges: &[CidWidthRange], code: u32) -> Option<f64> {
-    ranges
-        .iter()
-        .find(|range| range.start <= code && code <= range.end)
-        .map(|range| range.width)
+    let idx = ranges.partition_point(|range| range.start <= code);
+    let candidate = idx.checked_sub(1).and_then(|pos| ranges.get(pos))?;
+    (code <= candidate.end).then_some(candidate.width)
 }
 
 fn parse_encoding_differences(doc: &Document, font: &Dictionary) -> Option<ByteGlyphTable> {

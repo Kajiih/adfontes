@@ -297,9 +297,10 @@ fn append_content_stream_bounded(
     }
 
     let compressed_len = stream.content.len();
-    match stream.get_plain_content_with_limit(remaining) {
+    let probe_limit = remaining.max(BOMB_RATIO_MIN_DECOMPRESSED_BYTES);
+    match stream.get_plain_content_with_limit(probe_limit) {
         Ok(decoded) => {
-            if decoded.len() > BOMB_RATIO_MIN_DECOMPRESSED_BYTES
+            if decoded.len() >= BOMB_RATIO_MIN_DECOMPRESSED_BYTES
                 && decoded.len() > compressed_len.saturating_mul(MAX_PAGE_DECOMPRESSION_RATIO)
             {
                 return Err(AdfontesError::SafetyBlock {
@@ -308,16 +309,17 @@ fn append_content_stream_bounded(
                     ),
                 });
             }
+            if decoded.len() > remaining {
+                return Ok(StreamAppendOutcome::TooDense);
+            }
             combined.extend_from_slice(&decoded);
             Ok(StreamAppendOutcome::Appended)
         }
         Err(LopdfError::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
-            if remaining >= BOMB_RATIO_MIN_DECOMPRESSED_BYTES
-                && remaining > compressed_len.saturating_mul(MAX_PAGE_DECOMPRESSION_RATIO)
-            {
+            if probe_limit > compressed_len.saturating_mul(MAX_PAGE_DECOMPRESSION_RATIO) {
                 return Err(AdfontesError::SafetyBlock {
                     reason: format!(
-                        "PDF page {page_number} decompressed content exceeded {remaining}-byte safety ceiling ({MAX_PAGE_DECOMPRESSION_RATIO}x ratio limit)"
+                        "PDF page {page_number} decompressed content exceeded {probe_limit}-byte safety ceiling ({MAX_PAGE_DECOMPRESSION_RATIO}x ratio limit)"
                     ),
                 });
             }
@@ -348,6 +350,7 @@ struct PageTextInterpreter<'a> {
     leading: f64,
     ctm: Affine2D,
     ctm_stack: Vec<Affine2D>,
+    ctm_overflow_depth: usize,
     tm: Affine2D,
     tlm: Affine2D,
     last_cursor: Option<TextCursor>,
@@ -368,6 +371,7 @@ impl<'a> PageTextInterpreter<'a> {
             leading: 0.0,
             ctm: Affine2D::IDENTITY,
             ctm_stack: Vec::new(),
+            ctm_overflow_depth: 0,
             tm: Affine2D::IDENTITY,
             tlm: Affine2D::IDENTITY,
             last_cursor: None,
@@ -397,10 +401,14 @@ impl<'a> PageTextInterpreter<'a> {
             "q" => {
                 if self.ctm_stack.len() < MAX_CTM_STACK_DEPTH {
                     self.ctm_stack.push(self.ctm);
+                } else {
+                    self.ctm_overflow_depth = self.ctm_overflow_depth.saturating_add(1);
                 }
             }
             "Q" => {
-                if let Some(saved) = self.ctm_stack.pop() {
+                if self.ctm_overflow_depth > 0 {
+                    self.ctm_overflow_depth -= 1;
+                } else if let Some(saved) = self.ctm_stack.pop() {
                     self.ctm = saved;
                 }
             }
