@@ -2406,4 +2406,57 @@ mod tests {
         );
         assert_eq!(summary.coverage(), expected);
     }
+
+    #[rstest]
+    #[case(1, BYTES_PER_MIB)]
+    #[case(MAX_ALLOWED_PDF_MIB, usize::from(MAX_ALLOWED_PDF_MIB) * BYTES_PER_MIB)]
+    fn accepts_valid_pdf_byte_limit_mib_bounds(#[case] mib: u16, #[case] expected_bytes: usize) {
+        let limit = PdfByteLimit::from_mib(mib).unwrap();
+        assert_eq!(limit.mib(), mib);
+        assert_eq!(limit.bytes(), expected_bytes);
+    }
+
+    #[rstest]
+    #[case(0)]
+    #[case(MAX_ALLOWED_PDF_MIB + 1)]
+    fn rejects_out_of_range_pdf_byte_limit_mib(#[case] mib: u16) {
+        let error = PdfByteLimit::from_mib(mib).unwrap_err();
+        assert!(matches!(error, AdfontesError::InvalidTarget { .. }));
+    }
+
+    #[rstest]
+    #[case(
+        Some(120_000_000),
+        PayloadSizeLimit::Pdf(PdfByteLimit::DEFAULT),
+        "payload too large for `https://example.org/book.pdf`: HTTP Content-Length 120000000 exceeds 104857600-byte PDF limit (100 MiB); retry with `--max-pdf-mib` / `max_pdf_mib` up to 256",
+        "PDF exceeds 100 MiB limit"
+    )]
+    #[case(
+        None,
+        PayloadSizeLimit::Pdf(PdfByteLimit::from_mib(MAX_ALLOWED_PDF_MIB).unwrap()),
+        "payload too large for `https://example.org/book.pdf`: HTTP response body exceeds 268435456-byte maximum PDF limit (256 MiB)",
+        "PDF exceeds 256 MiB limit"
+    )]
+    #[case(
+        Some(30_000_000),
+        PayloadSizeLimit::NonPdfBytes(26_214_400),
+        "payload too large for `https://example.org/book.pdf`: HTTP Content-Length 30000000 exceeds 26214400-byte limit",
+        "payload exceeds 26214400-byte limit"
+    )]
+    fn formats_payload_too_large_retry_hints_by_limit_kind(
+        #[case] declared_bytes: Option<u64>,
+        #[case] limit: PayloadSizeLimit,
+        #[case] expected_message: &str,
+        #[case] expected_concise_detail: &str,
+    ) {
+        let message = AdfontesError::PayloadTooLarge {
+            url: "https://example.org/book.pdf".to_owned(),
+            declared_bytes,
+            limit,
+        }
+        .to_string();
+
+        assert_eq!(message, expected_message);
+        assert_eq!(limit.concise_detail(), expected_concise_detail);
+    }
 }

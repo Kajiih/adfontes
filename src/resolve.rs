@@ -937,7 +937,7 @@ async fn try_oa_pdf_pool(
             }
             Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
             Err(other) => {
-                session.record_endpoint_failure(ENDPOINT_OA_PDF, other.to_string());
+                session.record_endpoint_failure(ENDPOINT_OA_PDF, concise_error_detail(&other));
             }
         }
     }
@@ -2963,6 +2963,60 @@ mod tests {
                 ..
             } if limit == one_mib
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waterfall_records_concise_oa_pdf_size_limit_failure() {
+        let atom = indoc! {r#"
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+              <entry>
+                <title>Oversized Monograph</title>
+                <published>2024-01-01T00:00:00Z</published>
+                <arxiv:doi>10.1000/only-huge-oa</arxiv:doi>
+              </entry>
+            </feed>
+        "#};
+        let server = MockServer::start().await;
+        let openalex_json = serde_json::json!({
+            "locations": [
+                { "is_oa": true, "pdf_url": format!("{}/huge.pdf", server.uri()) }
+            ]
+        });
+        let oversized_pdf = vec![b'P'; 1_048_577];
+        Mock::given(method("GET"))
+            .and(path_regex("^/api/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(atom, "application/xml"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openalex/works/https://doi.org/10.1000/only-huge-oa"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(openalex_json))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/huge.pdf"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(oversized_pdf, "application/pdf"))
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let config = resolver_config_for(&server.uri(), None);
+        let one_mib = PdfByteLimit::from_mib(1).unwrap();
+        let target = ParsedTarget::parse("2401.00088").unwrap();
+
+        let doc = resolve_target(&target, &client, &config, one_mib)
+            .await
+            .unwrap();
+        let ExtractedPayload::MetadataOnly {
+            reason: UnavailableReason::UpstreamUnavailable { detail },
+        } = doc.payload
+        else {
+            panic!("expected MetadataOnly UpstreamUnavailable payload");
+        };
+
+        assert!(detail.contains("oa-pdf: PDF exceeds 1 MiB limit"));
+        assert!(!detail.contains("payload too large for"));
     }
 
     #[test]
