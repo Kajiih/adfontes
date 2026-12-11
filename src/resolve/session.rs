@@ -8,8 +8,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 use super::providers::{DiscoveryParts, ProviderDiscovery};
 use crate::model::{
-    ExtractedDocument, ExtractedPayload, FallbackSkip, HttpUrl, ScholarlyId, ScholarlyIdKey,
-    TextFormat, UnavailableReason, WorkMetadata, classify_known_scholarly_url,
+    ExtractedDocument, ExtractedPayload, FallbackSkip, HttpUrl, PdfByteLimit, ScholarlyId,
+    ScholarlyIdKey, TextFormat, UnavailableReason, WorkMetadata, classify_known_scholarly_url,
 };
 
 const MAX_RECLASSIFICATION_DEPTH: u8 = 3;
@@ -83,6 +83,25 @@ pub(super) struct UnavailableTrace {
     pub(super) failure_summary: String,
 }
 
+/// Open-access PDF candidate that exceeded the active [`PdfByteLimit`] ceiling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OversizedPdf {
+    pub(super) url: String,
+    pub(super) declared_bytes: Option<u64>,
+    pub(super) limit: PdfByteLimit,
+}
+
+/// Terminal outcome when a scholarly waterfall exhausts all full-text and PDF candidates.
+#[derive(Debug)]
+pub(super) enum UnavailableOutcome {
+    /// Bibliographic metadata was retrieved while no open-access full text or PDF succeeded.
+    MetadataOnly(Box<ExtractedDocument>),
+    /// At least one open-access PDF exceeded the active PDF size limit and no smaller copy succeeded.
+    OversizedPdf(OversizedPdf),
+    /// Neither full text nor bibliographic metadata could be retrieved.
+    TransportFailed(UnavailableTrace),
+}
+
 /// Pure work-resolution state machine spanning all equivalent identifiers for one scholarly work.
 #[derive(Debug)]
 pub(super) struct WorkResolution {
@@ -97,6 +116,7 @@ pub(super) struct WorkResolution {
     hub_queue: VecDeque<FrontierEntry>,
     oa_pool: OaFallbackPool,
     deferred_fallback: Option<DeferredFallback>,
+    oversized_pdf: Option<OversizedPdf>,
     trace: ResolutionTrace,
 }
 
@@ -125,6 +145,7 @@ impl WorkResolution {
             hub_queue: VecDeque::new(),
             oa_pool: OaFallbackPool::default(),
             deferred_fallback: None,
+            oversized_pdf: None,
             trace: ResolutionTrace::default(),
         };
         session.enqueue_alias(caller_id, 0);
@@ -285,6 +306,25 @@ impl WorkResolution {
         self.trace.record_structured_skip(endpoint, reason);
     }
 
+    pub(super) fn record_oversized_pdf(
+        &mut self,
+        url: String,
+        declared_bytes: Option<u64>,
+        limit: PdfByteLimit,
+    ) {
+        let should_replace = self
+            .oversized_pdf
+            .as_ref()
+            .is_none_or(|existing| existing.declared_bytes.is_none() && declared_bytes.is_some());
+        if should_replace {
+            self.oversized_pdf = Some(OversizedPdf {
+                url,
+                declared_bytes,
+                limit,
+            });
+        }
+    }
+
     pub(super) fn finish_full_text(mut self, resolved: ResolvedText) -> ExtractedDocument {
         self.metadata.source_url = Some(resolved.source_url);
         if resolved.origin.canonical_key() != self.caller_key {
@@ -324,7 +364,10 @@ impl WorkResolution {
     pub(super) fn finish_unavailable(
         mut self,
         fallback_source_url: Option<HttpUrl>,
-    ) -> Result<ExtractedDocument, UnavailableTrace> {
+    ) -> UnavailableOutcome {
+        if let Some(oversized) = self.oversized_pdf {
+            return UnavailableOutcome::OversizedPdf(oversized);
+        }
         let failure_summary = self.trace.failure_summary();
         if self.saw_metadata {
             if self.metadata.source_url.is_none() {
@@ -341,14 +384,14 @@ impl WorkResolution {
             } else {
                 UnavailableReason::NoOpenAccessCopy
             };
-            return Ok(ExtractedDocument {
+            return UnavailableOutcome::MetadataOnly(Box::new(ExtractedDocument {
                 metadata: self.metadata,
                 payload: ExtractedPayload::MetadataOnly { reason },
                 raw_bytes_fetched: 0,
-            });
+            }));
         }
 
-        Err(UnavailableTrace { failure_summary })
+        UnavailableOutcome::TransportFailed(UnavailableTrace { failure_summary })
     }
 }
 
@@ -637,19 +680,44 @@ mod tests {
     }
 
     #[test]
-    fn finish_unavailable_distinguishes_metadata_only_from_transport_trace() {
+    fn finish_unavailable_distinguishes_metadata_only_oversized_pdf_and_transport_trace() {
         let arxiv = ScholarlyId::parse("2409.13740").unwrap();
         let mut with_meta = WorkResolution::new(arxiv.clone(), None, &[]);
         with_meta.mark_metadata_seen();
         with_meta.record_endpoint_failure("arxiv-html", "HTTP 404");
         let fallback_url = HttpUrl::parse("https://arxiv.org/abs/2409.13740").unwrap();
-        let meta_doc = with_meta
-            .finish_unavailable(Some(fallback_url.clone()))
-            .unwrap();
+        let UnavailableOutcome::MetadataOnly(meta_doc) =
+            with_meta.finish_unavailable(Some(fallback_url.clone()))
+        else {
+            panic!("expected MetadataOnly outcome");
+        };
+
+        let doi = ScholarlyId::parse("10.1000/oversized-only").unwrap();
+        let one_mib = PdfByteLimit::from_mib(1).unwrap();
+        let mut with_oversized = WorkResolution::new(doi, None, &[]);
+        with_oversized.mark_metadata_seen();
+        with_oversized.record_oversized_pdf(
+            "https://mirror-a.example.org/unknown-len.pdf".to_owned(),
+            None,
+            one_mib,
+        );
+        with_oversized.record_oversized_pdf(
+            "https://mirror-b.example.org/declared.pdf".to_owned(),
+            Some(2_097_152),
+            one_mib,
+        );
+        let UnavailableOutcome::OversizedPdf(oversized) = with_oversized.finish_unavailable(None)
+        else {
+            panic!("expected OversizedPdf outcome");
+        };
 
         let mut without_meta = WorkResolution::new(arxiv, None, &[]);
         without_meta.record_endpoint_failure("atom", "HTTP 503");
-        let trace_error = without_meta.finish_unavailable(None).unwrap_err();
+        let UnavailableOutcome::TransportFailed(trace_error) =
+            without_meta.finish_unavailable(None)
+        else {
+            panic!("expected TransportFailed outcome");
+        };
 
         assert_eq!(meta_doc.metadata.source_url, Some(fallback_url));
         assert_eq!(
@@ -658,6 +726,14 @@ mod tests {
                 reason: UnavailableReason::UpstreamUnavailable {
                     detail: "arxiv-html: HTTP 404".to_owned(),
                 }
+            }
+        );
+        assert_eq!(
+            oversized,
+            OversizedPdf {
+                url: "https://mirror-b.example.org/declared.pdf".to_owned(),
+                declared_bytes: Some(2_097_152),
+                limit: one_mib,
             }
         );
         assert_eq!(trace_error.failure_summary, "atom: HTTP 503");

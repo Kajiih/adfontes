@@ -23,16 +23,17 @@ use self::content::{
 };
 use self::providers::{JsonDoc, ProviderDiscovery};
 use self::session::{
-    AliasEnqueue, DeferredFallback, FrontierEntry, ResolvedPdf, ResolvedText, UnavailableTrace,
-    WorkResolution, is_structured_repository,
+    AliasEnqueue, DeferredFallback, FrontierEntry, ResolvedPdf, ResolvedText, UnavailableOutcome,
+    UnavailableTrace, WorkResolution, is_structured_repository,
 };
 use crate::extract::{
     JatsExtraction, clean_rfc_text, extract_arxiv_source_archive, extract_jats_xml,
     extract_rfc_xml, parse_arxiv_atom_feed,
 };
 use crate::model::{
-    AdfontesError, ArxivId, Doi, ExtractedDocument, HttpUrl, ParsedTarget, PdfByteLimit, PmcId,
-    Pmid, RfcNumber, ScholarlyId, TextFormat, WorkMetadata, classify_known_scholarly_url,
+    AdfontesError, ArxivId, Doi, ExtractedDocument, HttpUrl, ParsedTarget, PayloadSizeLimit,
+    PdfByteLimit, PmcId, Pmid, RfcNumber, ScholarlyId, TextFormat, WorkMetadata,
+    classify_known_scholarly_url,
 };
 use crate::transport::{HttpClient, HttpResponse};
 
@@ -154,9 +155,9 @@ impl ResolverConfig {
 /// # Errors
 ///
 /// Propagates [`AdfontesError::SafetyBlock`] immediately if any transport, archive, or XML safety
-/// ceiling trips, [`AdfontesError::PayloadTooLarge`] when a direct URL exceeds its byte limit, or
-/// [`AdfontesError::Transport`] when all upstream endpoints fail without yielding bibliographic
-/// metadata.
+/// ceiling trips, [`AdfontesError::PayloadTooLarge`] when a direct URL or the only available
+/// open-access PDF exceeds its active byte limit, or [`AdfontesError::Transport`] when all
+/// upstream endpoints fail without yielding bibliographic metadata.
 pub async fn resolve_target(
     target: &ParsedTarget,
     client: &HttpClient,
@@ -390,8 +391,13 @@ async fn resolve_work(
 
     let fallback_url = fallback_metadata_source_url(caller_id, config);
     match session.finish_unavailable(fallback_url) {
-        Ok(doc) => Ok(doc),
-        Err(trace) => Err(build_caller_transport_error(
+        UnavailableOutcome::MetadataOnly(doc) => Ok(*doc),
+        UnavailableOutcome::OversizedPdf(oversized) => Err(AdfontesError::PayloadTooLarge {
+            url: oversized.url,
+            declared_bytes: oversized.declared_bytes,
+            limit: PayloadSizeLimit::Pdf(oversized.limit),
+        }),
+        UnavailableOutcome::TransportFailed(trace) => Err(build_caller_transport_error(
             caller_id, &trace, budget, config,
         )),
     }
@@ -619,6 +625,17 @@ async fn try_arxiv_source_endpoint(
             session.record_structured_skip(ENDPOINT_ARXIV_SRC, format!("HTTP {}", resp.status));
         }
         Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
+        Err(AdfontesError::PayloadTooLarge {
+            url,
+            declared_bytes,
+            limit: PayloadSizeLimit::Pdf(pdf_limit),
+        }) => {
+            session.record_structured_skip(
+                ENDPOINT_ARXIV_SRC,
+                PayloadSizeLimit::Pdf(pdf_limit).concise_detail(),
+            );
+            session.record_oversized_pdf(url, declared_bytes, pdf_limit);
+        }
         Err(other) => {
             session.record_structured_skip(ENDPOINT_ARXIV_SRC, concise_error_detail(&other));
         }
@@ -936,6 +953,17 @@ async fn try_oa_pdf_pool(
                 session.record_endpoint_failure(ENDPOINT_OA_PDF, format!("HTTP {}", resp.status));
             }
             Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
+            Err(AdfontesError::PayloadTooLarge {
+                url,
+                declared_bytes,
+                limit: PayloadSizeLimit::Pdf(pdf_limit),
+            }) => {
+                session.record_endpoint_failure(
+                    ENDPOINT_OA_PDF,
+                    PayloadSizeLimit::Pdf(pdf_limit).concise_detail(),
+                );
+                session.record_oversized_pdf(url, declared_bytes, pdf_limit);
+            }
             Err(other) => {
                 session.record_endpoint_failure(ENDPOINT_OA_PDF, concise_error_detail(&other));
             }
@@ -967,6 +995,17 @@ async fn try_oa_landing_pool(
                 }
             }
             Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
+            Err(AdfontesError::PayloadTooLarge {
+                url,
+                declared_bytes,
+                limit: PayloadSizeLimit::Pdf(pdf_limit),
+            }) => {
+                session.record_endpoint_failure(
+                    ENDPOINT_OA_PDF,
+                    PayloadSizeLimit::Pdf(pdf_limit).concise_detail(),
+                );
+                session.record_oversized_pdf(url, declared_bytes, pdf_limit);
+            }
             Err(_) => {}
         }
     }
@@ -1287,7 +1326,7 @@ mod tests {
     use wiremock::{Mock, MockServer, Request as WiremockRequest, ResponseTemplate};
 
     use super::*;
-    use crate::model::{ExtractedPayload, PayloadSizeLimit, UnavailableReason};
+    use crate::model::{ExtractedPayload, UnavailableReason};
     use crate::transport::TransportConfig;
 
     fn resolver_config_for(base_url: &str, contact_email: Option<&str>) -> ResolverConfig {
@@ -2965,8 +3004,14 @@ mod tests {
         ));
     }
 
+    #[rstest]
+    #[case("10.1000/only-huge-oa")]
+    #[case("2401.00088")]
+    #[case("10.1000/only-huge-landing")]
     #[tokio::test(flavor = "current_thread")]
-    async fn waterfall_records_concise_oa_pdf_size_limit_failure() {
+    async fn scholarly_waterfalls_surface_payload_too_large_when_only_oa_pdf_exceeds_limit(
+        #[case] raw_target: &str,
+    ) {
         let atom = indoc! {r#"
             <?xml version="1.0" encoding="UTF-8"?>
             <feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
@@ -2978,12 +3023,22 @@ mod tests {
             </feed>
         "#};
         let server = MockServer::start().await;
-        let openalex_json = serde_json::json!({
+        let openalex_pdf_json = serde_json::json!({
+            "title": "Oversized Monograph",
+            "publication_year": 2024,
             "locations": [
                 { "is_oa": true, "pdf_url": format!("{}/huge.pdf", server.uri()) }
             ]
         });
-        let oversized_pdf = vec![b'P'; 1_048_577];
+        let openalex_landing_json = serde_json::json!({
+            "title": "Oversized Landing Monograph",
+            "publication_year": 2024,
+            "locations": [
+                { "is_oa": true, "landing_page_url": format!("{}/landing-pdf", server.uri()) }
+            ]
+        });
+        let mut oversized_pdf = b"%PDF-1.7\n".to_vec();
+        oversized_pdf.resize(1_048_577, b'0');
         Mock::given(method("GET"))
             .and(path_regex("^/api/query"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(atom, "application/xml"))
@@ -2991,11 +3046,25 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/openalex/works/https://doi.org/10.1000/only-huge-oa"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(openalex_json))
+            .respond_with(ResponseTemplate::new(200).set_body_json(openalex_pdf_json))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/openalex/works/https://doi.org/10.1000/only-huge-landing",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(openalex_landing_json))
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/huge.pdf"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(oversized_pdf.clone(), "application/pdf"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/landing-pdf"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(oversized_pdf, "application/pdf"))
             .mount(&server)
             .await;
@@ -3003,20 +3072,77 @@ mod tests {
         let client = http_client_for(&[*server.address()]);
         let config = resolver_config_for(&server.uri(), None);
         let one_mib = PdfByteLimit::from_mib(1).unwrap();
-        let target = ParsedTarget::parse("2401.00088").unwrap();
+        let two_mib = PdfByteLimit::from_mib(2).unwrap();
+        let target = ParsedTarget::parse(raw_target).unwrap();
 
-        let doc = resolve_target(&target, &client, &config, one_mib)
+        let error = resolve_target(&target, &client, &config, one_mib)
+            .await
+            .unwrap_err();
+        let retried = resolve_target(&target, &client, &config, two_mib)
             .await
             .unwrap();
+
+        assert!(matches!(
+            error,
+            AdfontesError::PayloadTooLarge {
+                declared_bytes: Some(1_048_577),
+                limit: PayloadSizeLimit::Pdf(limit),
+                ..
+            } if limit == one_mib
+        ));
+        assert!(error.to_string().contains("retry with `--max-pdf-mib`"));
+        assert!(matches!(
+            retried.payload,
+            ExtractedPayload::Pdf { ref bytes, .. } if bytes.len() == 1_048_577
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oversized_non_pdf_oa_endpoint_stays_metadata_only_with_concise_detail() {
+        let atom = indoc! {r#"
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <entry>
+                <title>Broken HTML Mirror</title>
+                <published>2024-01-01T00:00:00Z</published>
+              </entry>
+            </feed>
+        "#};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/api/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(atom, "application/xml"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pdf/2401.00089.pdf"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(vec![b'x'; 1_024], "text/html"))
+            .mount(&server)
+            .await;
+
+        let mut transport_config = TransportConfig::default();
+        transport_config
+            .allowed_loopback_addrs
+            .insert(*server.address());
+        transport_config.max_response_bytes = 512;
+        let client = HttpClient::new(transport_config);
+        let config = resolver_config_for(&server.uri(), None);
+        let doc = resolve_target(
+            &ParsedTarget::parse("2401.00089").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+
         let ExtractedPayload::MetadataOnly {
             reason: UnavailableReason::UpstreamUnavailable { detail },
         } = doc.payload
         else {
             panic!("expected MetadataOnly UpstreamUnavailable payload");
         };
-
-        assert!(detail.contains("oa-pdf: PDF exceeds 1 MiB limit"));
-        assert!(!detail.contains("payload too large for"));
+        assert!(detail.contains("oa-pdf: payload exceeds 512-byte limit"));
     }
 
     #[test]
