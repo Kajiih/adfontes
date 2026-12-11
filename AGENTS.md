@@ -24,7 +24,7 @@ Run the narrowest verification checks covering your changes, and run the full ga
 - `Pdf` owns pure-Rust PDF indexing and lossless vector page slicing (`lopdf`).
 - `Extract` owns math-preserving HTML5, XML, RFC, TeX, and CommonMark TOC extractors (`cssparser`, `cssparser-color`, `scraper`, `roxmltree`, `pulldown-cmark`).
 - `Resolve` (`src/resolve.rs`, `src/resolve/content.rs`, `src/resolve/providers.rs`, and `src/resolve/session.rs`) is strictly filesystem-free (no `std::fs` writes or staging) and drives asynchronous scholarly retrieval waterfalls.
-- `Stage` (`src/stage.rs`, `src/stage/manifest.rs`, `src/stage/sandbox.rs`) is strictly network-free (no `Transport` or `Resolve` imports) and owns `sha2`, `tempfile`, `rustix`, and `dunce`.
+- `Stage` (`src/stage.rs`, `src/stage/manifest.rs`, `src/stage/sandbox.rs`) is strictly network-free (no `Transport` or `Resolve` imports) and owns `sha2`, `tempfile`, and `rustix`.
 - `Mcp` (`Mcp => [Stage, Model]`) is strictly synchronous and network-free, owns `serde`, and exposes newline-delimited JSON-RPC `2.0` stdio tools (`fetch`, `slice_pdf`) over an injected synchronous fetcher callback.
 - `Cli` owns `clap`, startup environment binding (`CliEnv::from_env()`), and the single-threaded `tokio` runtime bridging `fetch` and `mcp` to async `Resolve`/`Transport`.
 - `Bin` (`src/bin/adfontes.rs`) delegates to `adfontes::cli::run_from_args`, and `crates/adfontes-py` delegates to `adfontes::cli::run_from_args_with_interrupt` so Python `SIGINT`/`KeyboardInterrupt` interrupts blocked MCP stdio reads and async `fetch` network I/O cleanly.

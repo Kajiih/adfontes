@@ -247,7 +247,6 @@ fn stage_optional_pdf_text(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -255,15 +254,8 @@ mod tests {
     use crate::pdf::{build_test_cmap_bomb_pdf, build_test_pdf};
 
     fn assert_owner_only_file(path: &Path) {
-        #[cfg(unix)]
-        {
-            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-        }
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

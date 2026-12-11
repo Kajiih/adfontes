@@ -1,23 +1,15 @@
-//! Confined filesystem staging policy, symlink/reparse guards, and atomic `0600` file writes.
+//! Confined filesystem staging policy, symlink guards, and atomic `0600` file writes.
+
+#[cfg(not(unix))]
+compile_error!("adfontes supports Unix/POSIX platforms only");
 
 use std::ffi::{OsStr, OsString};
-use std::fs;
-#[cfg(unix)]
-use std::fs::File;
-#[cfg(not(unix))]
-use std::fs::{DirBuilder, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write as _};
-#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-#[cfg(windows)]
-use std::os::windows::fs::MetadataExt as WindowsMetadataExt;
-#[cfg(any(windows, test))]
-use std::path::Prefix;
 use std::path::{Component, Path, PathBuf};
 
-#[cfg(unix)]
 use rustix::fs::{CWD, Mode, OFlags, fchmod, mkdirat, openat};
-#[cfg(unix)]
 use rustix::io::Errno;
 use tempfile::Builder as TempFileBuilder;
 
@@ -25,22 +17,16 @@ use crate::model::{AdfontesError, MAX_ALLOWED_PDF_BYTES};
 
 const MAX_LOCAL_PDF_BYTES: u64 = MAX_ALLOWED_PDF_BYTES as u64;
 const DEFAULT_STAGING_NAME: &str = "adfontes";
-#[cfg(unix)]
 const LABEL_STAGING_ROOT: &str = "staging root";
 const LABEL_STAGING_PATH: &str = "staging path";
-#[cfg(unix)]
 const FILE_MODE_OWNER_ONLY: u32 = 0o600;
-#[cfg(unix)]
 const MODE_GROUP_OTHER_MASK: u32 = 0o077;
-#[cfg(unix)]
 const DIR_OPEN_FLAGS: OFlags = OFlags::from_bits_retain(
     OFlags::RDONLY.bits()
         | OFlags::DIRECTORY.bits()
         | OFlags::NOFOLLOW.bits()
         | OFlags::CLOEXEC.bits(),
 );
-#[cfg(windows)]
-const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 const FORBIDDEN_PATH_SEGMENTS: &[&str] = &[".git", ".jj", ".hg", ".ssh", ".gnupg", ".aws", ".kube"];
 const FORBIDDEN_HOME_ROOTS: &[&[&str]] = &[
@@ -57,7 +43,7 @@ pub struct StagingPolicy {
     pub temp_dir: PathBuf,
     /// Conventional Unix `/tmp` root (resolves to `/private/tmp` on macOS).
     pub system_tmp_dir: PathBuf,
-    /// User home directory (`HOME` / `USERPROFILE`), when available.
+    /// User home directory (`HOME`), when available.
     pub home_dir: Option<PathBuf>,
     /// Optional operator-configured default staging root (`ADFONTES_STAGING_DIR`).
     pub configured_staging_dir: Option<PathBuf>,
@@ -69,7 +55,6 @@ pub struct StagingPolicy {
     /// Disables local PDF slicing when `ADFONTES_DISABLE_PDF_SLICE` is truthy.
     pub disable_pdf_slice: bool,
     /// Effective Unix UID verified against existing staging directories.
-    #[cfg(unix)]
     pub effective_uid: u32,
 }
 
@@ -79,7 +64,6 @@ impl StagingPolicy {
     pub fn from_env() -> Self {
         let home_dir = std::env::var_os("HOME")
             .filter(|val| !val.is_empty())
-            .or_else(|| std::env::var_os("USERPROFILE").filter(|val| !val.is_empty()))
             .map(PathBuf::from);
         let configured_staging_dir = std::env::var_os("ADFONTES_STAGING_DIR")
             .filter(|val| !val.is_empty())
@@ -107,7 +91,6 @@ impl StagingPolicy {
             extra_allowed_roots,
             forbidden_path_prefixes,
             disable_pdf_slice,
-            #[cfg(unix)]
             effective_uid: rustix::process::geteuid().as_raw(),
         }
     }
@@ -166,7 +149,7 @@ pub(super) fn read_bounded_confined_pdf(
     reject_forbidden_path(&abs_pdf, policy)?;
 
     let allowed_roots = collect_allowed_roots(policy)?;
-    let matched = match_allowed_root(&abs_pdf, &allowed_roots, policy)?;
+    let matched = match_allowed_root(&abs_pdf, &allowed_roots)?;
     let Some((file_name, parent_dirs)) = matched.tail.split_last() else {
         return Err(AdfontesError::SafetyBlock {
             reason: format!(
@@ -179,42 +162,7 @@ pub(super) fn read_bounded_confined_pdf(
     let canonical_pdf = join_normal_segments(&matched.root.canonical, &matched.tail);
     reject_forbidden_path(&canonical_pdf, policy)?;
 
-    #[cfg(unix)]
-    let file =
-        open_confined_pdf_unix(matched.root, parent_dirs, file_name, &canonical_pdf, policy)?;
-
-    #[cfg(not(unix))]
-    let (file, canonical_pdf) = {
-        let _ = file_name;
-        verify_non_unix_no_symlink_ancestors(&matched.root.canonical, parent_dirs, &canonical_pdf)?;
-        let lstat = fs::symlink_metadata(&canonical_pdf).map_err(|source| AdfontesError::Io {
-            context: format!("statting PDF `{}`", canonical_pdf.display()),
-            source,
-        })?;
-        if is_symlink_or_reparse(&lstat) || !lstat.is_file() {
-            return Err(AdfontesError::SafetyBlock {
-                reason: format!(
-                    "PDF path `{}` must be a regular non-symlink file",
-                    canonical_pdf.display()
-                ),
-            });
-        }
-        let verified_pdf = finalize_canonical_confined_path(
-            &canonical_pdf,
-            &matched.root.canonical,
-            policy,
-            "canonicalizing PDF",
-            "canonical PDF path",
-        )?;
-        let opened = OpenOptions::new()
-            .read(true)
-            .open(&verified_pdf)
-            .map_err(|source| AdfontesError::Io {
-                context: format!("opening PDF `{}`", verified_pdf.display()),
-                source,
-            })?;
-        (opened, verified_pdf)
-    };
+    let file = open_confined_pdf(matched.root, parent_dirs, file_name, &canonical_pdf, policy)?;
 
     let fstat = file.metadata().map_err(|source| AdfontesError::Io {
         context: format!("inspecting opened PDF `{}`", canonical_pdf.display()),
@@ -275,16 +223,13 @@ pub(super) fn write_file_atomic(destination: &Path, bytes: &[u8]) -> Result<(), 
             context: format!("creating temp file in `{}`", parent.display()),
             source,
         })?;
-    #[cfg(unix)]
-    {
-        let perms = fs::Permissions::from_mode(FILE_MODE_OWNER_ONLY);
-        temp.as_file()
-            .set_permissions(perms)
-            .map_err(|source| AdfontesError::Io {
-                context: format!("setting 0600 permissions in `{}`", parent.display()),
-                source,
-            })?;
-    }
+    let perms = fs::Permissions::from_mode(FILE_MODE_OWNER_ONLY);
+    temp.as_file()
+        .set_permissions(perms)
+        .map_err(|source| AdfontesError::Io {
+            context: format!("setting 0600 permissions in `{}`", parent.display()),
+            source,
+        })?;
     temp.write_all(bytes).map_err(|source| AdfontesError::Io {
         context: format!("writing temp file in `{}`", parent.display()),
         source,
@@ -353,7 +298,7 @@ fn plan_confined_staging_dir(
     reject_forbidden_path(&abs_candidate, policy)?;
 
     let allowed_roots = collect_allowed_roots(policy)?;
-    let matched = match_allowed_root(&abs_candidate, &allowed_roots, policy)?;
+    let matched = match_allowed_root(&abs_candidate, &allowed_roots)?;
     let mut relative_tail = matched.tail;
 
     // Never write directly into shared world-writable `/tmp` or non-private temp root; use a
@@ -382,19 +327,17 @@ struct AllowedRoot {
     canonical: PathBuf,
     aliases: Vec<PathBuf>,
     is_shared_temp: bool,
-    #[cfg(unix)]
     enforce_mode_on_root: bool,
 }
 
 fn collect_allowed_roots(policy: &StagingPolicy) -> Result<Vec<AllowedRoot>, AdfontesError> {
     let mut roots = Vec::new();
-    let canon_system_tmp = dunce::canonicalize(&policy.system_tmp_dir).ok();
+    let canon_system_tmp = fs::canonicalize(&policy.system_tmp_dir).ok();
     if let Some(ref canonical) = canon_system_tmp {
         roots.push(AllowedRoot {
             canonical: canonical.clone(),
             aliases: unique_aliases(canonical, &normalize_lexical_only(&policy.system_tmp_dir)),
             is_shared_temp: true,
-            #[cfg(unix)]
             enforce_mode_on_root: false,
         });
     }
@@ -410,7 +353,7 @@ fn collect_allowed_roots(policy: &StagingPolicy) -> Result<Vec<AllowedRoot>, Adf
     let abs_temp = normalize_candidate_path(&policy.temp_dir)?;
     reject_overbroad_temp_root(&abs_temp, canon_system_tmp.as_deref(), policy)?;
     reject_forbidden_path(&abs_temp, policy)?;
-    if let Ok(canonical_temp) = dunce::canonicalize(&abs_temp) {
+    if let Ok(canonical_temp) = fs::canonicalize(&abs_temp) {
         reject_overbroad_temp_root(&canonical_temp, canon_system_tmp.as_deref(), policy)?;
         reject_forbidden_path(&canonical_temp, policy)?;
         let is_shared = is_temp_dir_shared(&canonical_temp, canon_system_tmp.as_deref(), policy);
@@ -420,7 +363,6 @@ fn collect_allowed_roots(policy: &StagingPolicy) -> Result<Vec<AllowedRoot>, Adf
                 aliases: unique_aliases(&canonical_temp, &abs_temp),
                 canonical: canonical_temp,
                 is_shared_temp: is_shared,
-                #[cfg(unix)]
                 enforce_mode_on_root: false,
             },
         );
@@ -452,9 +394,6 @@ fn validate_configured_staging_root(
     policy: &StagingPolicy,
     enforce_mode_on_root: bool,
 ) -> Result<AllowedRoot, AdfontesError> {
-    #[cfg(not(unix))]
-    let _ = enforce_mode_on_root;
-
     let abs_configured = normalize_candidate_path(configured)?;
     reject_overbroad_root(&abs_configured, policy)?;
     reject_forbidden_path(&abs_configured, policy)?;
@@ -467,7 +406,6 @@ fn validate_configured_staging_root(
         aliases: unique_aliases(&canonical_configured, &abs_configured),
         canonical: canonical_configured,
         is_shared_temp: false,
-        #[cfg(unix)]
         enforce_mode_on_root,
     })
 }
@@ -477,12 +415,7 @@ fn push_unique_root(roots: &mut Vec<AllowedRoot>, candidate: AllowedRoot) {
         .iter_mut()
         .find(|root| root.canonical == candidate.canonical)
     {
-        #[cfg(unix)]
-        {
-            existing.enforce_mode_on_root |= candidate.enforce_mode_on_root;
-        }
-        #[cfg(not(unix))]
-        let _ = existing;
+        existing.enforce_mode_on_root |= candidate.enforce_mode_on_root;
         return;
     }
     roots.push(candidate);
@@ -499,37 +432,10 @@ fn unique_aliases(canonical: &Path, secondary: &Path) -> Vec<PathBuf> {
 fn match_allowed_root<'a>(
     abs_candidate: &Path,
     allowed_roots: &'a [AllowedRoot],
-    policy: &StagingPolicy,
 ) -> Result<MatchedRoot<'a>, AdfontesError> {
     if let Some(matched) = find_best_root_match(abs_candidate, allowed_roots) {
         return Ok(matched);
     }
-
-    #[cfg(windows)]
-    {
-        let canonical_candidate = if fs::symlink_metadata(abs_candidate)
-            .is_ok_and(|meta| meta.is_file() && !is_symlink_or_reparse(&meta))
-        {
-            abs_candidate
-                .parent()
-                .zip(abs_candidate.file_name())
-                .and_then(|(parent, file_name)| {
-                    canonicalize_strict_existing_prefix(parent, policy)
-                        .ok()
-                        .map(|canon_parent| canon_parent.join(file_name))
-                })
-        } else {
-            canonicalize_strict_existing_prefix(abs_candidate, policy).ok()
-        };
-        if let Some(canon_candidate) = canonical_candidate
-            && let Some(matched) = find_best_root_match(&canon_candidate, allowed_roots)
-        {
-            return Ok(matched);
-        }
-    }
-
-    #[cfg(not(windows))]
-    let _ = policy;
 
     Err(AdfontesError::SafetyBlock {
         reason: format!(
@@ -566,86 +472,37 @@ fn verify_existing_confined_path(
     expected_path: &Path,
     policy: &StagingPolicy,
 ) -> Result<(), AdfontesError> {
-    #[cfg(unix)]
-    {
-        let mut dir_file = match openat(CWD, &matched_root.canonical, DIR_OPEN_FLAGS, Mode::empty())
-        {
-            Ok(fd) => File::from(fd),
-            Err(Errno::NOENT) => {
-                let found =
-                    find_existing_dir_ancestor(&matched_root.canonical, None, LABEL_STAGING_ROOT)?;
-                if !is_os_root_or_system_tmp(&found.existing, policy) {
-                    let ancestor_fd = openat_dir_fd(CWD, &found.existing)?;
-                    verify_dir_fd_owner_and_mode(&ancestor_fd, &found.existing, policy, false)?;
-                }
-                return Ok(());
+    let mut dir_file = match openat(CWD, &matched_root.canonical, DIR_OPEN_FLAGS, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => {
+            let found =
+                find_existing_dir_ancestor(&matched_root.canonical, None, LABEL_STAGING_ROOT)?;
+            if !is_os_root_or_system_tmp(&found.existing, policy) {
+                let ancestor_fd = openat_dir_fd(CWD, &found.existing)?;
+                verify_dir_fd_owner_and_mode(&ancestor_fd, &found.existing, policy, false)?;
             }
-            Err(errno) => return Err(map_openat_dir_error(errno, &matched_root.canonical)),
-        };
-        if !matched_root.is_shared_temp {
-            verify_dir_fd_owner_and_mode(&dir_file, &matched_root.canonical, policy, false)?;
+            return Ok(());
         }
-        for segment in tail_segments {
-            match openat(
-                &dir_file,
-                segment.as_os_str(),
-                DIR_OPEN_FLAGS,
-                Mode::empty(),
-            ) {
-                Ok(next_fd) => {
-                    let next_file = File::from(next_fd);
-                    verify_dir_fd_owner_and_mode(&next_file, expected_path, policy, false)?;
-                    dir_file = next_file;
-                }
-                Err(Errno::NOENT) => return Ok(()),
-                Err(errno) => return Err(map_openat_dir_error(errno, expected_path)),
-            }
-        }
-        Ok(())
+        Err(errno) => return Err(map_openat_dir_error(errno, &matched_root.canonical)),
+    };
+    if !matched_root.is_shared_temp {
+        verify_dir_fd_owner_and_mode(&dir_file, &matched_root.canonical, policy, false)?;
     }
-
-    #[cfg(not(unix))]
-    {
-        let _ = policy;
-        let mut current = matched_root.canonical.clone();
-        for segment in tail_segments {
-            current.push(segment);
-            match fs::symlink_metadata(&current) {
-                Ok(meta) => {
-                    verify_non_unix_confined_dir_entry(
-                        &current,
-                        &meta,
-                        &matched_root.canonical,
-                        expected_path,
-                    )?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(source) => {
-                    return Err(AdfontesError::Io {
-                        context: format!("statting staging directory `{}`", current.display()),
-                        source,
-                    });
-                }
+    for segment in tail_segments {
+        match openat(
+            &dir_file,
+            segment.as_os_str(),
+            DIR_OPEN_FLAGS,
+            Mode::empty(),
+        ) {
+            Ok(next_fd) => {
+                let next_file = File::from(next_fd);
+                verify_dir_fd_owner_and_mode(&next_file, expected_path, policy, false)?;
+                dir_file = next_file;
             }
+            Err(Errno::NOENT) => return Ok(()),
+            Err(errno) => return Err(map_openat_dir_error(errno, expected_path)),
         }
-        Ok(())
-    }
-}
-
-#[cfg(not(unix))]
-fn verify_non_unix_no_symlink_ancestors(
-    root: &Path,
-    parent_dirs: &[OsString],
-    display_path: &Path,
-) -> Result<(), AdfontesError> {
-    let mut current = root.to_path_buf();
-    for segment in parent_dirs {
-        current.push(segment);
-        let meta = fs::symlink_metadata(&current).map_err(|source| AdfontesError::Io {
-            context: format!("statting ancestor `{}`", current.display()),
-            source,
-        })?;
-        verify_non_unix_confined_dir_entry(&current, &meta, root, display_path)?;
     }
     Ok(())
 }
@@ -656,53 +513,9 @@ fn create_and_verify_confined_dir(
     expected_path: &Path,
     policy: &StagingPolicy,
 ) -> Result<PathBuf, AdfontesError> {
-    #[cfg(unix)]
-    {
-        let mut dir_file = open_or_create_root_unix(matched_root, policy)?;
-        for segment in tail_segments {
-            dir_file = mkdirat_and_verify_unix(&dir_file, segment, expected_path, policy, true)?;
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let mut current = matched_root.canonical.clone();
-        if !current.exists() {
-            DirBuilder::new()
-                .recursive(true)
-                .create(&current)
-                .map_err(|source| AdfontesError::Io {
-                    context: format!("creating staging root `{}`", current.display()),
-                    source,
-                })?;
-        }
-        for segment in tail_segments {
-            current.push(segment);
-            match fs::symlink_metadata(&current) {
-                Ok(meta) => {
-                    verify_non_unix_confined_dir_entry(
-                        &current,
-                        &meta,
-                        &matched_root.canonical,
-                        expected_path,
-                    )?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    DirBuilder::new()
-                        .create(&current)
-                        .map_err(|source| AdfontesError::Io {
-                            context: format!("creating staging directory `{}`", current.display()),
-                            source,
-                        })?;
-                }
-                Err(source) => {
-                    return Err(AdfontesError::Io {
-                        context: format!("statting staging directory `{}`", current.display()),
-                        source,
-                    });
-                }
-            }
-        }
+    let mut dir_file = open_or_create_root(matched_root, policy)?;
+    for segment in tail_segments {
+        dir_file = mkdirat_and_verify(&dir_file, segment, expected_path, policy, true)?;
     }
 
     finalize_canonical_confined_path(
@@ -714,42 +527,7 @@ fn create_and_verify_confined_dir(
     )
 }
 
-#[cfg(not(unix))]
-fn verify_non_unix_confined_dir_entry(
-    entry_path: &Path,
-    meta: &fs::Metadata,
-    allowed_root: &Path,
-    display_path: &Path,
-) -> Result<(), AdfontesError> {
-    if is_symlink_or_reparse(meta) || !meta.is_dir() {
-        return Err(AdfontesError::SafetyBlock {
-            reason: format!(
-                "path `{}` traversed a symlink, junction, or non-directory component",
-                display_path.display()
-            ),
-        });
-    }
-    let canonical = dunce::canonicalize(entry_path).map_err(|source| AdfontesError::Io {
-        context: format!("canonicalizing directory `{}`", entry_path.display()),
-        source,
-    })?;
-    if !path_starts_with_root(&canonical, allowed_root) {
-        return Err(AdfontesError::SafetyBlock {
-            reason: format!(
-                "path `{}` resolved outside allowed root `{}`",
-                display_path.display(),
-                allowed_root.display()
-            ),
-        });
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn open_or_create_root_unix(
-    root: &AllowedRoot,
-    policy: &StagingPolicy,
-) -> Result<File, AdfontesError> {
+fn open_or_create_root(root: &AllowedRoot, policy: &StagingPolicy) -> Result<File, AdfontesError> {
     let found = find_existing_dir_ancestor(&root.canonical, None, LABEL_STAGING_ROOT)?;
     let mut cur_dir = openat_dir_fd(CWD, &found.existing)?;
 
@@ -769,15 +547,13 @@ fn open_or_create_root_unix(
     let total_missing = found.missing_tail.len();
     for (idx, segment) in found.missing_tail.into_iter().rev().enumerate() {
         let enforce_mode = idx + 1 == total_missing && root.enforce_mode_on_root;
-        cur_dir =
-            mkdirat_and_verify_unix(&cur_dir, &segment, &root.canonical, policy, enforce_mode)?;
+        cur_dir = mkdirat_and_verify(&cur_dir, &segment, &root.canonical, policy, enforce_mode)?;
     }
 
     Ok(cur_dir)
 }
 
-#[cfg(unix)]
-fn open_confined_pdf_unix(
+fn open_confined_pdf(
     matched_root: &AllowedRoot,
     parent_dirs: &[OsString],
     file_name: &OsString,
@@ -817,15 +593,13 @@ fn open_confined_pdf_unix(
         })
 }
 
-#[cfg(unix)]
 fn openat_dir_fd<Fd: rustix::fd::AsFd>(dir_fd: Fd, path: &Path) -> Result<File, AdfontesError> {
     openat(dir_fd, path, DIR_OPEN_FLAGS, Mode::empty())
         .map(File::from)
         .map_err(|errno| map_openat_dir_error(errno, path))
 }
 
-#[cfg(unix)]
-fn mkdirat_and_verify_unix(
+fn mkdirat_and_verify(
     parent_fd: &File,
     segment: &OsStr,
     full_path: &Path,
@@ -848,7 +622,6 @@ fn mkdirat_and_verify_unix(
     Ok(next)
 }
 
-#[cfg(unix)]
 fn verify_dir_fd_owner_and_mode(
     dir_file: &File,
     display_path: &Path,
@@ -889,7 +662,6 @@ fn verify_dir_fd_owner_and_mode(
     Ok(())
 }
 
-#[cfg(unix)]
 fn map_openat_dir_error(errno: Errno, path: &Path) -> AdfontesError {
     if matches!(errno, Errno::LOOP | Errno::NOTDIR | Errno::NOENT) {
         return AdfontesError::SafetyBlock {
@@ -912,11 +684,10 @@ fn canonicalize_strict_existing_prefix(
     let found = find_existing_dir_ancestor(path, Some(policy), LABEL_STAGING_PATH)?;
     verify_no_intermediate_symlink_ancestors(&found.existing, policy)?;
 
-    let mut canonical =
-        dunce::canonicalize(&found.existing).map_err(|source| AdfontesError::Io {
-            context: format!("canonicalizing ancestor `{}`", found.existing.display()),
-            source,
-        })?;
+    let mut canonical = fs::canonicalize(&found.existing).map_err(|source| AdfontesError::Io {
+        context: format!("canonicalizing ancestor `{}`", found.existing.display()),
+        source,
+    })?;
     for segment in found.missing_tail.into_iter().rev() {
         let mut comps = Path::new(&segment).components();
         match (comps.next(), comps.next()) {
@@ -952,7 +723,7 @@ fn find_existing_dir_ancestor(
             Ok(meta) => {
                 let allowed_alias = allow_alias_policy
                     .is_some_and(|policy| is_known_system_alias(&existing, policy));
-                if is_symlink_or_reparse(&meta) {
+                if meta.file_type().is_symlink() {
                     if !allowed_alias {
                         return Err(AdfontesError::SafetyBlock {
                             reason: format!(
@@ -1014,10 +785,7 @@ fn verify_no_intermediate_symlink_ancestors(
     let mut current = PathBuf::new();
     for component in existing.components() {
         current.push(component.as_os_str());
-        if matches!(
-            component,
-            Component::Prefix(_) | Component::RootDir | Component::CurDir
-        ) {
+        if matches!(component, Component::RootDir | Component::CurDir) {
             continue;
         }
         if is_known_system_alias(&current, policy) {
@@ -1029,7 +797,7 @@ fn verify_no_intermediate_symlink_ancestors(
                 current.display()
             ),
         })?;
-        if is_symlink_or_reparse(&meta) {
+        if meta.file_type().is_symlink() {
             return Err(AdfontesError::SafetyBlock {
                 reason: format!(
                     "staging path ancestor `{}` must not be a symlink",
@@ -1056,7 +824,7 @@ fn finalize_canonical_confined_path(
     io_context: &str,
     path_label: &str,
 ) -> Result<PathBuf, AdfontesError> {
-    let verified = dunce::canonicalize(path).map_err(|source| AdfontesError::Io {
+    let verified = fs::canonicalize(path).map_err(|source| AdfontesError::Io {
         context: format!("{io_context} `{}`", path.display()),
         source,
     })?;
@@ -1162,18 +930,9 @@ fn reject_forbidden_path(path: &Path, policy: &StagingPolicy) -> Result<(), Adfo
                 prefix_variants.push(canon_prefix);
             }
             for prefix in &prefix_variants {
-                let matched = {
-                    #[cfg(windows)]
-                    {
-                        path_starts_with_root(path, prefix)
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        let prefix_segments = collect_normal_segments(prefix);
-                        prefix_segments.is_empty()
-                            || segments_start_with_ignore_case(&normal_segments, &prefix_segments)
-                    }
-                };
+                let prefix_segments = collect_normal_segments(prefix);
+                let matched = prefix_segments.is_empty()
+                    || segments_start_with_ignore_case(&normal_segments, &prefix_segments);
                 if matched {
                     return Err(AdfontesError::SafetyBlock {
                         reason: format!(
@@ -1223,7 +982,7 @@ fn reject_forbidden_path(path: &Path, policy: &StagingPolicy) -> Result<(), Adfo
 
 fn collect_home_variants(home: &Path) -> Vec<PathBuf> {
     let mut variants = vec![normalize_lexical_only(home)];
-    if let Ok(canonical) = dunce::canonicalize(home)
+    if let Ok(canonical) = fs::canonicalize(home)
         && !variants.contains(&canonical)
     {
         variants.push(canonical);
@@ -1283,7 +1042,7 @@ fn canonicalize_existing_prefix_best_effort(path: &Path) -> Option<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut tail_segments: Vec<OsString> = Vec::new();
     loop {
-        if let Ok(mut canonical) = dunce::canonicalize(&existing) {
+        if let Ok(mut canonical) = fs::canonicalize(&existing) {
             for segment in tail_segments.into_iter().rev() {
                 canonical.push(segment);
             }
@@ -1298,42 +1057,23 @@ fn canonicalize_existing_prefix_best_effort(path: &Path) -> Option<PathBuf> {
 }
 
 fn paths_equal_policy(lhs: &Path, rhs: &Path) -> bool {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     {
         is_equal_or_ancestor_path(lhs, rhs) && is_equal_or_ancestor_path(rhs, lhs)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         lhs == rhs
     }
 }
 
 fn is_equal_or_ancestor_path(candidate: &Path, target: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        path_starts_with_root(target, candidate)
+    if candidate.is_absolute() != target.is_absolute() {
+        return false;
     }
-    #[cfg(not(windows))]
-    {
-        if candidate.is_absolute() != target.is_absolute() {
-            return false;
-        }
-        let candidate_segs = collect_normal_segments(candidate);
-        let target_segs = collect_normal_segments(target);
-        segments_start_with_ignore_case(&target_segs, &candidate_segs)
-    }
-}
-
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
+    let candidate_segs = collect_normal_segments(candidate);
+    let target_segs = collect_normal_segments(target);
+    segments_start_with_ignore_case(&target_segs, &candidate_segs)
 }
 
 fn is_known_system_alias(path: &Path, policy: &StagingPolicy) -> bool {
@@ -1360,7 +1100,7 @@ fn path_starts_with_root(path: &Path, root: &Path) -> bool {
 
 // `None` means `candidate` is outside `alias`, whereas `Some([])` means an exact match on `alias`.
 fn strip_allowed_alias_prefix(candidate: &Path, alias: &Path) -> Option<Vec<OsString>> {
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let remainder = candidate.strip_prefix(alias).ok()?;
         let mut tail = Vec::new();
@@ -1376,15 +1116,13 @@ fn strip_allowed_alias_prefix(candidate: &Path, alias: &Path) -> Option<Vec<OsSt
         Some(tail)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     {
-        let simplified_candidate = dunce::simplified(candidate);
-        let simplified_alias = dunce::simplified(alias);
-        let candidate_parts: Vec<Component<'_>> = simplified_candidate
+        let candidate_parts: Vec<Component<'_>> = candidate
             .components()
             .filter(|comp| !matches!(comp, Component::CurDir))
             .collect();
-        let alias_parts: Vec<Component<'_>> = simplified_alias
+        let alias_parts: Vec<Component<'_>> = alias
             .components()
             .filter(|comp| !matches!(comp, Component::CurDir))
             .collect();
@@ -1411,46 +1149,17 @@ fn strip_allowed_alias_prefix(candidate: &Path, alias: &Path) -> Option<Vec<OsSt
 
 fn has_unsafe_segment_syntax(segment: &OsStr) -> bool {
     let bytes = segment.as_encoded_bytes();
-    bytes == b"."
-        || bytes == b".."
-        || bytes.contains(&b'/')
-        || (cfg!(windows) && bytes.contains(&b'\\'))
+    bytes == b"." || bytes == b".." || bytes.contains(&b'/')
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn components_equal_ignore_case(lhs: Component<'_>, rhs: Component<'_>) -> bool {
     match (lhs, rhs) {
-        #[cfg(windows)]
-        (Component::Prefix(lhs_prefix), Component::Prefix(rhs_prefix)) => {
-            windows_prefixes_match(lhs_prefix.kind(), rhs_prefix.kind())
-        }
         (Component::RootDir, Component::RootDir) | (Component::CurDir, Component::CurDir) => true,
         (Component::Normal(left), Component::Normal(right)) => left
             .as_encoded_bytes()
             .eq_ignore_ascii_case(right.as_encoded_bytes()),
         _ => false,
-    }
-}
-
-#[cfg(any(windows, test))]
-fn windows_prefixes_match(lhs: Prefix<'_>, rhs: Prefix<'_>) -> bool {
-    match (lhs, rhs) {
-        (
-            Prefix::Disk(left) | Prefix::VerbatimDisk(left),
-            Prefix::Disk(right) | Prefix::VerbatimDisk(right),
-        ) => left.eq_ignore_ascii_case(&right),
-        (
-            Prefix::UNC(left_server, left_share) | Prefix::VerbatimUNC(left_server, left_share),
-            Prefix::UNC(right_server, right_share) | Prefix::VerbatimUNC(right_server, right_share),
-        ) => {
-            left_server
-                .as_encoded_bytes()
-                .eq_ignore_ascii_case(right_server.as_encoded_bytes())
-                && left_share
-                    .as_encoded_bytes()
-                    .eq_ignore_ascii_case(right_share.as_encoded_bytes())
-        }
-        _ => lhs == rhs,
     }
 }
 
@@ -1473,7 +1182,7 @@ fn collect_normal_segments(path: &Path) -> Vec<String> {
 
 fn normalize_lexical_only(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for component in dunce::simplified(path).components() {
+    for component in path.components() {
         if !matches!(component, Component::CurDir) {
             out.push(component.as_os_str());
         }
@@ -1481,12 +1190,11 @@ fn normalize_lexical_only(path: &Path) -> PathBuf {
     out
 }
 
-#[cfg(unix)]
 fn is_os_root_or_system_tmp(path: &Path, policy: &StagingPolicy) -> bool {
     if path.components().count() <= 1 {
         return true;
     }
-    dunce::canonicalize(&policy.system_tmp_dir).is_ok_and(|canon_sys| path == canon_sys)
+    fs::canonicalize(&policy.system_tmp_dir).is_ok_and(|canon_sys| path == canon_sys)
 }
 
 fn is_temp_dir_shared(
@@ -1497,17 +1205,9 @@ fn is_temp_dir_shared(
     if canon_system_tmp.is_some_and(|sys| sys == canonical_temp) {
         return true;
     }
-    #[cfg(unix)]
-    {
-        fs::metadata(canonical_temp).is_ok_and(|meta| {
-            meta.uid() != policy.effective_uid || meta.mode() & MODE_GROUP_OTHER_MASK != 0
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = policy;
-        true
-    }
+    fs::metadata(canonical_temp).is_ok_and(|meta| {
+        meta.uid() != policy.effective_uid || meta.mode() & MODE_GROUP_OTHER_MASK != 0
+    })
 }
 
 fn join_normal_segments(base: &Path, segments: &[OsString]) -> PathBuf {
@@ -1523,15 +1223,7 @@ fn default_user_temp_subdir(policy: &StagingPolicy) -> PathBuf {
 }
 
 fn private_adfontes_subdir_name(policy: &StagingPolicy) -> String {
-    #[cfg(unix)]
-    {
-        format!("{DEFAULT_STAGING_NAME}-{}", policy.effective_uid)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = policy;
-        DEFAULT_STAGING_NAME.to_owned()
-    }
+    format!("{DEFAULT_STAGING_NAME}-{}", policy.effective_uid)
 }
 
 fn is_truthy_env(value: &str) -> bool {
@@ -1594,7 +1286,6 @@ impl StagingPolicy {
             extra_allowed_roots: Vec::new(),
             forbidden_path_prefixes: Vec::new(),
             disable_pdf_slice: false,
-            #[cfg(unix)]
             effective_uid: rustix::process::geteuid().as_raw(),
         }
     }
@@ -1615,15 +1306,12 @@ impl StagingPolicy {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use std::os::unix::fs::symlink;
-    #[cfg(unix)]
     use std::process::Command;
 
     use rstest::rstest;
 
     use super::*;
-    #[cfg(unix)]
     use crate::pdf::build_test_pdf;
 
     struct SandboxHarness {
@@ -1652,21 +1340,13 @@ mod tests {
             extra_allowed_roots: Vec::new(),
             forbidden_path_prefixes: Vec::new(),
             disable_pdf_slice: false,
-            #[cfg(unix)]
             effective_uid: rustix::process::geteuid().as_raw(),
         }
     }
 
     fn assert_unix_mode(path: &Path, expected_mode: u32) {
-        #[cfg(unix)]
-        {
-            let mode = fs::metadata(path).unwrap().mode() & 0o777;
-            assert_eq!(mode, expected_mode);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (path, expected_mode);
-        }
+        let mode = fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode, expected_mode);
     }
 
     #[rstest]
@@ -1780,11 +1460,8 @@ mod tests {
         assert!(collect_allowed_roots(&system_tmp_containing_home).is_ok());
     }
 
-    #[cfg(unix)]
     #[test]
     fn configured_staging_dir_matching_extra_root_enforces_0700_mode() {
-        use std::os::unix::fs::PermissionsExt;
-
         let mut harness = SandboxHarness::new();
         let shared_root = harness.path().join("shared-stage");
         fs::create_dir(&shared_root).unwrap();
@@ -1793,11 +1470,10 @@ mod tests {
         harness.policy.configured_staging_dir = Some(shared_root.clone());
 
         let resolved = resolve_confined_staging_dir(None, &harness.policy).unwrap();
-        assert_eq!(resolved, dunce::canonicalize(&shared_root).unwrap());
+        assert_eq!(resolved, fs::canonicalize(&shared_root).unwrap());
         assert_unix_mode(&resolved, 0o700);
     }
 
-    #[cfg(unix)]
     #[test]
     fn system_alias_symlink_to_regular_file_is_rejected() {
         let mut harness = SandboxHarness::new();
@@ -1850,7 +1526,6 @@ mod tests {
         assert!(matches!(dotdot_error, AdfontesError::SafetyBlock { .. }));
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_symlinked_forbidden_prefix_ancestor_and_symlinked_extra_root_ancestor() {
         let mut harness = SandboxHarness::new();
@@ -1874,7 +1549,6 @@ mod tests {
         assert!(matches!(extra_error, AdfontesError::SafetyBlock { .. }));
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_live_dangling_symlinks_and_non_dir_ancestors() {
         let harness = SandboxHarness::new();
@@ -1903,7 +1577,6 @@ mod tests {
         assert!(matches!(file_ancestor, AdfontesError::SafetyBlock { .. }));
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_foreign_uid_intermediate_directory_before_creating_child() {
         let mut harness = SandboxHarness::new();
@@ -1918,7 +1591,6 @@ mod tests {
         assert!(!shared.join("sub").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn read_bounded_confined_pdf_blocks_unconfined_and_symlink_inputs() {
         let mut harness = SandboxHarness::new();
@@ -1943,7 +1615,6 @@ mod tests {
         assert!(matches!(link_failure, AdfontesError::SafetyBlock { .. }));
     }
 
-    #[cfg(unix)]
     #[test]
     fn read_bounded_confined_pdf_rejects_fifo_without_blocking() {
         let harness = SandboxHarness::new();
@@ -1958,7 +1629,6 @@ mod tests {
         assert!(matches!(failure, AdfontesError::SafetyBlock { .. }));
     }
 
-    #[cfg(unix)]
     #[test]
     fn validate_staging_dir_policy_rejects_existing_intermediate_symlink() {
         let harness = SandboxHarness::new();
@@ -1979,26 +1649,6 @@ mod tests {
         assert!(matches!(
             reject_overbroad_root(Path::new("/"), &harness.policy).unwrap_err(),
             AdfontesError::SafetyBlock { .. }
-        ));
-    }
-
-    #[test]
-    fn windows_prefixes_match_handles_disk_and_unc_verbatim_equivalence() {
-        assert!(windows_prefixes_match(
-            Prefix::Disk(b'c'),
-            Prefix::VerbatimDisk(b'C')
-        ));
-        assert!(!windows_prefixes_match(
-            Prefix::Disk(b'c'),
-            Prefix::VerbatimDisk(b'D')
-        ));
-        assert!(windows_prefixes_match(
-            Prefix::UNC(OsStr::new("FileSrv"), OsStr::new("Papers")),
-            Prefix::VerbatimUNC(OsStr::new("filesrv"), OsStr::new("papers"))
-        ));
-        assert!(!windows_prefixes_match(
-            Prefix::UNC(OsStr::new("FileSrv"), OsStr::new("Papers")),
-            Prefix::VerbatimUNC(OsStr::new("FileSrv"), OsStr::new("Other"))
         ));
     }
 
@@ -2025,29 +1675,6 @@ mod tests {
         assert!(!regular.exists());
         assert!(matches!(
             remove_file_if_present(&subdir).unwrap_err(),
-            AdfontesError::SafetyBlock { .. }
-        ));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_strip_prefix_handles_verbatim_paths_and_blocks_traversal() {
-        assert_eq!(
-            strip_allowed_alias_prefix(
-                Path::new(r"\\?\C:\Users\Alice\out\paper.pdf"),
-                Path::new(r"c:\users\alice")
-            ),
-            Some(vec![OsString::from("out"), OsString::from("paper.pdf")])
-        );
-        assert!(
-            strip_allowed_alias_prefix(
-                Path::new(r"\\?\C:\Users\Alice\..\secret"),
-                Path::new(r"C:\Users\Alice")
-            )
-            .is_none()
-        );
-        assert!(matches!(
-            normalize_candidate_path(Path::new(r"\\?\C:\Users\Alice\sub/../secret")).unwrap_err(),
             AdfontesError::SafetyBlock { .. }
         ));
     }
