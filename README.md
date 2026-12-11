@@ -2,7 +2,7 @@
 
 Full-text academic and technical literature reader CLI and stdio Model Context Protocol (**MCP**) server for coding agents.
 
-Given a paper identifier (`arXiv`, `DOI`, `PMCID`, `PMID`), specification (`IETF RFC`), or URL, `adfontes` fetches open-access full text, stages it locally (including companion extracted Markdown text for PDFs with a text layer), and prints a compact provenance header with a line- or page-indexed Table of Contents. Paywalled works return bibliographic metadata and an abstract without fabricating full text.
+Given a paper identifier (`arXiv`, `DOI`, `PMCID`, `PMID`), specification (`IETF RFC`), or URL, `adfontes` fetches open-access full text and stages it locally (with companion extracted Markdown for PDFs that have a text layer). It then prints a compact provenance header with a line- or page-indexed Table of Contents; paywalled works return bibliographic metadata (and abstract, when available) without fabricating full text.
 
 ---
 
@@ -11,7 +11,7 @@ Given a paper identifier (`arXiv`, `DOI`, `PMCID`, `PMID`), specification (`IETF
 ### Python (`uv`)
 
 ```bash
-uv tool install --managed-python adfontes
+uv tool install adfontes
 ```
 
 ### Standalone Binary
@@ -39,10 +39,10 @@ adfontes fetch 2409.13740 -o /tmp/lit              # custom staging directory
 adfontes fetch https://example.org/book.pdf --max-pdf-mib 150  # PDF size limit (1-256 MiB, default 100)
 ```
 
-Extract a lossless `1`–`8`-page vector slice and companion extracted Markdown text from a staged PDF:
+Extract a lossless 1–8-page vector slice (and companion extracted Markdown when a text layer is present) from a staged PDF:
 
 ```bash
-adfontes slice-pdf /tmp/adfontes/paper.pdf -p 8-10
+adfontes slice-pdf /tmp/lit/paper.pdf -p 8-10
 ```
 
 Start the stdio MCP server:
@@ -51,7 +51,7 @@ Start the stdio MCP server:
 adfontes mcp
 ```
 
-Register `adfontes` in `mcp_config.json` to expose the `fetch` and `slice_pdf` tools:
+Register `adfontes` in your MCP client configuration (for example, `mcp_config.json`) to expose the `fetch` and `slice_pdf` tools:
 
 ```json
 {
@@ -64,6 +64,8 @@ Register `adfontes` in `mcp_config.json` to expose the `fetch` and `slice_pdf` t
 }
 ```
 
+An agent skill is bundled at [`skills/adfontes/`](https://github.com/Kajiih/adfontes/tree/main/skills/adfontes).
+
 ---
 
 ## Supported Sources
@@ -73,9 +75,9 @@ Register `adfontes` in `mcp_config.json` to expose the `fetch` and `slice_pdf` t
 | Source | Examples | Resolution Order |
 | :--- | :--- | :--- |
 | **arXiv** | `2409.13740`, `arXiv:2409.13740v1` | `arxiv.org/html` → `ar5iv` → TeX source → PDF |
-| **DOI** | `10.1038/...`, `https://doi.org/...` | Crossref/OpenAlex/Unpaywall → PMCID/arXiv → open-access PDF/HTML → metadata only |
+| **DOI** | `10.1038/...`, `https://doi.org/...`, `bioRxiv` / `medRxiv` URLs | `doi.org` CSL-JSON / OpenAlex / Unpaywall (with email) → PMCID/arXiv → open-access PDF/HTML → metadata only |
 | **PMCID / PMID** | `PMC11456789`, `PMID:38123456` | Europe PMC JATS XML → DOI/arXiv fallback → open-access PDF → metadata only |
-| **IETF RFC** | `RFC 9110`, `rfc7231` | Datatracker status notes → RFCXML v3 → plain text |
+| **IETF RFC** | `RFC 9110`, `rfc7231` | Datatracker status notes, then RFCXML v3 → plain text |
 | **Web / GitHub** | `https://...`, `github.com/.../blob/...` | GitHub raw rewrite → `text/markdown` → HTML math/table extractor, text, or PDF |
 
 ---
@@ -86,16 +88,10 @@ Configure staging confinement, outbound host rules, and polite-pool metadata acc
 
 | Variable | Purpose |
 | :--- | :--- |
-| `ADFONTES_STAGING_DIR` | Default staging directory. |
-| `ADFONTES_EXTRA_ALLOWED_ROOTS` | Additional allowed staging roots (colon-separated paths). |
-| `ADFONTES_FORBIDDEN_PATH_PREFIXES` | Additional absolute path prefixes blocked from staging. |
+| `ADFONTES_STAGING_DIR` | Default staging directory (defaults to `$TMPDIR/adfontes-<uid>`). |
+| `ADFONTES_EXTRA_ALLOWED_ROOTS` | Additional allowed staging roots (colon-separated absolute paths; `-o` is confined to temp and configured roots). |
+| `ADFONTES_FORBIDDEN_PATH_PREFIXES` | Additional path prefixes blocked from staging (colon-separated absolute paths). |
 | `ADFONTES_BLOCKED_HOST_SUFFIXES` | Comma-separated domain suffixes blocked from outbound HTTP(S). |
 | `ADFONTES_CONTACT_EMAIL` | Contact email enabling Unpaywall and OpenAlex polite-pool queries. |
 | `ADFONTES_DISABLE_PDF_SLICE` | Truthy value (`1`, `true`, `yes`, `on`) disables local PDF slicing. |
-| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | Standard HTTP(S) proxy settings (SOCKS proxies are rejected). |
-
----
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | Standard HTTP(S) proxy settings (SOCKS proxies are rejected). |
