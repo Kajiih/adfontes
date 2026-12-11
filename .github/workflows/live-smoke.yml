@@ -1,0 +1,99 @@
+name: Live HTTPS & Upstream Smoke
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  CARGO_TERM_COLOR: always
+  RUSTUP_MAX_RETRIES: 10
+
+jobs:
+  smoke:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (glibc, musl, wheel)
+            os: ubuntu-latest
+          - name: macOS (arm64 binary, wheel)
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: uv
+      - name: Run live TLS suite (native binary)
+        run: "cargo test --test live_smoke --locked tls:: -- --ignored --test-threads=1"
+      - name: Build and verify Python wheel TLS and CPython ssl coexistence
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          uvx --from 'maturin>=1.15,<2.0' maturin build --locked --out "$tmp/wheels"
+          shopt -s nullglob
+          wheels=("$tmp"/wheels/*.whl)
+          if (( ${#wheels[@]} != 1 )); then
+            echo "Expected exactly one built wheel, found ${#wheels[@]}" >&2
+            exit 1
+          fi
+          uv venv "$tmp/venv"
+          uv pip install --no-deps --python "$tmp/venv/bin/python" "${wheels[0]}"
+          ADFONTES_SMOKE_BIN="$tmp/venv/bin/adfontes" \
+            cargo test --test live_smoke --locked tls:: -- --ignored --test-threads=1
+          "$tmp/venv/bin/python" - <<'PY'
+          import ssl, tempfile
+          import adfontes._adfontes as extension
+
+          ssl.create_default_context()
+          with tempfile.TemporaryDirectory() as staging_dir:
+              rc = extension.run_cli(["adfontes", "fetch", "RFC 2119", "-o", staging_dir])
+              if rc != 0:
+                  raise SystemExit(f"adfontes fetch failed with exit code {rc}")
+          ssl.create_default_context()
+          PY
+      - name: Install musl toolchain and kernel UAPI headers
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends musl-tools linux-libc-dev
+          # aws-lc-sys requires Linux kernel UAPI headers inside musl-gcc's -nostdinc sysroot.
+          sudo ln -sfn /usr/include/linux /usr/include/x86_64-linux-musl/linux
+          sudo ln -sfn /usr/include/asm-generic /usr/include/x86_64-linux-musl/asm-generic
+          sudo ln -sfn /usr/include/x86_64-linux-gnu/asm /usr/include/x86_64-linux-musl/asm
+      - name: Build and verify static musl binary TLS
+        if: runner.os == 'Linux'
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          set -euo pipefail
+          bin="target/x86_64-unknown-linux-musl/debug/adfontes"
+          cargo build --locked --bin adfontes --target x86_64-unknown-linux-musl
+          dynamic="$(readelf -d "$bin")"
+          if grep -q '(NEEDED)' <<< "$dynamic"; then
+            echo "Expected statically linked musl binary without NEEDED shared libraries" >&2
+            exit 1
+          fi
+          ADFONTES_SMOKE_BIN="$bin" \
+            cargo test --test live_smoke --locked tls:: -- --ignored --test-threads=1
+      - name: Run live upstream contract suite
+        if: runner.os == 'Linux'
+        run: "cargo test --test live_smoke --locked upstream:: -- --ignored --test-threads=1"
