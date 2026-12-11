@@ -20,7 +20,7 @@ Run the narrowest verification checks covering your changes, and run the full ga
 - `Architecture` owns the component DAG catalog and compile-time acyclicity checks (`strum`).
 - `Model` owns validated external identifiers and domain sum types (`thiserror`, `url`, `percent-encoding`).
 - `Archive` owns bounded decompression and `tar` unpacking (`flate2`, `tar`).
-- `Transport` owns SSRF-pinned asynchronous HTTP(S) requests with cached keep-alive/TLS connection pools and `SsrfDnsResolver`, proxy/CIDR matching, MIME parsing, and charset decoding (`reqwest`, `rustls` with `ring`, `rustls-platform-verifier`, `ipnet`, `mime`, `encoding_rs`).
+- `Transport` owns SSRF-pinned asynchronous HTTP(S) requests with cached keep-alive/TLS connection pools and `SsrfDnsResolver`, proxy/CIDR matching, MIME parsing, and charset decoding (`reqwest` with `rustls`/`aws-lc-rs` and OS platform verifier, `ipnet`, `mime`, `encoding_rs`).
 - `Pdf` owns pure-Rust PDF indexing and lossless vector page slicing (`lopdf`).
 - `Extract` owns math-preserving HTML5, XML, RFC, TeX, and CommonMark TOC extractors (`cssparser`, `cssparser-color`, `scraper`, `roxmltree`, `pulldown-cmark`).
 - `Resolve` (`src/resolve.rs`, `src/resolve/content.rs`, `src/resolve/providers.rs`, and `src/resolve/session.rs`) is strictly filesystem-free (no `std::fs` writes or staging) and drives asynchronous scholarly retrieval waterfalls.

@@ -1,6 +1,6 @@
 //! SSRF-pinned asynchronous `GET` HTTP(S) transport and WHATWG charset decoding.
 //!
-//! Encapsulates `reqwest` (`rustls` with `ring` + OS platform verifier) and `encoding_rs` behind
+//! Encapsulates `reqwest` (`rustls` with `aws-lc-rs` + OS platform verifier) and `encoding_rs` behind
 //! hop-by-hop redirect validation, DNS/IP pinning against rebinding attacks, strict
 //! scheme-specific HTTP(S) proxy selection, end-to-end request deadlines, bounded body streaming,
 //! and safe `gzip`/`deflate` content decoding.
@@ -311,21 +311,18 @@ impl HttpResponse {
 #[derive(Debug, Clone)]
 pub struct HttpClient {
     config: TransportConfig,
-    tls_config: Arc<Result<rustls::ClientConfig, String>>,
     direct_client: Result<reqwest::Client, String>,
     proxy_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
 }
 
 impl HttpClient {
-    /// Constructs a new [`HttpClient`] caching the OS `PlatformVerifier` TLS configuration and
-    /// SSRF-pinned HTTP connection pools.
+    /// Constructs a new [`HttpClient`] caching the SSRF-pinned HTTP(S) connection pool (backed by
+    /// `reqwest`'s `rustls`/`aws-lc-rs` OS platform verifier) and per-proxy clients.
     #[must_use]
     pub fn new(config: TransportConfig) -> Self {
-        let tls_config = Arc::new(build_platform_tls_config());
-        let direct_client = build_direct_client(&config, &tls_config);
+        let direct_client = build_direct_client(&config);
         Self {
             config,
-            tls_config,
             direct_client,
             proxy_clients: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -492,7 +489,7 @@ impl HttpClient {
         if let Some(client) = cache.get(proxy_raw) {
             return Ok(client.clone());
         }
-        let client = build_proxy_client(&self.config, &self.tls_config, proxy_raw, url)?;
+        let client = build_proxy_client(&self.config, proxy_raw, url)?;
         cache.insert(proxy_raw.to_owned(), client.clone());
         drop(cache);
         Ok(client)
@@ -698,29 +695,8 @@ async fn validate_proxied_target_dns(
     }
 }
 
-fn build_platform_tls_config() -> Result<rustls::ClientConfig, String> {
-    use rustls_platform_verifier::BuilderVerifierExt;
-
-    #[expect(
-        deprecated,
-        reason = "ring keeps static musl builds free of aws-lc-rs CMake/NASM build requirements"
-    )]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| format!("failed to configure TLS protocol versions: {error}"))?
-        .with_platform_verifier()
-        .map_err(|error| format!("failed to initialize platform TLS verifier: {error}"))?
-        .with_no_client_auth();
-    tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(tls_config)
-}
-
-fn build_direct_client(
-    transport_config: &TransportConfig,
-    tls_config: &Result<rustls::ClientConfig, String>,
-) -> Result<reqwest::Client, String> {
-    let builder = base_client_builder(transport_config, tls_config)?
+fn build_direct_client(transport_config: &TransportConfig) -> Result<reqwest::Client, String> {
+    let builder = base_client_builder(transport_config)
         .no_proxy()
         .dns_resolver(Arc::new(SsrfDnsResolver::new(transport_config)));
     finish_client_builder(builder)
@@ -728,7 +704,6 @@ fn build_direct_client(
 
 fn build_proxy_client(
     transport_config: &TransportConfig,
-    tls_config: &Result<rustls::ClientConfig, String>,
     proxy_raw: &str,
     url: &HttpUrl,
 ) -> Result<reqwest::Client, AdfontesError> {
@@ -736,24 +711,16 @@ fn build_proxy_client(
         url: proxy_raw.to_owned(),
         detail: format!("invalid proxy URL: {proxy_error}"),
     })?;
-    let builder = base_client_builder(transport_config, tls_config)
-        .map_err(|detail| AdfontesError::Transport {
-            url: url.to_string(),
-            detail,
-        })?
-        .proxy(proxy);
+    let builder = base_client_builder(transport_config).proxy(proxy);
     finish_client_builder(builder).map_err(|detail| AdfontesError::Transport {
         url: url.to_string(),
         detail,
     })
 }
 
-fn base_client_builder(
-    transport_config: &TransportConfig,
-    tls_config: &Result<rustls::ClientConfig, String>,
-) -> Result<reqwest::ClientBuilder, String> {
-    let built_tls = tls_config.as_ref().map_err(Clone::clone)?;
-    Ok(reqwest::Client::builder()
+fn base_client_builder(transport_config: &TransportConfig) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .tls_backend_rustls()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(transport_config.timeout)
         .user_agent(&transport_config.user_agent)
@@ -761,7 +728,6 @@ fn base_client_builder(
         .no_brotli()
         .no_deflate()
         .no_zstd()
-        .tls_backend_preconfigured(built_tls.clone()))
 }
 
 fn finish_client_builder(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, String> {
@@ -1952,8 +1918,7 @@ mod tests {
 
         let config = TransportConfig::default();
         let inner = SsrfDnsResolver::new(&config);
-        let client = base_client_builder(&config, &build_platform_tls_config())
-            .unwrap()
+        let client = base_client_builder(&config)
             .no_proxy()
             .dns_resolver(Arc::new(BlockedTestResolver(inner)))
             .build()
