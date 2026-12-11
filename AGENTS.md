@@ -15,7 +15,7 @@ Run the narrowest verification checks covering your changes, and run the full ga
 
 ## Architecture & Component Boundaries
 
-`adfontes` enforces compile-time acyclicity across the declared component catalog in `src/architecture.rs` and checks root component declarations, top-level module parity, the narrowed `src/lib.rs` public surface (`architecture`, `cli`, and `architecture_component!`), and the `crates/adfontes-py` -> `adfontes::cli` boundary in `tests/architecture_conformance.rs`; intra-crate component edges and external crate ownership document the architectural contract checked during review via `omnicoach graph`:
+`adfontes` enforces compile-time acyclicity across the declared component catalog in `src/architecture.rs` and checks root component declarations, top-level module parity, the `#[doc(hidden)]`-only `src/lib.rs` surface (`architecture`, `cli`, and `architecture_component!` — no public Rust library API), and the `crates/adfontes-py` -> `adfontes::cli` boundary in `tests/architecture_conformance.rs`; intra-crate component edges and external crate ownership document the architectural contract checked during review via `omnicoach graph`:
 
 - `Architecture` owns the component DAG catalog and compile-time acyclicity checks (`strum`).
 - `Model` owns validated external identifiers and domain sum types (`thiserror`, `url`, `percent-encoding`).

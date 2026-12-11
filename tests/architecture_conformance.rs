@@ -22,12 +22,13 @@ fn top_level_src_modules_match_architecture_catalog() {
 }
 
 #[test]
-fn crate_public_surface_exposes_only_cli_and_architecture() {
+fn crate_public_surface_exposes_only_doc_hidden_cli_and_architecture() {
     let lib_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
         .join("lib.rs");
     let lib_source = fs::read_to_string(&lib_path).expect("src/lib.rs must be readable");
     let public_decls = collect_public_lib_decls(&lib_source);
+    let unhidden_public_decls = collect_unhidden_public_lib_decls(&lib_source);
     let macro_exports = collect_macro_exports(&lib_source);
     assert_eq!(
         public_decls,
@@ -36,6 +37,7 @@ fn crate_public_surface_exposes_only_cli_and_architecture() {
             "pub mod cli;".to_owned()
         ])
     );
+    assert_eq!(unhidden_public_decls, Vec::<String>::new());
     assert_eq!(macro_exports, vec!["architecture_component".to_owned()]);
 }
 
@@ -84,6 +86,33 @@ fn collect_public_lib_decls(lib_source: &str) -> BTreeSet<String> {
         .filter(|line| line.starts_with("pub ") || line.contains(" pub "))
         .map(str::to_owned)
         .collect()
+}
+
+fn collect_unhidden_public_lib_decls(lib_source: &str) -> Vec<String> {
+    let mut unhidden = Vec::new();
+    let mut saw_doc_hidden = false;
+    for raw_line in lib_source.lines() {
+        let line = strip_line_comment(raw_line);
+        if line.is_empty() {
+            saw_doc_hidden = false;
+            continue;
+        }
+        if line.starts_with("#[") {
+            if line.contains("doc(hidden)") {
+                saw_doc_hidden = true;
+            }
+            continue;
+        }
+        if line.starts_with("pub ") || line.contains(" pub ") {
+            if !saw_doc_hidden {
+                unhidden.push(line.to_owned());
+            }
+            saw_doc_hidden = false;
+            continue;
+        }
+        saw_doc_hidden = false;
+    }
+    unhidden
 }
 
 fn collect_macro_exports(lib_source: &str) -> Vec<String> {

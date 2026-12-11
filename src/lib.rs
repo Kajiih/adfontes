@@ -1,7 +1,8 @@
-//! Full-text academic and technical literature reader library.
+//! Standalone CLI and stdio MCP server for full-text academic and technical literature retrieval.
 //!
-//! Provides scholarly identifier parsing, SSRF-validated HTTP transport, math-preserving
-//! Markdown extraction, lossless PDF page slicing, confined staging, and stdio MCP serving.
+//! `adfontes` is distributed as an executable (`adfontes`) and does **not** expose a public Rust
+//! library API. The `#[doc(hidden)]` modules below exist solely to support `src/bin/adfontes.rs`,
+//! the `adfontes-py` wheel bridge, and architecture conformance tests.
 
 #[cfg(test)]
 #[macro_use]
@@ -20,6 +21,7 @@ macro_rules! architecture_component {
 #[doc(hidden)]
 pub mod architecture;
 pub(crate) mod archive;
+#[doc(hidden)]
 pub mod cli;
 pub(crate) mod extract;
 pub(crate) mod mcp;
