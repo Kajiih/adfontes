@@ -1,5 +1,4 @@
-//! `CPython` `abi3-py310` extension entrypoint delegating CLI and stdio MCP execution to
-//! [`adfontes::cli`].
+//! `CPython` `abi3-py310` extension entrypoint delegating CLI execution to [`adfontes::cli`].
 
 use std::ffi::OsString;
 
@@ -12,9 +11,9 @@ fn adfontes_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Executes the `adfontes` CLI or stdio MCP server from `args`, releasing the Python GIL during
-/// execution while checking pending Python signals (such as `SIGINT` / `KeyboardInterrupt`) on
-/// interrupted stdio reads, during async network I/O, and on return.
+/// Executes the `adfontes` CLI from `args`, releasing the Python GIL during execution
+/// while checking pending Python signals (such as `SIGINT` / `KeyboardInterrupt`) on cancellation
+/// boundaries and on return.
 #[pyfunction]
 fn run_cli(py: Python<'_>, args: Vec<OsString>) -> PyResult<u8> {
     let mut pending_signal_error: Option<PyErr> = None;

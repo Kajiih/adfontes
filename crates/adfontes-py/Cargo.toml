@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 doctest = false
 name = "_adfontes"
 # `extension-module` leaves CPython C-API symbols unresolved for host `dlopen`; disabling
-# standalone Rust test binaries avoids linker errors on macOS/Windows during `cargo test --workspace`.
+# standalone Rust test binaries avoids linker errors during `cargo test --workspace`.
 test = false
 
 [dependencies]

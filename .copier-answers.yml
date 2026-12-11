@@ -1,0 +1,14 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_commit: v0.3.1
+_src_path: https://github.com/Kajiih/CrabForge
+author_name: Julian Paquerot
+description: Full-text academic and technical literature reader CLI and stdio MCP
+    server for coding agents
+github_owner: Kajiih
+github_repo: adfontes
+license: MIT
+package_name: adfontes
+project_type: cli
+publish_crates_io: true
+publish_pypi: true
+python_wheel: true

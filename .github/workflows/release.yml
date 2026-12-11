@@ -13,239 +13,46 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
-# Publishing workflows build from scratch with no shared caches (`zizmor` cache-poisoning rule).
+env:
+  CRATE_NAME: "adfontes"
+
+# Publishing jobs live in this file rather than in a reusable workflow: PyPI trusted publishing
+# rejects reusable workflows, and PyPI and crates.io both bind trust to this workflow filename
+# (`release.yml`) and its environment. Publishing only runs for `v*` tag refs (a pushed tag, or
+# `workflow_dispatch` on a tag).
 jobs:
-  linux:
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+  build:
+    uses: Kajiih/CrabForge/.github/workflows/rust-release-artifacts.yml@v0.3.1
     permissions:
       contents: read
-    strategy:
-      matrix:
-        include:
-          - runner: ubuntu-latest
-            target: x86_64
-          - runner: ubuntu-24.04-arm
-            target: aarch64
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          target: ${{ matrix.target }}
-          args: --release --locked --out dist --strip
-          manylinux: "2_28"
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
-        with:
-          tool: uv
-      - name: Verify wheel
-        run: uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests/wheel --wheel-dir dist --python 3.10 --python 3.13
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-linux-${{ matrix.target }}
-          path: dist
-
-  macos:
-    runs-on: macos-15
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        target: [aarch64, x86_64]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # Never strip macOS wheels: Apple Silicon cdylibs require an intact linker LC_CODE_SIGNATURE.
-      # Pin MACOSX_DEPLOYMENT_TARGET so wheel platform tags stay stable across GitHub runner upgrades.
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target == 'aarch64' && '11.0' || '10.12' }}
-        with:
-          target: ${{ matrix.target }}
-          args: --release --locked --out dist
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
-        with:
-          tool: uv
-      - name: Verify wheel
-        if: matrix.target == 'aarch64'
-        run: uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests/wheel --wheel-dir dist --python 3.10 --python 3.13
-      - name: Verify wheel metadata
-        if: matrix.target == 'x86_64'
-        run: uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests/wheel --wheel-dir dist -k test_wheel_
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-macos-${{ matrix.target }}
-          path: dist
-
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        target: [x64]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          target: ${{ matrix.target }}
-          args: --release --locked --out dist
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
-        with:
-          tool: uv
-      - name: Verify wheel
-        run: uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests/wheel --wheel-dir dist --python 3.10 --python 3.13
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-windows-${{ matrix.target }}
-          path: dist
-
-  sdist:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          command: sdist
-          args: --out dist
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
-        with:
-          tool: uv
-      - name: Verify sdist
-        run: uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests/wheel --sdist-dir dist --python 3.10
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-sdist
-          path: dist
-
-  binaries:
-    name: Standalone Binary (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    env:
-      CARGO_INCREMENTAL: 0
-      CARGO_NET_RETRY: 10
-      CARGO_TERM_COLOR: always
-      RUSTUP_MAX_RETRIES: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-          - runner: macos-15
-            target: aarch64-apple-darwin
-          - runner: macos-15
-            target: x86_64-apple-darwin
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install musl toolchain
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools musl-dev linux-libc-dev
-      - name: Install Rust toolchain
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
-      - name: Build standalone binary
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CC_aarch64_unknown_linux_musl: musl-gcc
-        run: cargo build --locked --release --bin adfontes --target "$TARGET"
-      - name: Strip standalone binary (Linux only)
-        if: runner.os == 'Linux'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: strip "target/$TARGET/release/adfontes"
-      - name: Verify static musl linkage (Linux only)
-        if: runner.os == 'Linux'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          if readelf -d "target/$TARGET/release/adfontes" 2>/dev/null | grep -q '(NEEDED)'; then
-            echo "Expected statically linked musl binary without NEEDED shared libraries" >&2
-            exit 1
-          fi
-      - name: Ad-hoc sign x86_64 macOS binary
-        if: matrix.target == 'x86_64-apple-darwin'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: codesign --force --sign - "target/$TARGET/release/adfontes"
-      - name: Verify macOS code signature
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: codesign --verify --strict "target/$TARGET/release/adfontes"
-      - name: Smoke-test standalone binary
-        if: matrix.target != 'x86_64-apple-darwin'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: ./target/"$TARGET"/release/adfontes --version
-      - name: Package standalone archive (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          mkdir -p dist
-          tar -C "target/$TARGET/release" -czf "dist/adfontes-$TARGET.tar.gz" adfontes
-      - name: Package standalone archive (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "target/$env:TARGET/release/adfontes.exe" -DestinationPath "dist/adfontes-$env:TARGET.zip"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: binaries-${{ matrix.target }}
-          path: dist
+    with:
+      bin_name: "adfontes"
+      build_wheels: true
 
   github-release:
     name: Create GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, windows, sdist, binaries]
+    needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Registries skip versions they already have, so a tag without a matching version bump
+      # would otherwise succeed without publishing anything new.
+      - name: Check that the tag matches the crate version
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r --arg name "$CRATE_NAME" '.packages[] | select(.name == $name) | .version')"
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match $CRATE_NAME version '$version'" >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: wheels-*
-          path: dist
-          merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: binaries-*
           path: dist
           merge-multiple: true
       - name: Publish GitHub Release
@@ -254,16 +61,19 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          shopt -s nullglob
+          files=(dist/*)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            if (( ${#files[@]} > 0 )); then
+              gh release upload "$TAG" "${files[@]}" --clobber
+            fi
           else
-            gh release create "$TAG" dist/* --generate-notes --title "$TAG"
+            gh release create "$TAG" "${files[@]}" --generate-notes --title "$TAG"
           fi
 
   publish-pypi:
     name: Publish to PyPI
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, windows, sdist, binaries]
+    needs: [github-release]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi
@@ -281,49 +91,37 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, windows, sdist, binaries, github-release]
+    needs: [github-release]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: crates-io
     permissions:
       contents: read
-      id-token: write # crates.io trusted publishing (OIDC)
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check whether version is already published on crates.io
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Keeps re-runs of a partially published release idempotent; github-release has already
+      # checked that the tag matches the crate version.
+      - name: Check whether this version is already on crates.io
         id: check
-        shell: bash
         run: |
-          python3 - <<'PY'
-          import os, pathlib, tomllib, urllib.error, urllib.parse, urllib.request
-          version = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-          url = f"https://crates.io/api/v1/crates/adfontes/{urllib.parse.quote(version, safe='')}"
-          req = urllib.request.Request(url, headers={"User-Agent": "adfontes-release (https://github.com/Kajiih/adfontes)"})
-          try:
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  if resp.status != 200:
-                      raise SystemExit(f"Unexpected crates.io HTTP status {resp.status} for adfontes@{version}")
-                  already_published = True
-          except urllib.error.HTTPError as err:
-              if err.code != 404:
-                  raise SystemExit(f"Unexpected crates.io HTTP status {err.code} for adfontes@{version}") from err
-              already_published = False
-          if already_published:
-              print(f"adfontes@{version} already exists on crates.io; skipping publish")
-          with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
-              out.write(f"skip={'true' if already_published else 'false'}\n")
-          PY
-      - if: steps.check.outputs.skip != 'true'
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          status="$(curl -sS --retry 3 --retry-all-errors -o /dev/null -w '%{http_code}' -A "$CRATE_NAME-release (https://github.com/$GITHUB_REPOSITORY)" "https://crates.io/api/v1/crates/$CRATE_NAME/$version")"
+          case "$status" in
+            200) echo "$CRATE_NAME@$version is already on crates.io; skipping publish"; echo "skip=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unexpected crates.io HTTP status $status for $CRATE_NAME@$version" >&2; exit 1 ;;
+          esac
       - name: Authenticate with crates.io (OIDC)
-        if: steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.skip == 'false'
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish to crates.io
-        if: steps.check.outputs.skip != 'true'
+        if: steps.check.outputs.skip == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked
+        run: cargo publish -p "$CRATE_NAME" --locked

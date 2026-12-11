@@ -1,0 +1,7 @@
+# All third-party actions remain strictly hash-pinned (zizmor default).
+# Only Kajiih/CrabForge reusable workflows may be ref-pinned by SemVer tag or SHA.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        Kajiih/CrabForge/*: ref-pin

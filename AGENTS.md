@@ -11,7 +11,7 @@ Run the narrowest verification checks covering your changes, and run the full ga
 - `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --document-private-items --locked`
 - `omnicoach code`
 - `cargo publish --dry-run --locked`
-- `uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests/wheel --wheel-dir <wheels> --sdist-dir <sdist> --reference-binary target/release/adfontes --python 3.10 --python 3.13`
+- `uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests/wheel --wheel-dir <wheels> --sdist-dir <sdist> --reference-binary target/release/adfontes --python 3.10 --python 3.14`
 
 ## Architecture & Component Boundaries
 
@@ -31,11 +31,23 @@ Run the narrowest verification checks covering your changes, and run the full ga
 
 Never bypass `owns_external` encapsulation in production code or unit tests (for example, `Stage` tests call `crate::pdf::build_test_pdf` rather than importing `lopdf`). `tokio` and `serde_json` are shared async runtime and JSON crates across the workspace rather than single-component dependencies.
 
-## Security & Packaging Invariants
+## Packaging & Security Invariants
 
-- **Propagate `AdfontesError::SafetyBlock` fail-closed**: Never swallow SSRF, XML DTD, archive-bomb, symlink, or confinement safety blocks when falling back across upstream endpoints.
-- **No post-link `strip` on macOS**: `[profile.release]` intentionally omits `strip = "symbols"` so Apple Silicon binaries and `cp310-abi3` wheels (`_adfontes.abi3.so`) keep their linker-generated ad-hoc `LC_CODE_SIGNATURE` intact (`codesign --verify --strict`). Only Linux release artifacts strip symbols explicitly in `.github/workflows/release.yml` (standalone binaries via `strip` and `manylinux_2_28` wheels via `maturin --strip`).
-- **Single-line EPIPE-safe output**: Both CLI and MCP write via unlocked `io::stdout()`/`io::stderr()` handles (avoiding long-held global locks across network/stdin waits) and treat `BrokenPipe` (`EPIPE`) as exit code `0`.
+- **No post-link `strip` on macOS:** `[profile.release]` intentionally omits `strip = "symbols"` so Apple Silicon binaries and `cp310-abi3` wheels (`_adfontes.abi3.so`) keep their linker-generated ad-hoc `LC_CODE_SIGNATURE` intact (`codesign --verify --strict`). Only Linux release artifacts strip symbols explicitly in `Kajiih/CrabForge`'s reusable `rust-release-artifacts.yml`.
+- **Release tags match the crate version:** Bump `[workspace.package] version` in `Cargo.toml` before pushing a `v<version>` tag; the release workflow refuses to publish a tag that disagrees with it.
+- **EPIPE-safe output:** Write CLI and MCP output via unlocked `io::stdout()` / `io::stderr()` handles (avoiding long-held global locks across network/stdin waits) and treat `io::ErrorKind::BrokenPipe` as exit code `0`.
+- **Propagate `AdfontesError::SafetyBlock` fail-closed:** Never swallow SSRF, XML DTD, archive-bomb, symlink, or confinement safety blocks when falling back across upstream endpoints.
+
+## Template Synchronization (`CrabForge`)
+
+This repository is managed by [`Kajiih/CrabForge`](https://github.com/Kajiih/CrabForge) via `.copier-answers.yml` (never edit `.copier-answers.yml` manually). Template updates own `.github/workflows/ci.yml` and `.github/workflows/release.yml`, and Renovate leaves them alone; add repository-specific jobs in separate workflow files so updates merge cleanly. To pull upstream template updates in a colocated `jj` repository:
+
+```bash
+jj new -m "chore: update project template"
+jj git export
+uvx --from 'copier>=9.4,<10' copier update --defaults --skip-answered
+jj status
+```
 
 ## Structural Navigation
 

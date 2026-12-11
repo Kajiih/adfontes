@@ -1,0 +1,19 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github>Kajiih/CrabForge"
+  ],
+  "packageRules": [
+    {
+      "description": "Copier owns the CrabForge-rendered ci.yml and release.yml: CrabForge keeps their action pins and workflow refs current, and `copier update` delivers them. Renovate edits to the same lines would conflict with that 3-way merge.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchFileNames": [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml"
+      ],
+      "enabled": false
+    }
+  ]
+}

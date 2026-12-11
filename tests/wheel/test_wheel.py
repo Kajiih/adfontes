@@ -1,13 +1,11 @@
 """Verify built adfontes cp310-abi3 wheels and optional source distributions."""
 
-# omni:disable-file [repeated-literal] -- CLI arguments and JSON-RPC wire keys read clearest inline; constants would only restate them
+# omni:disable-file [repeated-literal] -- CLI arguments read clearest inline; constants would only restate them
 
 from __future__ import annotations
 
 import dataclasses
-import json
 import pathlib
-import platform
 import sys
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
@@ -15,12 +13,10 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:
-    from .conftest import McpRoundtrip, NativeRunner, Outcome, Venv, WheelArchive
+    from .conftest import NativeRunner, Outcome, Venv, WheelArchive
 
 MAX_WHEEL_BYTES = 15 * 1024 * 1024
-MCP_EXPECTED_REPLY_COUNT = 4
-SIGINT_EXIT_CODE = 130
-EXTENSION_ENTRIES = frozenset({"adfontes/_adfontes.abi3.so", "adfontes/_adfontes.pyd"})
+EXTENSION_ENTRY = "adfontes/_adfontes.abi3.so"
 REQUIRED_ENTRIES = frozenset(
     {
         "adfontes/__init__.py",
@@ -88,8 +84,8 @@ def test_wheel_archive_entries_and_no_scripts(wheel_archive: WheelArchive) -> No
 
 def test_wheel_abi3_tag_and_single_extension(wheel_archive: WheelArchive) -> None:
     """Verify `.dist-info/WHEEL` declares `cp310-abi3` and packs one native extension."""
-    assert len(wheel_archive.entries & EXTENSION_ENTRIES) == 1
-    assert sum(name.endswith((".so", ".pyd")) for name in wheel_archive.entries) == 1
+    assert EXTENSION_ENTRY in wheel_archive.entries
+    assert sum(name.endswith(".so") for name in wheel_archive.entries) == 1
     assert "Tag: cp310-abi3-" in wheel_archive.wheel_metadata
 
 
@@ -105,10 +101,7 @@ def test_native_extension_exports_run_cli(installed_venv: Venv) -> None:
     assert outcome.exit_code == 0, outcome.stderr
 
 
-@pytest.mark.skipif(
-    sys.platform != "darwin" or platform.machine().lower() not in {"arm64", "aarch64"},
-    reason="Apple Silicon Mach-O signature check",
-)
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Mach-O signature check")
 def test_macos_extension_codesign(installed_venv: Venv) -> None:
     """Verify the installed `_adfontes.abi3.so` retains a valid Mach-O code signature."""
     locate = installed_venv.run(
@@ -119,7 +112,7 @@ def test_macos_extension_codesign(installed_venv: Venv) -> None:
         ]
     )
     assert locate.exit_code == 0, locate.stderr
-    installed_venv.check(["codesign", "--verify", "--strict", locate.stdout.rstrip("\r\n")])
+    installed_venv.check(["codesign", "--verify", "--strict", locate.stdout.rstrip("\n")])
 
 
 @pytest.mark.parametrize("case", CLI_CASES, ids=lambda case: "_".join(case.args))
@@ -157,53 +150,6 @@ def test_python_module_entrypoint_parity(
     assert via_module == wheel_cli_outcomes[(cli_flag,)]
 
 
-def test_mcp_session_exits_cleanly(mcp_roundtrip: McpRoundtrip) -> None:
-    """Verify the batched MCP roundtrip process exits zero without stderr and returns 4 lines."""
-    assert mcp_roundtrip.outcome.exit_code == 0, mcp_roundtrip.outcome.stderr
-    assert mcp_roundtrip.outcome.stderr == ""
-    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, mcp_roundtrip.replies
-
-
-def test_mcp_handshake_and_tools_list(mcp_roundtrip: McpRoundtrip) -> None:
-    """Verify MCP 2025-06-18 initialization negotiation and advertised tool catalog."""
-    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, mcp_roundtrip.outcome.stderr
-    init_reply, tools_reply, _, _ = mcp_roundtrip.replies
-    assert init_reply["result"]["protocolVersion"] == "2025-06-18"
-    tools = tools_reply["result"]["tools"]
-    assert [tool["name"] for tool in tools] == ["fetch", "slice_pdf"]
-
-
-def test_mcp_null_id_ping(mcp_roundtrip: McpRoundtrip) -> None:
-    """Verify null-id JSON-RPC ping returns an empty object with preserved null id."""
-    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, mcp_roundtrip.outcome.stderr
-    _, _, ping_reply, _ = mcp_roundtrip.replies
-    assert ping_reply["id"] is None
-    assert ping_reply["result"] == {}
-
-
-def test_mcp_batch_rejection(mcp_roundtrip: McpRoundtrip) -> None:
-    """Verify MCP 2025-06-18 rejects JSON-RPC batch arrays with `-32600`."""
-    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, mcp_roundtrip.outcome.stderr
-    _, _, _, batch_reply = mcp_roundtrip.replies
-    assert batch_reply["error"]["code"] == -32600
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="Unix SIGINT delivery over live stdio")
-def test_mcp_live_sigint_exits_130_without_stderr(installed_venv: Venv) -> None:
-    """Verify live `SIGINT` interrupts `adfontes mcp` cleanly with exit `130` and no traceback."""
-    result = installed_venv.run_mcp_until_init_then_interrupt(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18"},
-        }
-    )
-    assert result.init_reply["result"]["protocolVersion"] == "2025-06-18"
-    assert result.outcome.exit_code == SIGINT_EXIT_CODE
-    assert result.outcome.stderr == ""
-
-
 @pytest.mark.parametrize("case", CLOSED_PIPE_CASES, ids=lambda case: "_".join(case.args))
 def test_cli_closed_stdout_epipe(installed_venv: Venv, case: CliCase) -> None:
     """Verify CLI invocations exit cleanly without stderr noise on closed stdout pipes."""
@@ -211,17 +157,6 @@ def test_cli_closed_stdout_epipe(installed_venv: Venv, case: CliCase) -> None:
         [str(installed_venv.executable("adfontes")), *case.args]
     )
     assert outcome.exit_code == case.exit_code
-    assert outcome.stdout == ""
-    assert outcome.stderr == ""
-
-
-def test_mcp_closed_stdout_epipe(installed_venv: Venv) -> None:
-    """Verify `adfontes mcp` exits cleanly without stderr noise on a closed stdout pipe."""
-    outcome = installed_venv.run_closed_stdout(
-        [str(installed_venv.executable("adfontes")), "mcp"],
-        stdin=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n",
-    )
-    assert outcome.exit_code == 0
     assert outcome.stdout == ""
     assert outcome.stderr == ""
 

@@ -28,7 +28,7 @@ Tracked follow-up directions and enhancements to evaluate after `v0.4.0`. Items 
 
 ## 6. Distribution & Maintenance
 
-- **Signed macOS standalone binaries**: Sign and notarize standalone `aarch64-apple-darwin` and `x86_64-apple-darwin` GitHub Release binaries with an Apple Developer ID certificate so Gatekeeper hosts can run archives without clearing quarantine attributes (PyPI `cp310-abi3` wheels already run cleanly via `dlopen`).
+- **Signed macOS standalone binaries**: Sign and notarize standalone `aarch64-apple-darwin` GitHub Release binaries with an Apple Developer ID certificate so Gatekeeper hosts can run archives without clearing quarantine attributes (PyPI `cp310-abi3` wheels already run cleanly via `dlopen`).
 - **Remove `from_env` helper suppressions**: Drop the two `// omni:ignore [environment-variable-in-function]` comments inside `first_non_empty_env` ([src/transport.rs](src/transport.rs)) once `omnicoach` propagates `from_env` configuration-boundary ownership across intra-file `ScopeGraph` call edges.
 
 ## References

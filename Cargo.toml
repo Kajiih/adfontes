@@ -13,20 +13,18 @@ default-run = "adfontes"
 autobins = false
 
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
-bin-dir = "{ bin }{ binary-ext }"
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
+bin-dir = "{ bin }"
 pkg-fmt = "tgz"
 
 [package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
-pkg-url = "{ repo }/releases/download/v{ version }/{ name }-x86_64-unknown-linux-musl{ archive-suffix }"
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-x86_64-unknown-linux-musl.tar.gz"
 
 [package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
-pkg-url = "{ repo }/releases/download/v{ version }/{ name }-aarch64-unknown-linux-musl{ archive-suffix }"
-
-[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
-pkg-fmt = "zip"
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-aarch64-unknown-linux-musl.tar.gz"
 
 [workspace]
+resolver = "3"
 members = [".", "crates/adfontes-py"]
 default-members = ["."]
 
@@ -137,5 +135,5 @@ workspace = true
 [profile.release]
 # Preserve Mach-O linker ad-hoc LC_CODE_SIGNATURE on Apple Silicon binaries and cdylib wheels;
 # Linux standalone binaries (`strip`) and Linux manylinux_2_28 wheels (`maturin --strip`) strip
-# symbols explicitly in `.github/workflows/release.yml`.
+# symbols explicitly in CrabForge's reusable `rust-release-artifacts.yml`.
 lto = "fat"

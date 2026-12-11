@@ -4,21 +4,17 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
-import json
 import os
 import pathlib
 import shutil
-import signal
 import subprocess
 import sys
 import zipfile
 from collections.abc import Mapping, Sequence
-from typing import Any
 
 import pytest
 
 TIMEOUT = datetime.timedelta(minutes=2)
-INTERRUPT_TIMEOUT = datetime.timedelta(seconds=10)
 SDIST_BUILD_TIMEOUT = datetime.timedelta(minutes=10)
 
 
@@ -29,22 +25,6 @@ class Outcome:
     exit_code: int
     stdout: str
     stderr: str
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class McpRoundtrip:
-    """Captured process outcome and decoded JSON-RPC replies from one MCP session."""
-
-    outcome: Outcome
-    replies: tuple[Mapping[str, Any], ...]
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class McpInterruptOutcome:
-    """Initial handshake reply and post-SIGINT process outcome from live `adfontes mcp`."""
-
-    init_reply: Mapping[str, Any]
-    outcome: Outcome
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -81,7 +61,7 @@ class NativeRunner:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Venv:
-    """A fresh virtual environment isolated from user Python and adfontes configuration."""
+    """A fresh virtual environment isolated from user Python and host configuration."""
 
     root: pathlib.Path
     env: Mapping[str, str]
@@ -101,8 +81,7 @@ class Venv:
 
     def executable(self, stem: str) -> pathlib.Path:
         """Return the path of console script or interpreter `stem` inside the environment."""
-        scripts = ("Scripts", f"{stem}.exe") if os.name == "nt" else ("bin", stem)
-        return self.root.joinpath("venv", *scripts)
+        return self.root / "venv" / "bin" / stem
 
     def install(
         self, artifact: pathlib.Path, extra_env: Mapping[str, str] | None = None
@@ -129,19 +108,8 @@ class Venv:
     def run_closed_stdout(
         self, command: Sequence[str], *, stdin: str | None = None
     ) -> Outcome:
-        """Run `command` inside the environment with an already-closed stdout pipe."""
+        """Run `command` with stdout connected to an already-closed pipe read end."""
         return _run_with_closed_stdout(command, cwd=self.root, env=self.env, stdin=stdin)
-
-    def run_mcp_until_init_then_interrupt(
-        self, init_request: Mapping[str, Any]
-    ) -> McpInterruptOutcome:
-        """Spawn `adfontes mcp`, exchange `initialize`, send `SIGINT`, and collect status."""
-        return _run_mcp_interrupt(
-            [str(self.executable("adfontes")), "mcp"],
-            cwd=self.root,
-            env=self.env,
-            init_request=init_request,
-        )
 
     def check(self, command: Sequence[str]) -> None:
         """Run `command` inside the environment and fail loudly on non-zero exit."""
@@ -173,7 +141,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--reference-binary",
         default=None,
-        help="Standalone adfontes binary for output parity (`.exe` is resolved on Windows).",
+        help="Standalone adfontes binary for output parity.",
     )
 
 
@@ -294,41 +262,6 @@ def sdist_venv(
     return venv
 
 
-@pytest.fixture(scope="session")
-def mcp_roundtrip(installed_venv: Venv) -> McpRoundtrip:
-    """Run one initialize/tools-list/ping/batch session and return its outcome and replies."""
-    frames = "\n".join(
-        [
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {"protocolVersion": "2025-06-18"},
-                }
-            ),
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-            json.dumps({"jsonrpc": "2.0", "id": None, "method": "ping"}),
-            json.dumps([{"jsonrpc": "2.0", "id": 3, "method": "ping"}]),
-        ]
-    ) + "\n"
-    outcome = installed_venv.run(
-        [str(installed_venv.executable("adfontes")), "mcp"],
-        stdin=frames,
-    )
-    replies = (
-        tuple(
-            json.loads(line.rstrip("\r\n"))
-            for line in outcome.stdout.splitlines()
-            if line.rstrip("\r\n")
-        )
-        if outcome.exit_code == 0
-        else ()
-    )
-    return McpRoundtrip(outcome=outcome, replies=replies)
-
-
 def _resolve_interpreters(config: pytest.Config) -> tuple[str, ...]:
     """Return deduplicated interpreter specs from `--python` or the active executable."""
     raw_pythons = config.getoption("python_interpreters") or [sys.executable]
@@ -404,48 +337,6 @@ def _run_with_closed_stdout(
     finally:
         os.close(write_fd)
     return Outcome(completed.returncode, "", completed.stderr)
-
-
-def _run_mcp_interrupt(
-    command: Sequence[str],
-    *,
-    cwd: pathlib.Path,
-    env: Mapping[str, str],
-    init_request: Mapping[str, Any],
-) -> McpInterruptOutcome:
-    """Spawn `adfontes mcp`, exchange `initialize`, send `SIGINT` while stdin stays open."""
-    process = subprocess.Popen(
-        command,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-    )
-    assert process.stdin is not None
-    assert process.stdout is not None
-    assert process.stderr is not None
-    try:
-        process.stdin.write(json.dumps(dict(init_request)) + "\n")
-        process.stdin.flush()
-        raw_reply = process.stdout.readline().rstrip("\r\n")
-        init_reply = json.loads(raw_reply)
-        process.send_signal(signal.SIGINT)
-        exit_code = process.wait(timeout=INTERRUPT_TIMEOUT.total_seconds())
-        stderr = process.stderr.read()
-        return McpInterruptOutcome(
-            init_reply=init_reply,
-            outcome=Outcome(exit_code=exit_code, stdout=raw_reply, stderr=stderr),
-        )
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-        process.stdin.close()
-        process.stdout.close()
-        process.stderr.close()
 
 
 def _check_command(

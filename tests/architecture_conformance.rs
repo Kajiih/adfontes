@@ -40,13 +40,12 @@ fn crate_public_surface_exposes_only_cli_and_architecture() {
 }
 
 #[test]
-fn adfontes_py_manifest_depends_only_on_adfontes_and_pyo3() {
+fn py_manifest_depends_only_on_crate_and_pyo3() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("crates")
         .join("adfontes-py")
         .join("Cargo.toml");
-    let manifest =
-        fs::read_to_string(&manifest_path).expect("crates/adfontes-py/Cargo.toml must be readable");
+    let manifest = fs::read_to_string(&manifest_path).expect("py Cargo.toml must be readable");
     let dependency_headers = collect_toml_dependency_headers(&manifest);
     let lib_entries = collect_toml_section_entries(&manifest, "[lib]");
     let dependency_keys: BTreeSet<String> =
@@ -65,15 +64,14 @@ fn adfontes_py_manifest_depends_only_on_adfontes_and_pyo3() {
 }
 
 #[test]
-fn adfontes_py_bridge_calls_cli_only() {
+fn py_bridge_calls_cli_only() {
     let py_src_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("crates")
         .join("adfontes-py")
         .join("src");
-    let rust_files =
-        collect_rust_files(&py_src_dir).expect("crates/adfontes-py/src must be readable");
+    let rust_files = collect_rust_files(&py_src_dir).expect("py src directory must be readable");
     let (saw_cli_call, violations) =
-        scan_adfontes_paths(&rust_files).expect("Python bridge Rust file must be readable");
+        scan_crate_paths(&rust_files).expect("Python bridge Rust file must be readable");
     assert_ne!(rust_files, Vec::<PathBuf>::new());
     assert!(saw_cli_call);
     assert_eq!(violations, Vec::<String>::new());
@@ -173,7 +171,7 @@ fn collect_rust_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn scan_adfontes_paths(rust_files: &[PathBuf]) -> io::Result<(bool, Vec<String>)> {
+fn scan_crate_paths(rust_files: &[PathBuf]) -> io::Result<(bool, Vec<String>)> {
     const PREFIX: &str = "adfontes::";
     let mut saw_cli_call = false;
     let mut violations = Vec::new();
@@ -181,15 +179,23 @@ fn scan_adfontes_paths(rust_files: &[PathBuf]) -> io::Result<(bool, Vec<String>)
         let source = fs::read_to_string(path)?;
         for (index, raw_line) in source.lines().enumerate() {
             let line = strip_line_comment(raw_line);
-            let mut rest = line;
-            while let Some(pos) = rest.find(PREFIX) {
-                let after = &rest[pos + PREFIX.len()..];
-                if after.starts_with("cli::") {
-                    saw_cli_call = true;
-                } else {
+            let mut offset = 0usize;
+            while let Some(rel_pos) = line[offset..].find(PREFIX) {
+                let pos = offset + rel_pos;
+                let prev = line[..pos].chars().next_back();
+                let at_path_start = prev.is_none_or(|character| {
+                    !character.is_ascii_alphanumeric() && character != '_' && character != ':'
+                });
+                let after = &line[pos + PREFIX.len()..];
+                if at_path_start {
+                    if after.starts_with("cli::") {
+                        saw_cli_call = true;
+                        offset = pos + PREFIX.len() + "cli::".len();
+                        continue;
+                    }
                     violations.push(format!("{}:{}: {line}", path.display(), index + 1));
                 }
-                rest = after;
+                offset = pos + PREFIX.len();
             }
         }
     }
@@ -224,6 +230,7 @@ fn component_root_path(src_dir: &Path, variant_name: &str) -> PathBuf {
 }
 
 fn collect_missing_declarations(src_dir: &Path) -> Vec<String> {
+    const CRATE_NAME: &str = "adfontes";
     ArchitectureComponent::all()
         .iter()
         .filter_map(|component| {
@@ -239,7 +246,7 @@ fn collect_missing_declarations(src_dir: &Path) -> Vec<String> {
                 }
             };
             let direct_decl = format!("architecture_component!({variant_name});");
-            let qualified_decl = format!("adfontes::architecture_component!({variant_name});");
+            let qualified_decl = format!("{CRATE_NAME}::architecture_component!({variant_name});");
             let declared = content.lines().any(|line| {
                 let trimmed = line.trim();
                 trimmed == direct_decl || trimmed == qualified_decl
