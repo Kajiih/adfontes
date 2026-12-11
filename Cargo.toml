@@ -82,7 +82,7 @@ flate2 = { version = "1.1", default-features = false, features = [
     "rust_backend"
 ] }
 ipnet = "2.11"
-lopdf = { version = "0.47", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 mime = "0.3"
 percent-encoding = "2.3"
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -123,7 +123,7 @@ url = "2.5"
 indoc = "2.0"
 insta = "1.49"
 pretty_assertions = "1.4"
-rstest = "0.28"
+rstest = "0.29"
 wiremock = "0.6"
 
 [lints]

@@ -701,6 +701,10 @@ async fn validate_proxied_target_dns(
 fn build_platform_tls_config() -> Result<rustls::ClientConfig, String> {
     use rustls_platform_verifier::BuilderVerifierExt;
 
+    #[expect(
+        deprecated,
+        reason = "ring keeps static musl builds free of aws-lc-rs CMake/NASM build requirements"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

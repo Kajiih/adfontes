@@ -3,9 +3,9 @@
 use lopdf::{Dictionary, Document, Object};
 
 /// Converts a PDF integer or real object to `f64`, returning `None` for non-numeric objects.
-pub(super) fn object_as_f64(object: &Object) -> Option<f64> {
+pub(super) const fn object_as_f64(object: &Object) -> Option<f64> {
     match *object {
-        Object::Real(value) => Some(f64::from(value)),
+        Object::Real(value) => Some(value),
         #[expect(
             clippy::cast_precision_loss,
             reason = "PDF coordinates and font metrics are bounded numeric values"
