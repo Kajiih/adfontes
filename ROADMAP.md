@@ -4,8 +4,7 @@ Tracked follow-up directions and enhancements to evaluate after `v0.4.0`. Items 
 
 ## 1. First-Class Text Path for PDFs
 
-- **Shipped (manifest, slicer & positioned text extraction):** Staged companion Markdown (`<slug>.extracted.md` with `## Page N` anchors and `<slug>.pages.md` `L<start>-L<end>` anchors alongside `STAGED_PDF`), on-demand companion `.extracted.md` extraction in `slice_pdf` / `slice-pdf` anchored to original source pages, ISO 32000-1 §9.4 positioned text extraction (`cm`/`Tm`/`Td`/`TJ`/`Tc` with font glyph widths, `/Encoding` `/Differences`, and embedded Type 1 `/FontFile` glyph vectors), and reader-aware `TEXT_LAYER:` / `NAVIGATION:` manifest directives flagging scanned, sparse, and unindexed pages.
-- **Agent skill guidance (remaining)**: Document the text-first + visual-fallback PDF workflow inside the collocated agent skill once Section 3 ships.
+- **Shipped (manifest, slicer, positioned text extraction & skill workflow):** Staged companion Markdown (`<slug>.extracted.md` with `## Page N` anchors and `<slug>.pages.md` `L<start>-L<end>` anchors alongside `STAGED_PDF`), on-demand companion `.extracted.md` extraction in `slice_pdf` / `slice-pdf` anchored to original source pages, ISO 32000-1 §9.4 positioned text extraction (`cm`/`Tm`/`Td`/`TJ`/`Tc` with font glyph widths, `/Encoding` `/Differences`, and embedded Type 1 `/FontFile` glyph vectors), reader-aware `TEXT_LAYER:` / `NAVIGATION:` manifest directives flagging scanned, sparse, and unindexed pages, and text-first + visual-fallback workflow guidance in `skills/adfontes/SKILL.md`.
 
 ## 2. Large-PDF Support & Structured Size Limits
 
@@ -18,7 +17,7 @@ Tracked follow-up directions and enhancements to evaluate after `v0.4.0`. Items 
 
 ## 3. Agent Skill Collocation
 
-- **In-repo `skills/adfontes/SKILL.md`**: Ship a self-contained [`agentskills.io`](https://agentskills.io/specification) skill directly inside this repository so CLI flags, stdio MCP schemas (`fetch`, `slice_pdf`), and adaptive PDF-slicing workflows stay version-locked to releases and directly consumable by coding-agent skill installers.
+- **Shipped (`skills/adfontes/SKILL.md`):** Self-contained [`agentskills.io`](https://agentskills.io/specification) skill collocated in this repository and checked against the CLI and MCP tool surface in `tests/architecture_conformance.rs` so flags, schemas (`fetch`, `slice_pdf`), and text-first + visual-fallback PDF workflows stay version-locked to releases.
 
 ## 4. Claim & Citation Verification
 

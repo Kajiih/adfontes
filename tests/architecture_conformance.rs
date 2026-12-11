@@ -79,6 +79,56 @@ fn py_bridge_calls_cli_only() {
     assert_eq!(violations, Vec::<String>::new());
 }
 
+#[test]
+fn collocated_skill_frontmatter_follows_agentskills_spec() {
+    let skill_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("skills")
+        .join("adfontes")
+        .join("SKILL.md");
+    let content = fs::read_to_string(&skill_path).expect("skills/adfontes/SKILL.md must exist");
+    let frontmatter = parse_skill_frontmatter(&content);
+    let description = frontmatter.get("description").map_or("", String::as_str);
+    assert_eq!(
+        frontmatter.get("name").map(String::as_str),
+        Some("adfontes")
+    );
+    assert_eq!(frontmatter.get("license").map(String::as_str), Some("MIT"));
+    assert_ne!(description, "");
+    assert!(description.len() <= 1_024);
+}
+
+#[test]
+fn collocated_skill_documents_cli_and_mcp_surface() {
+    let skill_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("skills")
+        .join("adfontes")
+        .join("SKILL.md");
+    let content = fs::read_to_string(&skill_path).expect("skills/adfontes/SKILL.md must exist");
+    let required_tokens = [
+        "adfontes fetch",
+        "adfontes slice-pdf",
+        "adfontes mcp",
+        "--output-dir",
+        "--no-pdf-index",
+        "--max-pdf-mib",
+        "--pages",
+        "`fetch`",
+        "`slice_pdf`",
+        "`target`",
+        "`output_dir`",
+        "`include_pdf_index`",
+        "`max_pdf_mib`",
+        "`pdf_path`",
+        "`start_page`",
+        "`end_page`",
+    ];
+    let missing: Vec<&str> = required_tokens
+        .into_iter()
+        .filter(|token| !content.contains(token))
+        .collect();
+    assert_eq!(missing, Vec::<&str>::new());
+}
+
 fn collect_public_lib_decls(lib_source: &str) -> BTreeSet<String> {
     lib_source
         .lines()
@@ -233,6 +283,44 @@ fn scan_crate_paths(rust_files: &[PathBuf]) -> io::Result<(bool, Vec<String>)> {
 
 fn strip_line_comment(line: &str) -> &str {
     line.split_once("//").map_or(line, |(head, _)| head).trim()
+}
+
+fn parse_skill_frontmatter(markdown: &str) -> BTreeMap<String, String> {
+    let mut lines = markdown.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return BTreeMap::new();
+    }
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut active_folded_key: Option<String> = None;
+    for line in lines {
+        if line.trim() == "---" {
+            break;
+        }
+        if let Some(ref key) = active_folded_key {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                let entry = fields.entry(key.clone()).or_default();
+                if !entry.is_empty() {
+                    entry.push(' ');
+                }
+                entry.push_str(line.trim());
+                continue;
+            }
+            active_folded_key = None;
+        }
+        if !line.starts_with(' ')
+            && let Some((raw_key, raw_value)) = line.split_once(':')
+        {
+            let key = raw_key.trim().to_owned();
+            let value = raw_value.trim();
+            if value == ">-" || value == ">" || value == "|" || value == "|-" {
+                fields.insert(key.clone(), String::new());
+                active_folded_key = Some(key);
+            } else if !value.is_empty() {
+                fields.insert(key, value.to_owned());
+            }
+        }
+    }
+    fields
 }
 
 fn pascal_to_snake(name: &str) -> String {
