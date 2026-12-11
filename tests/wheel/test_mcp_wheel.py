@@ -44,22 +44,25 @@ class McpInterruptOutcome:
 @pytest.fixture(scope="session")
 def mcp_roundtrip(installed_venv: Venv) -> McpRoundtrip:
     """Run one initialize/tools-list/ping/batch session and return its outcome and replies."""
-    frames = "\n".join(
-        [
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {"protocolVersion": "2025-06-18"},
-                }
-            ),
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-            json.dumps({"jsonrpc": "2.0", "id": None, "method": "ping"}),
-            json.dumps([{"jsonrpc": "2.0", "id": 3, "method": "ping"}]),
-        ]
-    ) + "\n"
+    frames = (
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-11-25"},
+                    }
+                ),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                json.dumps({"jsonrpc": "2.0", "id": None, "method": "ping"}),
+                json.dumps([{"jsonrpc": "2.0", "id": 3, "method": "ping"}]),
+            ]
+        )
+        + "\n"
+    )
     outcome = installed_venv.run(
         [str(installed_venv.executable("adfontes")), "mcp"],
         stdin=frames,
@@ -84,25 +87,31 @@ def test_mcp_session_exits_cleanly(mcp_roundtrip: McpRoundtrip) -> None:
 
 
 def test_mcp_handshake_and_tools_list(mcp_roundtrip: McpRoundtrip) -> None:
-    """Verify MCP 2025-06-18 initialization negotiation and advertised tool catalog."""
-    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, mcp_roundtrip.outcome.stderr
+    """Verify MCP 2025-11-25 initialization negotiation and advertised tool catalog."""
+    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, (
+        mcp_roundtrip.outcome.stderr
+    )
     init_reply, tools_reply, _, _ = mcp_roundtrip.replies
-    assert init_reply["result"]["protocolVersion"] == "2025-06-18"
+    assert init_reply["result"]["protocolVersion"] == "2025-11-25"
     tools = tools_reply["result"]["tools"]
     assert [tool["name"] for tool in tools] == ["fetch", "slice_pdf"]
 
 
 def test_mcp_null_id_ping(mcp_roundtrip: McpRoundtrip) -> None:
     """Verify null-id JSON-RPC ping returns an empty object with preserved null id."""
-    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, mcp_roundtrip.outcome.stderr
+    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, (
+        mcp_roundtrip.outcome.stderr
+    )
     _, _, ping_reply, _ = mcp_roundtrip.replies
     assert ping_reply["id"] is None
     assert ping_reply["result"] == {}
 
 
 def test_mcp_batch_rejection(mcp_roundtrip: McpRoundtrip) -> None:
-    """Verify MCP 2025-06-18 rejects JSON-RPC batch arrays with `-32600`."""
-    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, mcp_roundtrip.outcome.stderr
+    """Verify MCP rejects JSON-RPC batch arrays with `-32600`."""
+    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, (
+        mcp_roundtrip.outcome.stderr
+    )
     _, _, _, batch_reply = mcp_roundtrip.replies
     assert batch_reply["error"]["code"] == -32600
 
@@ -117,10 +126,10 @@ def test_mcp_live_sigint_exits_130_without_stderr(installed_venv: Venv) -> None:
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18"},
+            "params": {"protocolVersion": "2025-11-25"},
         },
     )
-    assert result.init_reply["result"]["protocolVersion"] == "2025-06-18"
+    assert result.init_reply["result"]["protocolVersion"] == "2025-11-25"
     assert result.exit_code == SIGINT_EXIT_CODE
     assert result.stderr == ""
 

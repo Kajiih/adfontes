@@ -1,11 +1,12 @@
 //! Newline-delimited JSON-RPC 2.0 stdio Model Context Protocol (MCP) server.
 //!
-//! Supports MCP protocol revisions `2025-06-18`, `2025-03-26`, and `2024-11-05`, exposing
-//! read-only `fetch` and `slice_pdf` tools over bounded (`<= 1 MiB`) newline-delimited frames.
-//! Rejects JSON-RPC batch arrays before `initialize` and under `2025-06-18` (while accepting
-//! bounded batches on `2025-03-26` and `2024-11-05`), distinguishes notifications (absent `id`)
-//! from `"id": null`, retries interrupted (`EINTR`) reads unless signaled to stop, and treats
-//! `BrokenPipe` (`EPIPE`) on stdout as a clean exit.
+//! Supports MCP protocol revisions `2025-11-25` and `2025-06-18`, exposing read-only `fetch` and
+//! `slice_pdf` tools over bounded (`<= 1 MiB`) newline-delimited frames. Rejects JSON-RPC batch
+//! arrays, reports tool argument validation failures as Tool Execution Errors (`isError: true` per
+//! MCP SEP-1303) while keeping `-32602` for malformed `CallToolRequest` envelopes and unknown
+//! tools, distinguishes notifications (absent `id`) from `"id": null`, retries interrupted
+//! (`EINTR`) reads unless signaled to stop, and treats `BrokenPipe` (`EPIPE`) on stdout as a clean
+//! exit.
 
 architecture_component!(Mcp);
 
@@ -22,13 +23,13 @@ use crate::model::{
 };
 use crate::stage::{StagingPolicy, slice_staged_pdf, stage_document, validate_staging_dir_policy};
 
+const PROTOCOL_V2025_11_25: &str = "2025-11-25";
 const PROTOCOL_V2025_06_18: &str = "2025-06-18";
-const PROTOCOL_V2025_03_26: &str = "2025-03-26";
-const PROTOCOL_V2024_11_05: &str = "2024-11-05";
 
 const JSONRPC_VERSION: &str = "2.0";
 const SERVER_NAME: &str = "adfontes";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SERVER_DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
 
 const METHOD_INITIALIZE: &str = "initialize";
 const METHOD_PING: &str = "ping";
@@ -50,7 +51,9 @@ const FIELD_JSONRPC: &str = "jsonrpc";
 const FIELD_ID: &str = "id";
 const FIELD_METHOD: &str = "method";
 const FIELD_PARAMS: &str = "params";
+const FIELD_ARGUMENTS: &str = "arguments";
 const FIELD_NAME: &str = "name";
+const FIELD_TITLE: &str = "title";
 const FIELD_TOOLS: &str = "tools";
 const FIELD_TYPE: &str = "type";
 const FIELD_TEXT: &str = "text";
@@ -70,16 +73,14 @@ const ERROR_INVALID_PARAMS: i64 = -32602;
 const MESSAGE_NOT_INITIALIZED: &str = "Server is not initialized; send `initialize` first";
 
 const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
-const MAX_BATCH_ITEMS: usize = 32;
 
 /// Runs the stdio MCP server loop while consulting `should_stop` whenever a read is interrupted by
 /// a signal (`io::ErrorKind::Interrupted`) or during async retrieval polling inside `fetcher`.
 ///
 /// If `should_stop` returns `true` on `EINTR` or `fetcher` signals cancellation by returning
 /// [`AdfontesError::Io`] with `io::ErrorKind::Interrupted` (for example, a pending Python `SIGINT`),
-/// the server returns `Ok(())` cleanly without writing an error or partial batch frame; if
-/// `should_stop` returns `false` on `EINTR` (for example, `SIGWINCH` or `SIGCHLD`), the read is
-/// retried.
+/// the server returns `Ok(())` cleanly without writing an error frame; if `should_stop` returns
+/// `false` on `EINTR` (for example, `SIGWINCH` or `SIGCHLD`), the read is retried.
 ///
 /// # Errors
 ///
@@ -176,63 +177,17 @@ where
 
         match parsed {
             Value::Object(object) => self.handle_single_object(&object),
-            Value::Array(items) => self.handle_batch_array(&items),
+            Value::Array(_) => Ok(Some(jsonrpc_error(
+                &Value::Null,
+                ERROR_INVALID_REQUEST,
+                "JSON-RPC batch requests are not supported",
+            ))),
             _ => Ok(Some(jsonrpc_error(
                 &Value::Null,
                 ERROR_INVALID_REQUEST,
                 "JSON-RPC message must be an object",
             ))),
         }
-    }
-
-    fn handle_batch_array(&mut self, items: &[Value]) -> Result<Option<Value>, McpInterrupted> {
-        let Some(version) = self.negotiated_version else {
-            return Ok(Some(jsonrpc_error(
-                &Value::Null,
-                ERROR_INVALID_REQUEST,
-                "JSON-RPC batch requests are not allowed before `initialize`",
-            )));
-        };
-        if !version.allows_jsonrpc_batch() {
-            return Ok(Some(jsonrpc_error(
-                &Value::Null,
-                ERROR_INVALID_REQUEST,
-                "JSON-RPC batch requests are not supported in MCP protocol version 2025-06-18",
-            )));
-        }
-        if items.is_empty() {
-            return Ok(Some(jsonrpc_error(
-                &Value::Null,
-                ERROR_INVALID_REQUEST,
-                "JSON-RPC batch array must not be empty",
-            )));
-        }
-        if items.len() > MAX_BATCH_ITEMS {
-            return Ok(Some(jsonrpc_error(
-                &Value::Null,
-                ERROR_INVALID_REQUEST,
-                "JSON-RPC batch exceeds maximum of 32 items",
-            )));
-        }
-
-        let mut replies = Vec::new();
-        for item in items {
-            if (self.should_stop)() {
-                return Err(McpInterrupted);
-            }
-            let reply = match item {
-                Value::Object(object) => self.handle_single_object(object)?,
-                _ => Some(jsonrpc_error(
-                    &Value::Null,
-                    ERROR_INVALID_REQUEST,
-                    "JSON-RPC batch element must be an object",
-                )),
-            };
-            if let Some(response) = reply {
-                replies.push(response);
-            }
-        }
-        Ok((!replies.is_empty()).then_some(Value::Array(replies)))
     }
 
     fn handle_single_object(
@@ -289,6 +244,7 @@ where
                 "serverInfo": {
                     FIELD_NAME: SERVER_NAME,
                     "version": SERVER_VERSION,
+                    FIELD_DESCRIPTION: SERVER_DESCRIPTION,
                 },
             }),
         )
@@ -334,11 +290,22 @@ where
                 ));
             }
         };
-        let arguments = parsed.arguments.unwrap_or_default();
+        let empty_arguments = Map::new();
+        let arguments = match call_params.get(FIELD_ARGUMENTS) {
+            None => &empty_arguments,
+            Some(Value::Object(map)) => map,
+            Some(_) => {
+                return Ok(jsonrpc_error(
+                    request_id,
+                    ERROR_INVALID_PARAMS,
+                    &format!("`{METHOD_CALL_TOOL}` `{FIELD_ARGUMENTS}` must be an object"),
+                ));
+            }
+        };
 
         match parsed.name {
-            TOOL_FETCH => self.execute_fetch_tool(request_id, &arguments),
-            TOOL_SLICE_PDF => Ok(self.execute_slice_pdf_tool(request_id, &arguments)),
+            TOOL_FETCH => self.execute_fetch_tool(request_id, arguments),
+            TOOL_SLICE_PDF => Ok(self.execute_slice_pdf_tool(request_id, arguments)),
             unknown => Ok(jsonrpc_error(
                 request_id,
                 ERROR_INVALID_PARAMS,
@@ -355,10 +322,10 @@ where
         let args = match FetchArgs::deserialize(arguments) {
             Ok(parsed) => parsed,
             Err(error) => {
-                return Ok(jsonrpc_error(
+                return Ok(tool_text_response(
                     request_id,
-                    ERROR_INVALID_PARAMS,
                     &format!("Invalid arguments for `{TOOL_FETCH}`: {error}"),
+                    true,
                 ));
             }
         };
@@ -405,10 +372,10 @@ where
         let args = match SlicePdfArgs::deserialize(arguments) {
             Ok(parsed) => parsed,
             Err(error) => {
-                return jsonrpc_error(
+                return tool_text_response(
                     request_id,
-                    ERROR_INVALID_PARAMS,
                     &format!("Invalid arguments for `{TOOL_SLICE_PDF}`: {error}"),
+                    true,
                 );
             }
         };
@@ -435,29 +402,22 @@ struct McpInterrupted;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProtocolVersion {
+    V2025_11_25,
     V2025_06_18,
-    V2025_03_26,
-    V2024_11_05,
 }
 
 impl ProtocolVersion {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::V2025_11_25 => PROTOCOL_V2025_11_25,
             Self::V2025_06_18 => PROTOCOL_V2025_06_18,
-            Self::V2025_03_26 => PROTOCOL_V2025_03_26,
-            Self::V2024_11_05 => PROTOCOL_V2024_11_05,
         }
-    }
-
-    const fn allows_jsonrpc_batch(self) -> bool {
-        matches!(self, Self::V2025_03_26 | Self::V2024_11_05)
     }
 
     fn negotiate(requested: Option<&str>) -> Self {
         match requested {
-            Some(PROTOCOL_V2025_03_26) => Self::V2025_03_26,
-            Some(PROTOCOL_V2024_11_05) => Self::V2024_11_05,
-            _ => Self::V2025_06_18,
+            Some(PROTOCOL_V2025_06_18) => Self::V2025_06_18,
+            _ => Self::V2025_11_25,
         }
     }
 }
@@ -630,8 +590,6 @@ struct EmptyParams {}
 #[derive(Deserialize)]
 struct ToolsCallParams<'a> {
     name: &'a str,
-    #[serde(default)]
-    arguments: Option<Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -720,6 +678,7 @@ fn tool_definition(
 ) -> Value {
     json!({
         FIELD_NAME: name,
+        FIELD_TITLE: title,
         FIELD_DESCRIPTION: description,
         "inputSchema": {
             FIELD_TYPE: "object",
@@ -728,7 +687,7 @@ fn tool_definition(
             "properties": properties,
         },
         "annotations": {
-            "title": title,
+            FIELD_TITLE: title,
             "readOnlyHint": true,
             "destructiveHint": false,
             "idempotentHint": true,
@@ -848,7 +807,7 @@ mod tests {
     use crate::model::{ExtractedPayload, HttpUrl, TextFormat, WorkMetadata};
     use crate::stage::TestSandbox;
 
-    const INIT_2025_06_18: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+    const INIT_2025_11_25: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
 
     struct BrokenPipeWriter;
 
@@ -936,20 +895,40 @@ mod tests {
         (policy, pdf_path.display().to_string())
     }
 
-    #[test]
-    fn negotiates_2025_06_18_and_rejects_jsonrpc_batch_arrays() {
-        let input = indoc! {r#"
-            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
-            {"jsonrpc":"2.0","method":"notifications/initialized"}
-            [{"jsonrpc":"2.0","id":2,"method":"ping"}]
+    #[rstest]
+    #[case("2025-11-25", "2025-11-25")]
+    #[case("2025-06-18", "2025-06-18")]
+    #[case("2025-03-26", "2025-11-25")]
+    #[case("2024-11-05", "2025-11-25")]
+    #[case("2099-01-01", "2025-11-25")]
+    fn negotiates_supported_protocol_versions(#[case] requested: &str, #[case] expected: &str) {
+        let input = formatdoc! {r#"
+            {{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{requested}"}}}}
+            {{"jsonrpc":"2.0","method":"notifications/initialized"}}
         "#};
 
-        let responses = run_sandbox_session(input);
-        assert_eq!(responses.len(), 2);
+        let responses = run_sandbox_session(&input);
+        assert_eq!(responses.len(), 1);
         assert_eq!(
             responses[0].pointer("/result/protocolVersion"),
-            Some(&json!("2025-06-18"))
+            Some(&json!(expected))
         );
+        assert_eq!(
+            responses[0].pointer("/result/serverInfo/description"),
+            Some(&json!(SERVER_DESCRIPTION))
+        );
+    }
+
+    #[test]
+    fn rejects_jsonrpc_batch_arrays_after_initialize() {
+        let input = formatdoc! {r#"
+            {INIT_2025_11_25}
+            {{"jsonrpc":"2.0","method":"notifications/initialized"}}
+            [{{"jsonrpc":"2.0","id":2,"method":"ping"}}]
+        "#};
+
+        let responses = run_sandbox_session(&input);
+        assert_eq!(responses.len(), 2);
         assert_eq!(responses[1].pointer("/error/code"), Some(&json!(-32600)));
         assert_eq!(responses[1].get("id"), Some(&Value::Null));
     }
@@ -957,56 +936,14 @@ mod tests {
     #[test]
     fn rejects_duplicate_initialize_mid_session() {
         let input = indoc! {r#"
-            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
-            {"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}
+            {"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
         "#};
 
         let responses = run_sandbox_session(input);
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[1].pointer("/error/code"), Some(&json!(-32600)));
         assert_eq!(responses[1].get("id"), Some(&json!(2)));
-    }
-
-    #[rstest]
-    #[case("2025-03-26")]
-    #[case("2024-11-05")]
-    fn accepts_jsonrpc_batches_on_older_protocol_revisions(#[case] version: &str) {
-        let input = formatdoc! {r#"
-            {{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{version}"}}}}
-            [{{"jsonrpc":"2.0","id":2,"method":"ping"}},{{"jsonrpc":"2.0","method":"notifications/initialized"}}]
-            [{{"jsonrpc":"2.0","method":"notifications/initialized"}}]
-        "#};
-
-        let responses = run_sandbox_session(&input);
-        assert_eq!(responses.len(), 2);
-        assert_eq!(
-            responses[0].pointer("/result/protocolVersion"),
-            Some(&json!(version))
-        );
-        assert_eq!(
-            responses[1],
-            json!([{"jsonrpc": "2.0", "id": 2, "result": {}}])
-        );
-    }
-
-    #[test]
-    fn rejects_empty_oversized_and_non_object_batches_under_2025_03_26() {
-        let oversized: Vec<Value> = (1..=33)
-            .map(|idx| json!({"jsonrpc": "2.0", "id": idx, "method": "ping"}))
-            .collect();
-        let oversized_json = serde_json::to_string(&oversized).unwrap();
-        let input = formatdoc! {r#"
-            {{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26"}}}}
-            []
-            [42]
-            {oversized_json}
-        "#};
-
-        let responses = run_sandbox_session(&input);
-        assert_eq!(responses.len(), 4);
-        assert_eq!(responses[1].pointer("/error/code"), Some(&json!(-32600)));
-        assert_eq!(responses[2].pointer("/0/error/code"), Some(&json!(-32600)));
-        assert_eq!(responses[3].pointer("/error/code"), Some(&json!(-32600)));
     }
 
     #[test]
@@ -1041,14 +978,14 @@ mod tests {
                 .pointer("/error/message")
                 .and_then(Value::as_str)
                 .unwrap()
-                .contains("before `initialize`")
+                .contains("batch requests are not supported")
         );
     }
 
     #[test]
-    fn lists_fetch_and_slice_pdf_with_read_only_and_open_world_annotations() {
+    fn lists_fetch_and_slice_pdf_with_titles_and_annotations() {
         let input = format!(
-            "{INIT_2025_06_18}\r\n{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}}\r\n"
+            "{INIT_2025_11_25}\r\n{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}}\r\n"
         );
 
         let responses = run_sandbox_session(&input);
@@ -1056,42 +993,75 @@ mod tests {
             .pointer("/result/tools")
             .and_then(Value::as_array)
             .unwrap();
-        assert_eq!(tools.len(), 2);
+        let summaries: Vec<_> = tools
+            .iter()
+            .map(|tool| {
+                (
+                    tool.pointer("/name").and_then(Value::as_str),
+                    tool.pointer("/title").and_then(Value::as_str),
+                    tool.pointer("/annotations/readOnlyHint")
+                        .and_then(Value::as_bool),
+                    tool.pointer("/annotations/openWorldHint")
+                        .and_then(Value::as_bool),
+                )
+            })
+            .collect();
         assert_eq!(
-            tools[0].pointer("/annotations/openWorldHint"),
-            Some(&json!(true))
-        );
-        assert_eq!(
-            tools[1].pointer("/annotations/openWorldHint"),
-            Some(&json!(false))
-        );
-        assert_eq!(
-            tools[1].pointer("/annotations/readOnlyHint"),
-            Some(&json!(true))
+            summaries,
+            vec![
+                (
+                    Some("fetch"),
+                    Some("Fetch Literature"),
+                    Some(true),
+                    Some(true)
+                ),
+                (
+                    Some("slice_pdf"),
+                    Some("Slice Staged PDF"),
+                    Some(true),
+                    Some(false),
+                ),
+            ]
         );
     }
 
     #[rstest]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":true}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1.0}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1.5}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":"1"}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":0}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":-1}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":4294967296}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"end_page":0}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"end_page":-1}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"end_page":1.0}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"end_page":"2"}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"end_page":4294967296}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf"}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"unexpected":1}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":42}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740","output_dir":123}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740","include_pdf_index":"yes"}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740","extra":1}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{}}}"#, -32602)]
-    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch"}}"#, -32602)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":true}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1.0}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1.5}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":"1"}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":0}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":-1}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":4294967296}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"end_page":0}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"end_page":-1}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"end_page":1.0}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"end_page":"2"}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"end_page":4294967296}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf"}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slice_pdf","arguments":{"pdf_path":"/tmp/a.pdf","start_page":1,"unexpected":1}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":42}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740","output_dir":123}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740","include_pdf_index":"yes"}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740","max_pdf_mib":-1}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740","max_pdf_mib":70000}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740","extra":1}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{}}}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch"}}"#)]
+    fn returns_tool_execution_error_for_invalid_tool_arguments(#[case] frame: &str) {
+        let input = format!("{INIT_2025_11_25}\n{frame}\n");
+        let responses = run_sandbox_session(&input);
+        assert_eq!(responses[1].get("error"), None);
+        assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(true)));
+        assert!(
+            responses[1]
+                .pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.starts_with("Invalid arguments for `"))
+        );
+    }
+
+    #[rstest]
     #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":null}}"#, -32602)]
     #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":["2409.13740"]}}"#, -32602)]
     #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":[]}"#, -32602)]
@@ -1108,8 +1078,8 @@ mod tests {
     #[case(r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":null}"#, -32600)]
     #[case(r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":[1]}"#, -32602)]
     #[case(r#"{"not valid json"#, -32700)]
-    fn rejects_invalid_jsonrpc_and_tool_arguments(#[case] frame: &str, #[case] expected_code: i64) {
-        let input = format!("{INIT_2025_06_18}\n{frame}\n");
+    fn rejects_invalid_jsonrpc_and_call_envelope(#[case] frame: &str, #[case] expected_code: i64) {
+        let input = format!("{INIT_2025_11_25}\n{frame}\n");
         let responses = run_sandbox_session(&input);
         assert_eq!(
             responses[1].pointer("/error/code"),
@@ -1130,7 +1100,7 @@ mod tests {
         assert_eq!(responses[1].pointer("/error/code"), Some(&json!(-32602)));
         assert_eq!(
             responses[2].pointer("/result/protocolVersion"),
-            Some(&json!("2025-06-18"))
+            Some(&json!("2025-11-25"))
         );
     }
 
@@ -1153,7 +1123,7 @@ mod tests {
             }
         });
         let input = formatdoc! {"
-            {INIT_2025_06_18}
+            {INIT_2025_11_25}
             {ok_call}
         "};
 
@@ -1199,7 +1169,7 @@ mod tests {
             }
         });
         let input = formatdoc! {"
-            {INIT_2025_06_18}
+            {INIT_2025_11_25}
             {omitted_end}
             {null_optionals}
         "};
@@ -1258,7 +1228,7 @@ mod tests {
             }
         });
         let input = formatdoc! {"
-            {INIT_2025_06_18}
+            {INIT_2025_11_25}
             {bad_span}
         "};
 
@@ -1307,7 +1277,7 @@ mod tests {
             }
         });
         let input = formatdoc! {"
-            {INIT_2025_06_18}
+            {INIT_2025_11_25}
             {blocked_call}
             {ok_call}
         "};
@@ -1357,7 +1327,7 @@ mod tests {
             }
         });
         let input = formatdoc! {"
-            {INIT_2025_06_18}
+            {INIT_2025_11_25}
             {interrupted_call}
         "};
 
@@ -1463,18 +1433,18 @@ mod tests {
     }
 
     #[test]
-    fn stops_cleanly_without_partial_output_when_fetcher_interrupted_in_batch() {
+    fn stops_cleanly_without_error_frame_when_fetcher_interrupted() {
         let sandbox = TestSandbox::new();
         let policy = sandbox.policy();
-        let batch_call = indoc! {r#"
-            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}
+        let fetch_call = indoc! {r#"
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}
             {"jsonrpc":"2.0","method":"notifications/initialized"}
-            [{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740"}}}]
+            {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740"}}}
         "#};
         let mut output = Vec::new();
 
         serve_io_until(
-            Cursor::new(batch_call.as_bytes()),
+            Cursor::new(fetch_call.as_bytes()),
             &mut output,
             &policy,
             |_target, _pdf_limit, _should_stop| {
@@ -1521,7 +1491,7 @@ mod tests {
             }
         });
         let input = formatdoc! {"
-            {INIT_2025_06_18}
+            {INIT_2025_11_25}
             {fetch_call}
         "};
 
@@ -1591,7 +1561,7 @@ mod tests {
             }
         });
         let input = formatdoc! {"
-            {INIT_2025_06_18}
+            {INIT_2025_11_25}
             {ok_call}
             {zero_call}
             {over_call}
@@ -1643,7 +1613,7 @@ mod tests {
             }
         });
         let input = formatdoc! {"
-            {INIT_2025_06_18}
+            {INIT_2025_11_25}
             {slice_call}
         "};
 
