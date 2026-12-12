@@ -14,7 +14,7 @@ mod session;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use self::content::{
     LandingExtraction, MIME_PLAIN_TEXT, MIN_FULLTEXT_CHARS, dispatch_http_response,
@@ -23,8 +23,9 @@ use self::content::{
 };
 use self::providers::{JsonDoc, ProviderDiscovery};
 use self::session::{
-    AliasEnqueue, DeferredFallback, FrontierEntry, ResolvedPdf, ResolvedText, UnavailableOutcome,
-    UnavailableTrace, WorkResolution, is_structured_repository,
+    AliasEnqueue, BudgetExhaustion, DeferredFallback, FrontierEntry, MAX_WATERFALL_DURATION,
+    MAX_WATERFALL_HTTP_REQUESTS, ResolvedPdf, ResolvedText, UnavailableOutcome, UnavailableTrace,
+    WorkResolution, is_structured_repository,
 };
 use crate::extract::{
     JatsExtraction, clean_rfc_text, extract_arxiv_source_archive, extract_jats_xml,
@@ -49,15 +50,21 @@ const ENDPOINT_ARXIV_ATOM: &str = "atom";
 const ENDPOINT_ARXIV_HTML: &str = "arxiv-html";
 const ENDPOINT_AR5IV: &str = "ar5iv";
 const ENDPOINT_ARXIV_SRC: &str = "src";
+const ENDPOINT_DOI_CSL: &str = "doi-csl";
+const ENDPOINT_OPENALEX: &str = "openalex";
+const ENDPOINT_UNPAYWALL: &str = "unpaywall";
+const ENDPOINT_EPMC_SEARCH: &str = "epmc-search";
 const ENDPOINT_EPMC_XML: &str = "epmc-xml";
 const ENDPOINT_EPMC_PMID: &str = "epmc-pmid";
+const ENDPOINT_IETF_DATATRACKER: &str = "ietf-datatracker";
 const ENDPOINT_RFC_XML: &str = "rfc-xml";
 const ENDPOINT_RFC_TXT: &str = "rfc-txt";
 const ENDPOINT_OA_PDF: &str = "oa-pdf";
+const ENDPOINT_OA_LANDING: &str = "oa-landing";
 
 const HTTP_OK: u16 = 200;
-const MAX_WATERFALL_HTTP_REQUESTS: usize = 24;
-const MAX_WATERFALL_DURATION: Duration = Duration::from_secs(90);
+const HTTP_TOO_MANY_REQUESTS: u16 = 429;
+const HTTP_SERVER_ERROR_START: u16 = 500;
 const MAX_EMAIL_LOCAL_LEN: usize = 64;
 const MAX_EMAIL_TOTAL_LEN: usize = 254;
 
@@ -176,7 +183,7 @@ struct ResolveBudget<'a> {
     pdf_limit: PdfByteLimit,
     started_at: Instant,
     requests_made: AtomicUsize,
-    last_transport_error: Mutex<Option<String>>,
+    state: Mutex<BudgetState>,
 }
 
 impl<'a> ResolveBudget<'a> {
@@ -186,13 +193,20 @@ impl<'a> ResolveBudget<'a> {
             pdf_limit,
             started_at: Instant::now(),
             requests_made: AtomicUsize::new(0),
-            last_transport_error: Mutex::new(None),
+            state: Mutex::new(BudgetState::default()),
         }
     }
 
-    fn is_exhausted(&self) -> bool {
-        self.requests_made.load(Ordering::Acquire) >= MAX_WATERFALL_HTTP_REQUESTS
-            || self.started_at.elapsed() >= MAX_WATERFALL_DURATION
+    fn check_exhausted_before_step(&self) -> bool {
+        if self.started_at.elapsed() >= MAX_WATERFALL_DURATION {
+            self.latch_exhaustion(BudgetExhaustion::Deadline);
+            return true;
+        }
+        if self.requests_made.load(Ordering::Acquire) >= MAX_WATERFALL_HTTP_REQUESTS {
+            self.latch_exhaustion(BudgetExhaustion::RequestLimit);
+            return true;
+        }
+        false
     }
 
     async fn get(
@@ -201,15 +215,7 @@ impl<'a> ResolveBudget<'a> {
         accept: Option<&str>,
     ) -> Result<HttpResponse, AdfontesError> {
         if self.started_at.elapsed() >= MAX_WATERFALL_DURATION {
-            let detail = format!(
-                "waterfall deadline exceeded ({}s)",
-                MAX_WATERFALL_DURATION.as_secs()
-            );
-            self.record_transport_error_if_unset(&detail);
-            return Err(AdfontesError::Transport {
-                url: url.as_str().to_owned(),
-                detail,
-            });
+            return Err(self.exhausted_transport_error(url, BudgetExhaustion::Deadline));
         }
         if self
             .requests_made
@@ -218,16 +224,9 @@ impl<'a> ResolveBudget<'a> {
             })
             .is_err()
         {
-            let detail = format!(
-                "waterfall HTTP request budget exhausted ({MAX_WATERFALL_HTTP_REQUESTS} requests)"
-            );
-            self.record_transport_error_if_unset(&detail);
-            return Err(AdfontesError::Transport {
-                url: url.as_str().to_owned(),
-                detail,
-            });
+            return Err(self.exhausted_transport_error(url, BudgetExhaustion::RequestLimit));
         }
-        let result = self.client.get(url, accept, &[], self.pdf_limit).await;
+        let result = self.client.get(url, accept, self.pdf_limit).await;
         match &result {
             Err(AdfontesError::Transport { detail, .. }) => self.record_transport_error(detail),
             Err(error @ AdfontesError::PayloadTooLarge { .. }) => {
@@ -238,34 +237,49 @@ impl<'a> ResolveBudget<'a> {
         result
     }
 
-    fn append_last_transport_error(&self, summary: &str) -> String {
-        let guard = self
-            .last_transport_error
+    fn exhaustion(&self) -> Option<BudgetExhaustion> {
+        self.state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match *guard {
+            .unwrap_or_else(PoisonError::into_inner)
+            .exhaustion
+    }
+
+    fn append_last_transport_error(&self, summary: &str) -> String {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.last_transport_error {
             Some(ref detail) if !detail.is_empty() => format!("{summary} ({detail})"),
             _ => summary.to_owned(),
         }
     }
 
-    fn record_transport_error(&self, detail: &str) {
-        let mut guard = self
-            .last_transport_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(detail.to_owned());
-    }
-
-    fn record_transport_error_if_unset(&self, detail: &str) {
-        let mut guard = self
-            .last_transport_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(detail.to_owned());
+    fn exhausted_transport_error(&self, url: &HttpUrl, kind: BudgetExhaustion) -> AdfontesError {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let detail = guard.exhaustion.get_or_insert(kind).detail();
+        if guard.last_transport_error.is_none() {
+            guard.last_transport_error = Some(detail.clone());
+        }
+        drop(guard);
+        AdfontesError::Transport {
+            url: url.as_str().to_owned(),
+            detail,
         }
     }
+
+    fn latch_exhaustion(&self, kind: BudgetExhaustion) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = guard.exhaustion.get_or_insert(kind);
+    }
+
+    fn record_transport_error(&self, detail: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.last_transport_error = Some(detail.to_owned());
+    }
+}
+
+#[derive(Default)]
+struct BudgetState {
+    exhaustion: Option<BudgetExhaustion>,
+    last_transport_error: Option<String>,
 }
 
 async fn resolve_url(
@@ -353,7 +367,7 @@ async fn resolve_work(
 
     loop {
         while let Some(entry) = session.pop_next_frontier() {
-            if budget.is_exhausted() {
+            if budget.check_exhausted_before_step() {
                 break;
             }
             if let Some(full_text) =
@@ -370,14 +384,8 @@ async fn resolve_work(
                 DeferredFallback::Pdf(pdf) => return Ok(session.finish_pdf(pdf)),
             }
         }
-        if budget.is_exhausted() {
-            break;
-        }
         if let Some(pdf) = try_oa_pdf_pool(&mut session, budget).await? {
             return Ok(session.finish_pdf(pdf));
-        }
-        if budget.is_exhausted() {
-            break;
         }
         match try_oa_landing_pool(&mut session, budget).await? {
             LandingPoolOutcome::FullText(full_text) => {
@@ -390,7 +398,7 @@ async fn resolve_work(
     }
 
     let fallback_url = fallback_metadata_source_url(caller_id, config);
-    match session.finish_unavailable(fallback_url) {
+    match session.finish_unavailable(fallback_url, budget.exhaustion()) {
         UnavailableOutcome::MetadataOnly(doc) => Ok(*doc),
         UnavailableOutcome::OversizedPdf(oversized) => Err(AdfontesError::PayloadTooLarge {
             url: oversized.url,
@@ -439,7 +447,7 @@ async fn expand_arxiv(
     fetch_arxiv_atom_metadata(id, depth, session, budget, config).await?;
 
     // 2. Official arXiv LaTeXML HTML (`arxiv.org/html/<id>`).
-    if budget.is_exhausted() {
+    if budget.check_exhausted_before_step() {
         return Ok(None);
     }
     let arxiv_html_url = format!(
@@ -460,7 +468,7 @@ async fn expand_arxiv(
     }
 
     // 3. ar5iv HTML mirror (`ar5iv.labs.arxiv.org/html/<id>`).
-    if budget.is_exhausted() {
+    if budget.check_exhausted_before_step() {
         return Ok(None);
     }
     let ar5iv_url = format!(
@@ -475,7 +483,7 @@ async fn expand_arxiv(
     }
 
     // 4. LaTeX source archive (`export.arxiv.org/src/<id>`).
-    if budget.is_exhausted() {
+    if budget.check_exhausted_before_step() {
         return Ok(None);
     }
     if let Some(full_text) = try_arxiv_source_endpoint(id, &origin, session, budget, config).await?
@@ -503,15 +511,13 @@ async fn fetch_arxiv_atom_metadata(
             let xml = resp.decode_text();
             match parse_arxiv_atom_feed(&xml) {
                 Ok(entry) => {
-                    if entry.title.is_some() || entry.abstract_text.is_some() {
-                        session.mark_metadata_seen();
-                    }
-                    session.merge_fields_if_missing(
-                        entry.title,
-                        entry.authors,
-                        entry.year,
-                        entry.abstract_text,
-                    );
+                    session.merge_metadata(WorkMetadata {
+                        title: entry.title,
+                        authors: entry.authors,
+                        year: entry.year,
+                        abstract_text: entry.abstract_text,
+                        ..WorkMetadata::default()
+                    });
                     if let Some(raw_doi) = entry.doi
                         && let Ok(alias) = ScholarlyId::parse(&raw_doi)
                     {
@@ -520,16 +526,28 @@ async fn fetch_arxiv_atom_metadata(
                 }
                 Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
                 Err(other) => {
-                    session.record_endpoint_failure(ENDPOINT_ARXIV_ATOM, other.to_string());
+                    session.mark_upstream_error();
+                    session
+                        .record_endpoint_failure(ENDPOINT_ARXIV_ATOM, concise_error_detail(&other));
                 }
             }
         }
         Ok(resp) => {
-            session.record_endpoint_failure(ENDPOINT_ARXIV_ATOM, format!("HTTP {}", resp.status));
+            record_http_failure(
+                session,
+                FailureChannel::Endpoint,
+                ENDPOINT_ARXIV_ATOM,
+                resp.status,
+            );
         }
         Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
         Err(other) => {
-            session.record_endpoint_failure(ENDPOINT_ARXIV_ATOM, other.to_string());
+            record_fetch_error(
+                session,
+                FailureChannel::Endpoint,
+                ENDPOINT_ARXIV_ATOM,
+                &other,
+            );
         }
     }
     Ok(())
@@ -546,7 +564,7 @@ async fn try_arxiv_html_endpoint(
     match budget.get(&url, Some(ACCEPT_HTML)).await {
         Ok(resp) if resp.status == HTTP_OK => match extract_arxiv_html_response(resp) {
             Ok(extracted) => {
-                session.merge_fields_if_missing(extracted.title, Vec::new(), None, None);
+                session.set_title_if_missing(extracted.title);
                 Ok(Some(ResolvedText {
                     origin: origin.clone(),
                     format: TextFormat::Html,
@@ -561,12 +579,12 @@ async fn try_arxiv_html_endpoint(
             }
         },
         Ok(resp) => {
-            session.record_structured_skip(label, format!("HTTP {}", resp.status));
+            record_http_failure(session, FailureChannel::StructuredSkip, label, resp.status);
             Ok(None)
         }
         Err(safety @ AdfontesError::SafetyBlock { .. }) => Err(safety),
         Err(other) => {
-            session.record_structured_skip(label, concise_error_detail(&other));
+            record_fetch_error(session, FailureChannel::StructuredSkip, label, &other);
             Ok(None)
         }
     }
@@ -600,7 +618,7 @@ async fn try_arxiv_source_endpoint(
             } else {
                 match extract_arxiv_source_archive(&resp.body) {
                     Ok(extracted) if extracted.markdown.len() >= MIN_FULLTEXT_CHARS => {
-                        session.merge_fields_if_missing(extracted.title, Vec::new(), None, None);
+                        session.set_title_if_missing(extracted.title);
                         return Ok(Some(ResolvedText {
                             origin: origin.clone(),
                             format: TextFormat::Latex,
@@ -622,7 +640,12 @@ async fn try_arxiv_source_endpoint(
             }
         }
         Ok(resp) => {
-            session.record_structured_skip(ENDPOINT_ARXIV_SRC, format!("HTTP {}", resp.status));
+            record_http_failure(
+                session,
+                FailureChannel::StructuredSkip,
+                ENDPOINT_ARXIV_SRC,
+                resp.status,
+            );
         }
         Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
         Err(AdfontesError::PayloadTooLarge {
@@ -637,7 +660,12 @@ async fn try_arxiv_source_endpoint(
             session.record_oversized_pdf(url, declared_bytes, pdf_limit);
         }
         Err(other) => {
-            session.record_structured_skip(ENDPOINT_ARXIV_SRC, concise_error_detail(&other));
+            record_fetch_error(
+                session,
+                FailureChannel::StructuredSkip,
+                ENDPOINT_ARXIV_SRC,
+                &other,
+            );
         }
     }
 
@@ -666,18 +694,22 @@ async fn expand_pmcid(
         pmcid.as_str()
     ))?;
 
-    if let Some(search_doc) = fetch_optional_json(&search_url, ACCEPT_JSON, budget).await? {
-        let mut metadata = WorkMetadata::default();
-        let mut discovery = ProviderDiscovery::default();
-        if search_doc.extract_europe_pmc_record(&mut metadata, &mut discovery) {
-            session.mark_metadata_seen();
-            session.mark_europe_pmc_core_fetched();
-            session.merge_metadata(metadata);
-            session.ingest_discovery(discovery, &origin, depth);
+    match fetch_provider_json(&search_url, ACCEPT_JSON, budget).await? {
+        JsonFetchOutcome::Document(search_doc) => {
+            let mut metadata = WorkMetadata::default();
+            let mut discovery = ProviderDiscovery::default();
+            if search_doc.extract_europe_pmc_record(&mut metadata, &mut discovery) {
+                session.mark_europe_pmc_core_fetched();
+                session.merge_metadata(metadata);
+                session.ingest_discovery(discovery, &origin, depth);
+            }
+        }
+        JsonFetchOutcome::Unavailable { reason, transient } => {
+            record_json_unavailable(session, ENDPOINT_EPMC_SEARCH, reason, transient);
         }
     }
 
-    if budget.is_exhausted() {
+    if budget.check_exhausted_before_step() {
         return Ok(None);
     }
     let xml_url = HttpUrl::parse(&format!(
@@ -695,8 +727,13 @@ async fn expand_pmcid(
                     abstract_text,
                     markdown,
                 }) => {
-                    session.mark_metadata_seen();
-                    session.merge_fields_if_missing(title, authors, year, abstract_text);
+                    session.merge_metadata(WorkMetadata {
+                        title,
+                        authors,
+                        year,
+                        abstract_text,
+                        ..WorkMetadata::default()
+                    });
                     return Ok(Some(ResolvedText {
                         origin,
                         format: TextFormat::JatsXml,
@@ -713,22 +750,39 @@ async fn expand_pmcid(
                 }) => {
                     session.mark_metadata_seen();
                     session.mark_body_restricted();
-                    session.merge_fields_if_missing(title, authors, year, abstract_text);
+                    session.merge_metadata(WorkMetadata {
+                        title,
+                        authors,
+                        year,
+                        abstract_text,
+                        ..WorkMetadata::default()
+                    });
                     session.set_source_url_if_caller_depth(depth, resp.final_url);
                     session.record_structured_skip(ENDPOINT_EPMC_XML, "body restricted");
                 }
                 Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
                 Err(other) => {
+                    session.mark_upstream_error();
                     session.record_structured_skip(ENDPOINT_EPMC_XML, concise_error_detail(&other));
                 }
             }
         }
         Ok(resp) => {
-            session.record_structured_skip(ENDPOINT_EPMC_XML, format!("HTTP {}", resp.status));
+            record_http_failure(
+                session,
+                FailureChannel::StructuredSkip,
+                ENDPOINT_EPMC_XML,
+                resp.status,
+            );
         }
         Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
         Err(other) => {
-            session.record_structured_skip(ENDPOINT_EPMC_XML, concise_error_detail(&other));
+            record_fetch_error(
+                session,
+                FailureChannel::StructuredSkip,
+                ENDPOINT_EPMC_XML,
+                &other,
+            );
         }
     }
     Ok(None)
@@ -751,21 +805,24 @@ async fn expand_pmid(
         pmid.as_str()
     ))?;
 
-    let Some(search_doc) = fetch_optional_json(&search_url, ACCEPT_JSON, budget).await? else {
-        return Ok(());
-    };
-    let mut metadata = WorkMetadata::default();
-    let mut discovery = ProviderDiscovery::default();
-    if search_doc.extract_europe_pmc_record(&mut metadata, &mut discovery) {
-        session.mark_metadata_seen();
-        session.mark_europe_pmc_core_fetched();
-        session.merge_metadata(metadata);
-        session.ingest_discovery(discovery, &origin, depth);
-    } else if depth == 0 {
-        session.record_endpoint_failure(
-            ENDPOINT_EPMC_PMID,
-            format!("PMID {} not found in Europe PMC", pmid.as_str()),
-        );
+    match fetch_provider_json(&search_url, ACCEPT_JSON, budget).await? {
+        JsonFetchOutcome::Document(search_doc) => {
+            let mut metadata = WorkMetadata::default();
+            let mut discovery = ProviderDiscovery::default();
+            if search_doc.extract_europe_pmc_record(&mut metadata, &mut discovery) {
+                session.mark_europe_pmc_core_fetched();
+                session.merge_metadata(metadata);
+                session.ingest_discovery(discovery, &origin, depth);
+            } else if depth == 0 {
+                session.record_endpoint_failure(
+                    ENDPOINT_EPMC_PMID,
+                    format!("PMID {} not found in Europe PMC", pmid.as_str()),
+                );
+            }
+        }
+        JsonFetchOutcome::Unavailable { reason, transient } => {
+            record_json_unavailable(session, ENDPOINT_EPMC_PMID, reason, transient);
+        }
     }
     Ok(())
 }
@@ -797,32 +854,54 @@ async fn expand_doi(
 
     // Run independent metadata legs concurrently, cancelling siblings immediately on fatal errors
     // such as `SafetyBlock`, while preserving deterministic 1 -> 2 -> 3 merges.
-    let (csl_opt, oa_opt, upw_opt) = tokio::try_join!(
-        fetch_optional_json(&doi_canonical_url, ACCEPT_CSL_JSON, budget),
-        fetch_optional_json(&openalex_url, ACCEPT_JSON, budget),
+    let (csl_outcome, oa_outcome, upw_outcome) = tokio::try_join!(
+        fetch_provider_json(&doi_canonical_url, ACCEPT_CSL_JSON, budget),
+        fetch_provider_json(&openalex_url, ACCEPT_JSON, budget),
         async {
             match unpaywall_url.as_ref() {
-                Some(url) => fetch_optional_json(url, ACCEPT_JSON, budget).await,
+                Some(url) => fetch_provider_json(url, ACCEPT_JSON, budget)
+                    .await
+                    .map(Some),
                 None => Ok(None),
             }
         },
     )?;
 
-    if csl_opt.is_none() && oa_opt.is_none() && upw_opt.is_none() {
-        return Ok(());
-    }
-    session.mark_metadata_seen();
-
     let mut metadata = WorkMetadata::default();
     let mut discovery = ProviderDiscovery::default();
-    if let Some(csl) = csl_opt {
-        csl.merge_csl_work(&mut metadata);
+    match csl_outcome {
+        JsonFetchOutcome::Document(csl) => csl.merge_csl_work(&mut metadata),
+        JsonFetchOutcome::Unavailable { reason, .. } => {
+            session.record_endpoint_failure(ENDPOINT_DOI_CSL, reason);
+        }
     }
-    if let Some(oa_work) = oa_opt {
-        oa_work.merge_openalex_work(&mut metadata, &mut discovery);
+
+    let mut oa_discovery_succeeded = false;
+    let mut oa_discovery_transient_error = false;
+    match oa_outcome {
+        JsonFetchOutcome::Document(oa_work) => {
+            oa_discovery_succeeded = true;
+            oa_work.merge_openalex_work(&mut metadata, &mut discovery);
+        }
+        JsonFetchOutcome::Unavailable { reason, transient } => {
+            oa_discovery_transient_error |= transient;
+            session.record_endpoint_failure(ENDPOINT_OPENALEX, reason);
+        }
     }
-    if let Some(upw_work) = upw_opt {
-        upw_work.merge_unpaywall_work(&mut metadata, &mut discovery);
+    if let Some(outcome) = upw_outcome {
+        match outcome {
+            JsonFetchOutcome::Document(upw_work) => {
+                oa_discovery_succeeded = true;
+                upw_work.merge_unpaywall_work(&mut metadata, &mut discovery);
+            }
+            JsonFetchOutcome::Unavailable { reason, transient } => {
+                oa_discovery_transient_error |= transient;
+                session.record_endpoint_failure(ENDPOINT_UNPAYWALL, reason);
+            }
+        }
+    }
+    if !oa_discovery_succeeded && oa_discovery_transient_error {
+        session.mark_upstream_error();
     }
 
     session.merge_metadata(metadata);
@@ -844,17 +923,41 @@ async fn expand_rfc(
         "{}/doc/rfc{rfc_number}/doc.json",
         config.endpoints.ietf_datatracker.trim_end_matches('/')
     ))?;
-    if let Some(doc_meta) = fetch_optional_json(&tracker_url, ACCEPT_JSON, budget).await? {
-        let mut metadata = WorkMetadata::default();
-        doc_meta.merge_ietf_doc(&mut metadata);
-        session.mark_metadata_seen();
-        session.merge_metadata(metadata);
+    match fetch_provider_json(&tracker_url, ACCEPT_JSON, budget).await? {
+        JsonFetchOutcome::Document(doc_meta) => {
+            let mut metadata = WorkMetadata::default();
+            doc_meta.merge_ietf_doc(&mut metadata);
+            session.merge_metadata(metadata);
+        }
+        JsonFetchOutcome::Unavailable { reason, transient } => {
+            record_json_unavailable(session, ENDPOINT_IETF_DATATRACKER, reason, transient);
+        }
     }
 
     // 2. Structured RFCXML v3 (`rfc<N>.xml`).
-    if budget.is_exhausted() {
+    if budget.check_exhausted_before_step() {
         return Ok(None);
     }
+    if let Some(full_text) =
+        try_rfc_xml_endpoint(rfc_number, &origin, session, budget, config).await?
+    {
+        return Ok(Some(full_text));
+    }
+
+    // 3. Paginated plain-text RFC (`rfc<N>.txt`) with `\x0c` stripping and MIME check.
+    if budget.check_exhausted_before_step() {
+        return Ok(None);
+    }
+    try_rfc_text_endpoint(rfc_number, &origin, session, budget, config).await
+}
+
+async fn try_rfc_xml_endpoint(
+    rfc_number: u32,
+    origin: &ScholarlyId,
+    session: &mut WorkResolution,
+    budget: &ResolveBudget<'_>,
+    config: &ResolverConfig,
+) -> Result<Option<ResolvedText>, AdfontesError> {
     let xml_url = HttpUrl::parse(&format!(
         "{}/rfc/rfc{rfc_number}.xml",
         config.endpoints.rfc_editor.trim_end_matches('/')
@@ -864,9 +967,9 @@ async fn expand_rfc(
             let xml = resp.decode_text();
             match extract_rfc_xml(&xml) {
                 Ok(extracted) if !extracted.markdown.is_empty() => {
-                    session.merge_fields_if_missing(extracted.title, Vec::new(), None, None);
+                    session.set_title_if_missing(extracted.title);
                     return Ok(Some(ResolvedText {
-                        origin,
+                        origin: origin.clone(),
                         format: TextFormat::RfcXml,
                         markdown: extracted.markdown,
                         source_url: resp.final_url,
@@ -876,23 +979,39 @@ async fn expand_rfc(
                 Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
                 Ok(_) => session.record_structured_skip(ENDPOINT_RFC_XML, "empty RFCXML body"),
                 Err(other) => {
+                    session.mark_upstream_error();
                     session.record_structured_skip(ENDPOINT_RFC_XML, concise_error_detail(&other));
                 }
             }
         }
         Ok(resp) => {
-            session.record_structured_skip(ENDPOINT_RFC_XML, format!("HTTP {}", resp.status));
+            record_http_failure(
+                session,
+                FailureChannel::StructuredSkip,
+                ENDPOINT_RFC_XML,
+                resp.status,
+            );
         }
         Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
         Err(other) => {
-            session.record_structured_skip(ENDPOINT_RFC_XML, concise_error_detail(&other));
+            record_fetch_error(
+                session,
+                FailureChannel::StructuredSkip,
+                ENDPOINT_RFC_XML,
+                &other,
+            );
         }
     }
+    Ok(None)
+}
 
-    // 3. Paginated plain-text RFC (`rfc<N>.txt`) with `\x0c` stripping and MIME check.
-    if budget.is_exhausted() {
-        return Ok(None);
-    }
+async fn try_rfc_text_endpoint(
+    rfc_number: u32,
+    origin: &ScholarlyId,
+    session: &mut WorkResolution,
+    budget: &ResolveBudget<'_>,
+    config: &ResolverConfig,
+) -> Result<Option<ResolvedText>, AdfontesError> {
     let txt_url = HttpUrl::parse(&format!(
         "{}/rfc/rfc{rfc_number}.txt",
         config.endpoints.rfc_editor.trim_end_matches('/')
@@ -902,9 +1021,9 @@ async fn expand_rfc(
             let mime = resp.mime_type();
             if is_plain_text_mime(&mime) || mime.is_empty() {
                 let extracted = clean_rfc_text(&resp.decode_text());
-                session.merge_fields_if_missing(extracted.title, Vec::new(), None, None);
+                session.set_title_if_missing(extracted.title);
                 return Ok(Some(ResolvedText {
-                    origin,
+                    origin: origin.clone(),
                     format: TextFormat::RfcText,
                     markdown: extracted.markdown,
                     source_url: resp.final_url,
@@ -916,15 +1035,18 @@ async fn expand_rfc(
                 format!("RFC text endpoint returned unexpected MIME `{mime}`"),
             );
         }
-        Ok(resp) => session.record_endpoint_failure(
-            ENDPOINT_RFC_TXT,
-            format!("RFC text endpoint returned HTTP {}", resp.status),
-        ),
+        Ok(resp) => {
+            record_http_failure(
+                session,
+                FailureChannel::Endpoint,
+                ENDPOINT_RFC_TXT,
+                resp.status,
+            );
+        }
         Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-        Err(other) => session.record_endpoint_failure(
-            ENDPOINT_RFC_TXT,
-            format!("RFC text endpoint failed: {other}"),
-        ),
+        Err(other) => {
+            record_fetch_error(session, FailureChannel::Endpoint, ENDPOINT_RFC_TXT, &other);
+        }
     }
     Ok(None)
 }
@@ -933,9 +1055,10 @@ async fn try_oa_pdf_pool(
     session: &mut WorkResolution,
     budget: &ResolveBudget<'_>,
 ) -> Result<Option<ResolvedPdf>, AdfontesError> {
-    while !budget.is_exhausted()
-        && let Some(candidate) = session.pop_next_pdf()
-    {
+    while let Some(candidate) = session.pop_next_pdf() {
+        if budget.check_exhausted_before_step() {
+            break;
+        }
         match budget.get(&candidate.url, Some(ACCEPT_PDF)).await {
             Ok(resp) if resp.status == HTTP_OK && is_pdf_response(&resp) => {
                 let raw_bytes_fetched = resp.body.len();
@@ -950,7 +1073,12 @@ async fn try_oa_pdf_pool(
                 session.record_endpoint_failure(ENDPOINT_OA_PDF, "not a PDF");
             }
             Ok(resp) => {
-                session.record_endpoint_failure(ENDPOINT_OA_PDF, format!("HTTP {}", resp.status));
+                record_http_failure(
+                    session,
+                    FailureChannel::Endpoint,
+                    ENDPOINT_OA_PDF,
+                    resp.status,
+                );
             }
             Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
             Err(AdfontesError::PayloadTooLarge {
@@ -965,7 +1093,7 @@ async fn try_oa_pdf_pool(
                 session.record_oversized_pdf(url, declared_bytes, pdf_limit);
             }
             Err(other) => {
-                session.record_endpoint_failure(ENDPOINT_OA_PDF, concise_error_detail(&other));
+                record_fetch_error(session, FailureChannel::Endpoint, ENDPOINT_OA_PDF, &other);
             }
         }
     }
@@ -983,15 +1111,25 @@ async fn try_oa_landing_pool(
     session: &mut WorkResolution,
     budget: &ResolveBudget<'_>,
 ) -> Result<LandingPoolOutcome, AdfontesError> {
-    while !budget.is_exhausted()
-        && let Some(candidate) = session.pop_next_landing()
-    {
+    while let Some(candidate) = session.pop_next_landing() {
+        if budget.check_exhausted_before_step() {
+            break;
+        }
         match budget.get(&candidate.url, Some(ACCEPT_WEB_PREFERRED)).await {
             Ok(resp) => {
+                let status = resp.status;
                 if let Some(outcome) =
                     process_oa_landing_response(session, candidate.origin, candidate.depth, resp)
                 {
                     return Ok(outcome);
+                }
+                if is_transient_http_status(status) {
+                    record_http_failure(
+                        session,
+                        FailureChannel::Endpoint,
+                        ENDPOINT_OA_LANDING,
+                        status,
+                    );
                 }
             }
             Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
@@ -1006,7 +1144,14 @@ async fn try_oa_landing_pool(
                 );
                 session.record_oversized_pdf(url, declared_bytes, pdf_limit);
             }
-            Err(_) => {}
+            Err(other) => {
+                record_fetch_error(
+                    session,
+                    FailureChannel::Endpoint,
+                    ENDPOINT_OA_LANDING,
+                    &other,
+                );
+            }
         }
     }
     Ok(LandingPoolOutcome::Exhausted)
@@ -1078,7 +1223,7 @@ fn extract_non_stub_landing(
             source_url,
             raw_bytes_fetched,
         } => {
-            session.merge_fields_if_missing(title, Vec::new(), None, None);
+            session.set_title_if_missing(title);
             Some(DeferredFallback::FullText(ResolvedText {
                 origin,
                 format,
@@ -1100,16 +1245,96 @@ fn extract_non_stub_landing(
     }
 }
 
-async fn fetch_optional_json(
+enum JsonFetchOutcome {
+    Document(JsonDoc),
+    Unavailable { reason: String, transient: bool },
+}
+
+async fn fetch_provider_json(
     url: &HttpUrl,
     accept: &str,
     budget: &ResolveBudget<'_>,
-) -> Result<Option<JsonDoc>, AdfontesError> {
+) -> Result<JsonFetchOutcome, AdfontesError> {
     match budget.get(url, Some(accept)).await {
-        Ok(resp) if resp.status == HTTP_OK => Ok(JsonDoc::parse(&resp.body)),
+        Ok(resp) if resp.status == HTTP_OK => Ok(JsonDoc::parse(&resp.body).map_or_else(
+            || JsonFetchOutcome::Unavailable {
+                reason: "invalid or oversized JSON".to_owned(),
+                transient: true,
+            },
+            JsonFetchOutcome::Document,
+        )),
+        Ok(resp) => Ok(JsonFetchOutcome::Unavailable {
+            reason: format!("HTTP {}", resp.status),
+            transient: is_transient_http_status(resp.status),
+        }),
         Err(safety @ AdfontesError::SafetyBlock { .. }) => Err(safety),
-        Ok(_) | Err(_) => Ok(None),
+        Err(other) => Ok(JsonFetchOutcome::Unavailable {
+            reason: concise_error_detail(&other),
+            transient: is_transient_error(&other),
+        }),
     }
+}
+
+#[derive(Clone, Copy)]
+enum FailureChannel {
+    Endpoint,
+    StructuredSkip,
+}
+
+fn record_http_failure(
+    session: &mut WorkResolution,
+    channel: FailureChannel,
+    endpoint: &'static str,
+    status: u16,
+) {
+    if is_transient_http_status(status) {
+        session.mark_upstream_error();
+    }
+    record_failure(session, channel, endpoint, format!("HTTP {status}"));
+}
+
+fn record_fetch_error(
+    session: &mut WorkResolution,
+    channel: FailureChannel,
+    endpoint: &'static str,
+    error: &AdfontesError,
+) {
+    if is_transient_error(error) {
+        session.mark_upstream_error();
+    }
+    record_failure(session, channel, endpoint, concise_error_detail(error));
+}
+
+fn record_json_unavailable(
+    session: &mut WorkResolution,
+    endpoint: &'static str,
+    reason: String,
+    transient: bool,
+) {
+    if transient {
+        session.mark_upstream_error();
+    }
+    session.record_endpoint_failure(endpoint, reason);
+}
+
+fn record_failure(
+    session: &mut WorkResolution,
+    channel: FailureChannel,
+    endpoint: &'static str,
+    reason: impl AsRef<str>,
+) {
+    match channel {
+        FailureChannel::Endpoint => session.record_endpoint_failure(endpoint, reason),
+        FailureChannel::StructuredSkip => session.record_structured_skip(endpoint, reason),
+    }
+}
+
+const fn is_transient_http_status(status: u16) -> bool {
+    status == HTTP_TOO_MANY_REQUESTS || status >= HTTP_SERVER_ERROR_START
+}
+
+const fn is_transient_error(error: &AdfontesError) -> bool {
+    matches!(error, AdfontesError::Transport { .. })
 }
 
 fn initial_caller_source_url(caller_id: &ScholarlyId, config: &ResolverConfig) -> Option<HttpUrl> {
@@ -1161,76 +1386,61 @@ fn build_caller_transport_error(
     budget: &ResolveBudget<'_>,
     config: &ResolverConfig,
 ) -> AdfontesError {
-    match caller_id {
-        ScholarlyId::Arxiv(id) => {
-            let url = format!(
+    let (url, fallback_prefix, wrap_trace) = match caller_id {
+        ScholarlyId::Arxiv(id) => (
+            format!(
                 "{}/pdf/{}.pdf",
                 config.endpoints.arxiv_org.trim_end_matches('/'),
                 id.as_str()
-            );
-            let detail = if trace.failure_summary.is_empty() {
-                budget.append_last_transport_error("all arXiv retrieval endpoints failed")
-            } else {
-                format!(
-                    "all arXiv retrieval endpoints failed ({})",
-                    trace.failure_summary
-                )
-            };
-            AdfontesError::Transport { url, detail }
-        }
-        ScholarlyId::Doi(doi) => {
-            let url = format!(
+            ),
+            "all arXiv retrieval endpoints failed",
+            true,
+        ),
+        ScholarlyId::Doi(doi) => (
+            format!(
                 "{}/{}",
                 config.endpoints.doi_org.trim_end_matches('/'),
                 doi.percent_encoded_path()
-            );
-            AdfontesError::Transport {
-                url,
-                detail: budget.append_last_transport_error(
-                    "DOI resolution failed across doi.org and OpenAlex",
-                ),
-            }
-        }
-        ScholarlyId::PmcId(pmcid) => {
-            let url = format!(
+            ),
+            "DOI resolution failed across doi.org and OpenAlex",
+            true,
+        ),
+        ScholarlyId::PmcId(pmcid) => (
+            format!(
                 "{}/webservices/rest/{}/fullTextXML",
                 config.endpoints.europe_pmc.trim_end_matches('/'),
                 pmcid.as_str()
-            );
-            AdfontesError::Transport {
-                url,
-                detail: budget.append_last_transport_error(
-                    "Europe PMC returned neither metadata nor fullTextXML",
-                ),
-            }
-        }
-        ScholarlyId::Pmid(pmid) => {
-            let url = format!(
+            ),
+            "Europe PMC returned neither metadata nor fullTextXML",
+            true,
+        ),
+        ScholarlyId::Pmid(pmid) => (
+            format!(
                 "{}/webservices/rest/search?query=EXT_ID:{}%20AND%20SRC:MED&format=json&resultType=core",
                 config.endpoints.europe_pmc.trim_end_matches('/'),
                 pmid.as_str()
-            );
-            let detail = if trace.failure_summary.is_empty() {
-                budget.append_last_transport_error("Europe PMC PMID lookup failed")
-            } else {
-                trace.failure_summary.clone()
-            };
-            AdfontesError::Transport { url, detail }
-        }
-        ScholarlyId::Rfc(rfc) => {
-            let url = format!(
+            ),
+            "Europe PMC PMID lookup failed",
+            false,
+        ),
+        ScholarlyId::Rfc(rfc) => (
+            format!(
                 "{}/rfc/rfc{}.txt",
                 config.endpoints.rfc_editor.trim_end_matches('/'),
                 rfc.get()
-            );
-            let detail = if trace.failure_summary.is_empty() {
-                budget.append_last_transport_error("all RFC retrieval endpoints failed")
-            } else {
-                trace.failure_summary.clone()
-            };
-            AdfontesError::Transport { url, detail }
-        }
-    }
+            ),
+            "all RFC retrieval endpoints failed",
+            false,
+        ),
+    };
+    let detail = if trace.failure_summary.is_empty() {
+        budget.append_last_transport_error(fallback_prefix)
+    } else if wrap_trace {
+        format!("{fallback_prefix} ({})", trace.failure_summary)
+    } else {
+        trace.failure_summary.clone()
+    };
+    AdfontesError::Transport { url, detail }
 }
 
 fn build_openalex_doi_url(
@@ -1318,6 +1528,7 @@ mod tests {
     use std::net::{SocketAddr, TcpListener};
     use std::sync::{Arc, Condvar};
     use std::thread;
+    use std::time::Duration;
 
     use indoc::indoc;
     use rstest::rstest;
@@ -1349,7 +1560,7 @@ mod tests {
     fn http_client_for(addrs: &[SocketAddr]) -> HttpClient {
         let mut config = TransportConfig::default();
         config.allowed_loopback_addrs.extend(addrs.iter().copied());
-        HttpClient::new(config)
+        HttpClient::try_new(config).unwrap()
     }
 
     fn spawn_concurrent_doi_barrier_server(
@@ -2490,12 +2701,12 @@ mod tests {
     async fn doi_and_arxiv_surface_unsupported_proxy_error_instead_of_generic_failure() {
         let transport = TransportConfig {
             proxy: crate::transport::ProxyConfig {
-                all_proxy: Some("socks5://127.0.0.1:1080".to_owned()),
+                all: Some("socks5://127.0.0.1:1080".to_owned()),
                 ..crate::transport::ProxyConfig::none()
             },
             ..TransportConfig::default()
         };
-        let client = HttpClient::new(transport);
+        let client = HttpClient::try_new(transport).unwrap();
         let config = ResolverConfig {
             contact_email: None,
             endpoints: ResolverEndpoints {
@@ -2562,7 +2773,12 @@ mod tests {
 
         let recorded = server.received_requests().await.unwrap();
         assert!(recorded.len() <= MAX_WATERFALL_HTTP_REQUESTS);
-        assert!(matches!(doc.payload, ExtractedPayload::MetadataOnly { .. }));
+        assert!(matches!(
+            doc.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::UpstreamUnavailable { ref detail }
+            } if detail.contains("waterfall HTTP request budget exhausted")
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2861,7 +3077,6 @@ mod tests {
         let response = HttpResponse {
             status: HTTP_OK,
             content_type: Some("text/html; charset=utf-8".to_owned()),
-            headers: std::collections::BTreeMap::new(),
             body: html_article.into_bytes(),
             final_url: HttpUrl::parse("https://publisher.example.org/open-article").unwrap(),
             redirect_chain: vec![HttpUrl::parse("https://doi.org/10.1000/inner-doi").unwrap()],
@@ -2904,7 +3119,6 @@ mod tests {
         let redirected = HttpResponse {
             status: 403,
             content_type: Some("text/html".to_owned()),
-            headers: std::collections::BTreeMap::new(),
             body: Vec::new(),
             final_url: HttpUrl::parse("https://publisher.example.org/forbidden").unwrap(),
             redirect_chain: vec![
@@ -2916,7 +3130,6 @@ mod tests {
         let same_url = HttpResponse {
             status: 403,
             content_type: Some("text/html".to_owned()),
-            headers: std::collections::BTreeMap::new(),
             body: Vec::new(),
             final_url: initial_url.clone(),
             redirect_chain: Vec::new(),
@@ -2925,7 +3138,6 @@ mod tests {
         let self_scholarly_response = HttpResponse {
             status: 403,
             content_type: Some("text/html".to_owned()),
-            headers: std::collections::BTreeMap::new(),
             body: Vec::new(),
             final_url: self_scholarly_url.clone(),
             redirect_chain: vec![self_scholarly_url.clone()],
@@ -3125,7 +3337,7 @@ mod tests {
             .allowed_loopback_addrs
             .insert(*server.address());
         transport_config.max_response_bytes = 512;
-        let client = HttpClient::new(transport_config);
+        let client = HttpClient::try_new(transport_config).unwrap();
         let config = resolver_config_for(&server.uri(), None);
         let doc = resolve_target(
             &ParsedTarget::parse("2401.00089").unwrap(),
@@ -3162,5 +3374,420 @@ mod tests {
         assert!(should_propagate_direct_url_error(&safety));
         assert!(should_propagate_direct_url_error(&oversized_pdf));
         assert!(!should_propagate_direct_url_error(&transport));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn empty_json_does_not_mark_metadata_seen_and_surfaces_http_statuses() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/doi/10.1000/empty-json"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(b"{}".as_slice(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openalex/works/https://doi.org/10.1000/empty-json"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(b"[]".as_slice(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/doi/10.1000/outage"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openalex/works/https://doi.org/10.1000/outage"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/datatracker/doc/rfc99999/doc.json"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(b"{}".as_slice(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/rfceditor/rfc/rfc99999\."))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let config = resolver_config_for(&server.uri(), None);
+        let empty_doi_error = resolve_target(
+            &ParsedTarget::parse("10.1000/empty-json").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+        let outage_doi_error = resolve_target(
+            &ParsedTarget::parse("10.1000/outage").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+        let empty_rfc_error = resolve_target(
+            &ParsedTarget::parse("RFC 99999").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(empty_doi_error, AdfontesError::Transport { .. }));
+        assert!(matches!(
+            outage_doi_error,
+            AdfontesError::Transport { ref detail, .. }
+                if detail.contains("doi-csl: HTTP 503") && detail.contains("openalex: HTTP 429")
+        ));
+        assert!(matches!(
+            empty_rfc_error,
+            AdfontesError::Transport { ref detail, .. } if detail.contains("HTTP 503")
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pmcid_5xx_returns_upstream_unavailable_and_total_outage_surfaces_trace() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(|req: &WiremockRequest| req.url.as_str().contains("PMCID:PMC7777777"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resultList": {"result": [{"title": "EPMC Outage Study", "pubYear": "2026"}]}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("PMC7777777/fullTextXML"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(|req: &WiremockRequest| req.url.as_str().contains("PMCID:PMC8888888"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("PMC8888888/fullTextXML"))
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let config = resolver_config_for(&server.uri(), None);
+        let partial_outage = resolve_target(
+            &ParsedTarget::parse("PMC7777777").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+        let total_outage = resolve_target(
+            &ParsedTarget::parse("PMC8888888").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(
+            partial_outage.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::UpstreamUnavailable { ref detail }
+            } if detail.contains("epmc-xml: HTTP 503")
+        ));
+        assert!(matches!(
+            total_outage,
+            AdfontesError::Transport { ref detail, .. }
+                if detail.contains("epmc-search: HTTP 503") && detail.contains("epmc-xml: HTTP 502")
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn doi_alias_pmcid_503_reports_upstream_unavailable_while_404_stays_no_oa_copy() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/doi/10.1000/doi-pmc-503"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openalex/works/https://doi.org/10.1000/doi-pmc-503"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "title": "DOI With Outage PMCID",
+                "publication_year": 2026,
+                "ids": {"pmcid": "https://pmc.ncbi.nlm.nih.gov/articles/PMC5030001/"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(|req: &WiremockRequest| req.url.as_str().contains("PMCID:PMC5030001"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resultList": {"result": []}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("PMC5030001/fullTextXML"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/doi/10.1000/doi-pmc-404"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openalex/works/https://doi.org/10.1000/doi-pmc-404"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "title": "DOI With Missing PMCID XML",
+                "publication_year": 2026,
+                "ids": {"pmcid": "https://pmc.ncbi.nlm.nih.gov/articles/PMC4040001/"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(|req: &WiremockRequest| req.url.as_str().contains("PMCID:PMC4040001"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resultList": {"result": []}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("PMC4040001/fullTextXML"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let config = resolver_config_for(&server.uri(), None);
+        let outage_doc = resolve_target(
+            &ParsedTarget::parse("10.1000/doi-pmc-503").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+        let not_oa_doc = resolve_target(
+            &ParsedTarget::parse("10.1000/doi-pmc-404").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            outage_doc.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::UpstreamUnavailable { ref detail }
+            } if detail.contains("epmc-xml: HTTP 503")
+        ));
+        assert_eq!(
+            not_oa_doc.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::NoOpenAccessCopy,
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn doi_oa_discovery_outage_vs_404_and_partial_unpaywall_success() {
+        let server = MockServer::start().await;
+        let csl_body = json!({"title": "CSL Paper", "issued": {"date-parts": [[2026]]}});
+        Mock::given(method("GET"))
+            .and(path_regex("^/doi/10\\.1000/oa-"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(csl_body))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openalex/works/https://doi.org/10.1000/oa-503"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openalex/works/https://doi.org/10.1000/oa-404"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openalex/works/https://doi.org/10.1000/oa-partial"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/unpaywall/v2/10.1000/oa-partial"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "title": "CSL Paper",
+                "is_oa": false
+            })))
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let no_email_config = resolver_config_for(&server.uri(), None);
+        let with_email_config = resolver_config_for(&server.uri(), Some("research@university.edu"));
+
+        let outage_doc = resolve_target(
+            &ParsedTarget::parse("10.1000/oa-503").unwrap(),
+            &client,
+            &no_email_config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+        let missing_doc = resolve_target(
+            &ParsedTarget::parse("10.1000/oa-404").unwrap(),
+            &client,
+            &no_email_config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+        let partial_doc = resolve_target(
+            &ParsedTarget::parse("10.1000/oa-partial").unwrap(),
+            &client,
+            &with_email_config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            outage_doc.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::UpstreamUnavailable { ref detail }
+            } if detail.contains("openalex: HTTP 503")
+        ));
+        assert_eq!(
+            missing_doc.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::NoOpenAccessCopy,
+            }
+        );
+        assert_eq!(
+            partial_doc.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::NoOpenAccessCopy,
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn doi_alias_arxiv_and_oa_pool_503_report_upstream_unavailable() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/doi/10\\.1000/pool-"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let openalex_mocks = [
+            (
+                "/openalex/works/https://doi.org/10.1000/pool-arxiv",
+                json!({
+                    "title": "DOI With Down arXiv Alias",
+                    "publication_year": 2026,
+                    "locations": [{"is_oa": true, "landing_page_url": "https://arxiv.org/abs/2601.99999"}]
+                }),
+            ),
+            (
+                "/openalex/works/https://doi.org/10.1000/pool-oa-503",
+                json!({
+                    "title": "DOI With Down OA Pool",
+                    "publication_year": 2026,
+                    "locations": [{
+                        "is_oa": true,
+                        "pdf_url": format!("{}/down.pdf", server.uri()),
+                        "landing_page_url": format!("{}/down-landing", server.uri())
+                    }]
+                }),
+            ),
+            (
+                "/openalex/works/https://doi.org/10.1000/pool-oa-403",
+                json!({
+                    "title": "DOI With Paywalled OA Link",
+                    "publication_year": 2026,
+                    "locations": [{"is_oa": true, "pdf_url": format!("{}/paywall.pdf", server.uri())}]
+                }),
+            ),
+        ];
+        mount_json_mocks(&server, &openalex_mocks).await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/(api/query|html/|ar5iv/html/|src/|pdf/|down)"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/paywall.pdf"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let config = resolver_config_for(&server.uri(), None);
+        let arxiv_outage = resolve_target(
+            &ParsedTarget::parse("10.1000/pool-arxiv").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+        let oa_pool_outage = resolve_target(
+            &ParsedTarget::parse("10.1000/pool-oa-503").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+        let oa_paywall = resolve_target(
+            &ParsedTarget::parse("10.1000/pool-oa-403").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            arxiv_outage.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::UpstreamUnavailable { ref detail }
+            } if detail.contains("HTTP 503")
+        ));
+        assert!(matches!(
+            oa_pool_outage.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::UpstreamUnavailable { ref detail }
+            } if detail.contains("oa-pdf: HTTP 503") && detail.contains("oa-landing: HTTP 503")
+        ));
+        assert_eq!(
+            oa_paywall.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::NoOpenAccessCopy,
+            }
+        );
+    }
+
+    async fn mount_json_mocks(server: &MockServer, entries: &[(&str, serde_json::Value)]) {
+        for (route, body) in entries {
+            Mock::given(method("GET"))
+                .and(path(*route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(server)
+                .await;
+        }
     }
 }

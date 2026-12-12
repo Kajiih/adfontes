@@ -1171,6 +1171,19 @@ pub struct WorkMetadata {
     pub notes: Vec<String>,
 }
 
+impl WorkMetadata {
+    /// Returns `true` when at least one substantive bibliographic field or status note is set.
+    #[must_use]
+    pub const fn has_bibliographic_fields(&self) -> bool {
+        self.title.is_some()
+            || !self.authors.is_empty()
+            || self.year.is_some()
+            || self.venue_or_source.is_some()
+            || self.abstract_text.is_some()
+            || !self.notes.is_empty()
+    }
+}
+
 /// Line-numbered Markdown heading entry in a staged document's Table of Contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TocEntry {
@@ -1747,13 +1760,11 @@ fn looks_like_non_scholarly_uri_scheme(input: &str) -> bool {
 }
 
 fn is_valid_rfc3986_scheme(scheme: &str) -> bool {
-    let mut chars = scheme.chars();
-    chars
+    let mut bytes = scheme.bytes();
+    bytes
         .next()
         .is_some_and(|first| first.is_ascii_alphabetic())
-        && chars.all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
-        })
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
 fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {

@@ -217,7 +217,7 @@ where
                 max_pdf_mib.map_or(Ok(PdfByteLimit::DEFAULT), PdfByteLimit::from_mib)?;
             validate_staging_dir_policy(output_dir.as_deref(), &env.staging_policy)?;
             let runtime = build_async_runtime()?;
-            let client = HttpClient::new(env.transport_config.clone());
+            let client = HttpClient::try_new(env.transport_config.clone())?;
             let outcome = block_on_interruptible(
                 &runtime,
                 &mut should_stop,
@@ -247,7 +247,7 @@ where
         }
         CliCommand::Mcp => {
             let runtime = build_async_runtime()?;
-            let client = HttpClient::new(env.transport_config.clone());
+            let client = HttpClient::try_new(env.transport_config.clone())?;
             let outcome = {
                 let resolver_config = &env.resolver_config;
                 let mut fetcher = |target: &ParsedTarget,

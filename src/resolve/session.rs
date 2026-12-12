@@ -5,6 +5,7 @@
 //! network I/O, async runtime, or manifest wire-format dependencies.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::time::Duration;
 
 use super::providers::{DiscoveryParts, ProviderDiscovery};
 use crate::model::{
@@ -14,6 +15,9 @@ use crate::model::{
 
 const MAX_RECLASSIFICATION_DEPTH: u8 = 3;
 const MAX_OA_CANDIDATES: usize = 6;
+
+pub(super) const MAX_WATERFALL_HTTP_REQUESTS: usize = 24;
+pub(super) const MAX_WATERFALL_DURATION: Duration = Duration::from_secs(90);
 
 const GENERIC_REPOSITORY_VENUES: &[&str] = &["arXiv", "Europe PMC", "PubMed", "IETF"];
 
@@ -81,6 +85,33 @@ pub(super) enum DeferredFallback {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct UnavailableTrace {
     pub(super) failure_summary: String,
+}
+
+/// Waterfall ceiling that terminated resolution before all candidates were probed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BudgetExhaustion {
+    /// Exhausted the per-waterfall HTTP request ceiling.
+    RequestLimit,
+    /// Exhausted the per-waterfall wall-clock deadline.
+    Deadline,
+}
+
+impl BudgetExhaustion {
+    pub(super) fn detail(self) -> String {
+        match self {
+            Self::RequestLimit => {
+                format!(
+                    "waterfall HTTP request budget exhausted ({MAX_WATERFALL_HTTP_REQUESTS} requests)"
+                )
+            }
+            Self::Deadline => {
+                format!(
+                    "waterfall deadline exceeded ({}s)",
+                    MAX_WATERFALL_DURATION.as_secs()
+                )
+            }
+        }
+    }
 }
 
 /// Open-access PDF candidate that exceeded the active [`PdfByteLimit`] ceiling.
@@ -262,6 +293,10 @@ impl WorkResolution {
         self.saw_body_restricted = true;
     }
 
+    pub(super) const fn mark_upstream_error(&mut self) {
+        self.trace.mark_upstream_error();
+    }
+
     pub(super) const fn mark_europe_pmc_core_fetched(&mut self) {
         self.europe_pmc_core_fetched = true;
     }
@@ -271,17 +306,16 @@ impl WorkResolution {
     }
 
     pub(super) fn merge_metadata(&mut self, extra: WorkMetadata) {
+        if extra.has_bibliographic_fields() {
+            self.saw_metadata = true;
+        }
         merge_missing_metadata(&mut self.metadata, extra);
     }
 
-    pub(super) fn merge_fields_if_missing(
-        &mut self,
-        title: Option<String>,
-        authors: Vec<String>,
-        year: Option<u16>,
-        abstract_text: Option<String>,
-    ) {
-        fill_metadata_if_missing(&mut self.metadata, title, authors, year, abstract_text);
+    pub(super) fn set_title_if_missing(&mut self, title: Option<String>) {
+        if self.metadata.title.is_none() {
+            self.metadata.title = title;
+        }
     }
 
     pub(super) fn set_source_url_if_caller_depth(&mut self, depth: u8, url: HttpUrl) {
@@ -364,20 +398,38 @@ impl WorkResolution {
     pub(super) fn finish_unavailable(
         mut self,
         fallback_source_url: Option<HttpUrl>,
+        budget_exhaustion: Option<BudgetExhaustion>,
     ) -> UnavailableOutcome {
         if let Some(oversized) = self.oversized_pdf {
             return UnavailableOutcome::OversizedPdf(oversized);
         }
-        let failure_summary = self.trace.failure_summary();
+        let failure_summary = match (self.trace.failure_summary(), budget_exhaustion) {
+            (summary, None) => summary,
+            (summary, Some(exhaustion)) => {
+                let detail = exhaustion.detail();
+                if summary.is_empty() {
+                    detail
+                } else if self.trace.has_failure_reason(&detail) {
+                    summary
+                } else {
+                    format!("{summary}; {detail}")
+                }
+            }
+        };
         if self.saw_metadata {
             if self.metadata.source_url.is_none() {
                 self.metadata.source_url = fallback_source_url;
             }
-            let reason = if self.saw_body_restricted {
+            let repository_unavailable = !failure_summary.is_empty()
+                && (matches!(self.caller_id, ScholarlyId::Arxiv(_) | ScholarlyId::Rfc(_))
+                    || self.trace.has_upstream_error());
+            let reason = if budget_exhaustion.is_some() {
+                UnavailableReason::UpstreamUnavailable {
+                    detail: failure_summary,
+                }
+            } else if self.saw_body_restricted {
                 UnavailableReason::BodyRestricted
-            } else if !failure_summary.is_empty()
-                && matches!(self.caller_id, ScholarlyId::Arxiv(_) | ScholarlyId::Rfc(_))
-            {
+            } else if repository_unavailable {
                 UnavailableReason::UpstreamUnavailable {
                     detail: failure_summary,
                 }
@@ -458,11 +510,20 @@ impl OaFallbackPool {
 
 #[derive(Debug, Default)]
 struct ResolutionTrace {
-    endpoint_failures: Vec<String>,
+    endpoint_failures: Vec<FallbackSkip>,
     structured_skips: Vec<FallbackSkip>,
+    saw_upstream_error: bool,
 }
 
 impl ResolutionTrace {
+    const fn mark_upstream_error(&mut self) {
+        self.saw_upstream_error = true;
+    }
+
+    const fn has_upstream_error(&self) -> bool {
+        self.saw_upstream_error
+    }
+
     fn record_structured_skip(&mut self, endpoint: &'static str, reason: impl AsRef<str>) {
         let raw_reason = reason.as_ref();
         self.record_endpoint_failure(endpoint, raw_reason);
@@ -476,12 +537,27 @@ impl ResolutionTrace {
     }
 
     fn record_endpoint_failure(&mut self, endpoint: &'static str, reason: impl AsRef<str>) {
+        let entry = FallbackSkip {
+            endpoint,
+            reason: reason.as_ref().to_owned(),
+        };
+        if !self.endpoint_failures.contains(&entry) {
+            self.endpoint_failures.push(entry);
+        }
+    }
+
+    fn has_failure_reason(&self, reason: &str) -> bool {
         self.endpoint_failures
-            .push(format!("{endpoint}: {}", reason.as_ref()));
+            .iter()
+            .any(|entry| entry.reason == reason)
     }
 
     fn failure_summary(&self) -> String {
-        self.endpoint_failures.join("; ")
+        self.endpoint_failures
+            .iter()
+            .map(|entry| format!("{}: {}", entry.endpoint, entry.reason))
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     fn into_fallback_skips(self) -> Vec<FallbackSkip> {
@@ -490,13 +566,18 @@ impl ResolutionTrace {
 }
 
 fn merge_missing_metadata(target: &mut WorkMetadata, extra: WorkMetadata) {
-    fill_metadata_if_missing(
-        target,
-        extra.title,
-        extra.authors,
-        extra.year,
-        extra.abstract_text,
-    );
+    if target.title.is_none() {
+        target.title = extra.title;
+    }
+    if target.authors.is_empty() {
+        target.authors = extra.authors;
+    }
+    if target.year.is_none() {
+        target.year = extra.year;
+    }
+    if target.abstract_text.is_none() {
+        target.abstract_text = extra.abstract_text;
+    }
     let target_is_generic = target
         .venue_or_source
         .as_deref()
@@ -514,27 +595,6 @@ fn merge_missing_metadata(target: &mut WorkMetadata, extra: WorkMetadata) {
         if !target.notes.contains(&note) {
             target.notes.push(note);
         }
-    }
-}
-
-fn fill_metadata_if_missing(
-    target: &mut WorkMetadata,
-    title: Option<String>,
-    authors: Vec<String>,
-    year: Option<u16>,
-    abstract_text: Option<String>,
-) {
-    if target.title.is_none() {
-        target.title = title;
-    }
-    if target.authors.is_empty() {
-        target.authors = authors;
-    }
-    if target.year.is_none() {
-        target.year = year;
-    }
-    if target.abstract_text.is_none() {
-        target.abstract_text = abstract_text;
     }
 }
 
@@ -556,6 +616,8 @@ fn is_generic_repository_venue(venue: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
     #[test]
@@ -687,7 +749,7 @@ mod tests {
         with_meta.record_endpoint_failure("arxiv-html", "HTTP 404");
         let fallback_url = HttpUrl::parse("https://arxiv.org/abs/2409.13740").unwrap();
         let UnavailableOutcome::MetadataOnly(meta_doc) =
-            with_meta.finish_unavailable(Some(fallback_url.clone()))
+            with_meta.finish_unavailable(Some(fallback_url.clone()), None)
         else {
             panic!("expected MetadataOnly outcome");
         };
@@ -706,7 +768,8 @@ mod tests {
             Some(2_097_152),
             one_mib,
         );
-        let UnavailableOutcome::OversizedPdf(oversized) = with_oversized.finish_unavailable(None)
+        let UnavailableOutcome::OversizedPdf(oversized) =
+            with_oversized.finish_unavailable(None, None)
         else {
             panic!("expected OversizedPdf outcome");
         };
@@ -714,7 +777,7 @@ mod tests {
         let mut without_meta = WorkResolution::new(arxiv, None, &[]);
         without_meta.record_endpoint_failure("atom", "HTTP 503");
         let UnavailableOutcome::TransportFailed(trace_error) =
-            without_meta.finish_unavailable(None)
+            without_meta.finish_unavailable(None, None)
         else {
             panic!("expected TransportFailed outcome");
         };
@@ -844,5 +907,93 @@ mod tests {
         assert_eq!(fallback_skips[1].reason, "request   \n\t  timed out");
         assert_eq!(fallback_skips[2].reason.chars().count(), 60);
         assert_eq!(fallback_skips[8].reason, "r9");
+    }
+
+    #[rstest]
+    #[case("PMC1234567", BudgetExhaustion::RequestLimit)]
+    #[case("10.1000/doi-alias", BudgetExhaustion::Deadline)]
+    fn finish_unavailable_classifies_upstream_errors_and_budget_exhaustion(
+        #[case] raw_caller: &str,
+        #[case] exhaustion: BudgetExhaustion,
+    ) {
+        let caller = ScholarlyId::parse(raw_caller).unwrap();
+        let mut outage = WorkResolution::new(caller.clone(), None, &[]);
+        outage.merge_metadata(WorkMetadata {
+            title: Some("Outage Study".to_owned()),
+            ..WorkMetadata::default()
+        });
+        outage.mark_upstream_error();
+        outage.record_structured_skip("epmc-xml", "HTTP 503");
+        outage.record_structured_skip("epmc-xml", "HTTP 503");
+        let UnavailableOutcome::MetadataOnly(outage_doc) = outage.finish_unavailable(None, None)
+        else {
+            panic!("expected MetadataOnly for transient upstream error");
+        };
+
+        let mut not_oa = WorkResolution::new(caller.clone(), None, &[]);
+        not_oa.merge_metadata(WorkMetadata {
+            title: Some("Closed Access Study".to_owned()),
+            ..WorkMetadata::default()
+        });
+        not_oa.record_structured_skip("epmc-xml", "HTTP 404");
+        let UnavailableOutcome::MetadataOnly(not_oa_doc) = not_oa.finish_unavailable(None, None)
+        else {
+            panic!("expected MetadataOnly for non-transient 404");
+        };
+
+        let detail = exhaustion.detail();
+        let mut budget_hit = WorkResolution::new(caller.clone(), None, &[]);
+        budget_hit.merge_metadata(WorkMetadata {
+            title: Some("Budget Study".to_owned()),
+            ..WorkMetadata::default()
+        });
+        let UnavailableOutcome::MetadataOnly(budget_doc) =
+            budget_hit.finish_unavailable(None, Some(exhaustion))
+        else {
+            panic!("expected MetadataOnly for budget exhaustion");
+        };
+
+        let mut dedup_hit = WorkResolution::new(caller, None, &[]);
+        dedup_hit.merge_metadata(WorkMetadata {
+            title: Some("Dedup Budget Study".to_owned()),
+            ..WorkMetadata::default()
+        });
+        dedup_hit.record_endpoint_failure("openalex", &detail);
+        let UnavailableOutcome::MetadataOnly(dedup_doc) =
+            dedup_hit.finish_unavailable(None, Some(exhaustion))
+        else {
+            panic!("expected MetadataOnly for deduplicated budget exhaustion");
+        };
+
+        assert_eq!(
+            outage_doc.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::UpstreamUnavailable {
+                    detail: "epmc-xml: HTTP 503".to_owned(),
+                }
+            }
+        );
+        assert_eq!(
+            not_oa_doc.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::NoOpenAccessCopy,
+            }
+        );
+        assert_eq!(
+            budget_doc.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::UpstreamUnavailable {
+                    detail: detail.clone(),
+                }
+            }
+        );
+        assert_eq!(
+            dedup_doc.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::UpstreamUnavailable {
+                    detail: format!("openalex: {detail}"),
+                }
+            }
+        );
     }
 }

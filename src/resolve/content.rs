@@ -431,8 +431,6 @@ fn looks_like_markdown_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
 
     fn synthetic_response(url: &str, content_type: Option<&str>, body: &[u8]) -> HttpResponse {
@@ -441,7 +439,6 @@ mod tests {
             final_url: HttpUrl::parse(url).unwrap(),
             redirect_chain: Vec::new(),
             content_type: content_type.map(str::to_owned),
-            headers: BTreeMap::new(),
             body: body.to_vec(),
         }
     }

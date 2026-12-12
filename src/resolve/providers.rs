@@ -47,6 +47,10 @@ pub(super) struct ProviderDiscovery {
 }
 
 impl ProviderDiscovery {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.aliases.is_empty() && self.pdf_urls.is_empty() && self.landing_urls.is_empty()
+    }
+
     pub(super) fn into_parts(self) -> DiscoveryParts {
         DiscoveryParts {
             aliases: self.aliases,
@@ -290,7 +294,7 @@ impl JsonDoc {
         {
             discovery.push_alias(follow_up);
         }
-        true
+        metadata.has_bibliographic_fields() || !discovery.is_empty()
     }
 
     pub(super) fn merge_ietf_doc(&self, metadata: &mut WorkMetadata) {
@@ -705,5 +709,25 @@ mod tests {
         assert_eq!(parts.aliases.len(), 3);
         assert_eq!(parts.pdf_urls.len(), 1);
         assert_eq!(parts.landing_urls.len(), 1);
+    }
+
+    #[test]
+    fn europe_pmc_rejects_empty_record_and_distinguishes_alias_only_metadata() {
+        let mut empty_meta = WorkMetadata::default();
+        let mut empty_discovery = ProviderDiscovery::default();
+        let empty_found = JsonDoc::parse(br#"{"resultList":{"result":[{}]}}"#)
+            .unwrap()
+            .extract_europe_pmc_record(&mut empty_meta, &mut empty_discovery);
+
+        let mut alias_meta = WorkMetadata::default();
+        let mut alias_discovery = ProviderDiscovery::default();
+        let alias_found = JsonDoc::parse(br#"{"resultList":{"result":[{"pmcid":"PMC1234567"}]}}"#)
+            .unwrap()
+            .extract_europe_pmc_record(&mut alias_meta, &mut alias_discovery);
+
+        assert!(!empty_found);
+        assert!(!empty_meta.has_bibliographic_fields());
+        assert!(alias_found);
+        assert!(!alias_meta.has_bibliographic_fields());
     }
 }

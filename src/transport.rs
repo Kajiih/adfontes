@@ -7,7 +7,7 @@
 
 architecture_component!(Transport);
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::fmt;
 use std::io;
@@ -20,8 +20,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use mime::Mime;
 use reqwest::StatusCode;
 use reqwest::header::{
-    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap,
-    HeaderName, HeaderValue, LOCATION,
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION,
 };
 use tokio::sync::Semaphore;
 
@@ -125,22 +124,38 @@ const RAW_ARCHIVE_MIME_TYPES: &[&str] = &[
     "application/x-eprint",
 ];
 
-const SENSITIVE_REDIRECT_HEADERS: &[&str] = &["authorization", "proxy-authorization", "cookie"];
+const TRANSPORT_CONFIG_TARGET: &str = "<transport config>";
+const REDACTED_PROXY_PLACEHOLDER: &str = "<configured proxy>";
+const REDACTED_USERINFO_AT: &str = "<redacted>@";
 
 /// Scheme-specific HTTP(S) proxy configuration parsed once at process startup.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProxyConfig {
     /// Proxy URL for `http://` targets (`HTTP_PROXY` / `http_proxy`).
-    pub http_proxy: Option<String>,
+    pub http: Option<String>,
     /// Proxy URL for `https://` targets (`HTTPS_PROXY` / `https_proxy`).
-    pub https_proxy: Option<String>,
+    pub https: Option<String>,
     /// Fallback proxy URL for either scheme (`ALL_PROXY` / `all_proxy`).
-    pub all_proxy: Option<String>,
+    pub all: Option<String>,
     /// Comma-separated host/suffix/CIDR exclusions (`NO_PROXY` / `no_proxy`).
     pub no_proxy: Vec<String>,
-    /// Permits proxying when local DNS cannot resolve the destination (disabled by default so
-    /// split-horizon/internal names fail closed).
-    pub allow_proxy_remote_dns: bool,
+}
+
+const KEY_HTTP_PROXY: &str = "http_proxy";
+const KEY_HTTPS_PROXY: &str = "https_proxy";
+const KEY_ALL_PROXY: &str = "all_proxy";
+const KEY_NO_PROXY: &str = "no_proxy";
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProxyConfig")
+            .field(SCHEME_HTTP, &self.http.as_deref().map(redact_proxy_url))
+            .field(SCHEME_HTTPS, &self.https.as_deref().map(redact_proxy_url))
+            .field("all", &self.all.as_deref().map(redact_proxy_url))
+            .field(KEY_NO_PROXY, &self.no_proxy)
+            .finish()
+    }
 }
 
 impl ProxyConfig {
@@ -148,21 +163,20 @@ impl ProxyConfig {
     #[must_use]
     pub const fn none() -> Self {
         Self {
-            http_proxy: None,
-            https_proxy: None,
-            all_proxy: None,
+            http: None,
+            https: None,
+            all: None,
             no_proxy: Vec::new(),
-            allow_proxy_remote_dns: false,
         }
     }
 
     /// Reads scheme-specific proxy settings from standard environment variables once at startup.
     #[must_use]
     pub fn from_env() -> Self {
-        let plain_http = first_non_empty_env("http_proxy", "HTTP_PROXY");
-        let secure_https = first_non_empty_env("https_proxy", "HTTPS_PROXY");
-        let all_proxy = first_non_empty_env("all_proxy", "ALL_PROXY");
-        let no_proxy_raw = first_non_empty_env("no_proxy", "NO_PROXY").unwrap_or_default();
+        let http = first_non_empty_env(KEY_HTTP_PROXY, "HTTP_PROXY");
+        let https = first_non_empty_env(KEY_HTTPS_PROXY, "HTTPS_PROXY");
+        let all = first_non_empty_env(KEY_ALL_PROXY, "ALL_PROXY");
+        let no_proxy_raw = first_non_empty_env(KEY_NO_PROXY, "NO_PROXY").unwrap_or_default();
         let no_proxy = no_proxy_raw
             .split(',')
             .map(str::trim)
@@ -170,44 +184,42 @@ impl ProxyConfig {
             .map(str::to_ascii_lowercase)
             .collect();
         Self {
-            http_proxy: plain_http,
-            https_proxy: secure_https,
-            all_proxy,
+            http,
+            https,
+            all,
             no_proxy,
-            allow_proxy_remote_dns: false,
         }
     }
 
-    /// Selects and validates the HTTP(S) proxy URL applicable to `url` by scheme and `NO_PROXY`.
-    ///
-    /// Rejects unsupported proxy schemes such as `socks5://` cleanly instead of passing them to
-    /// `reqwest` without the `socks` feature enabled.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AdfontesError::Transport`] if the matched proxy URL is malformed or uses a
-    /// non-HTTP(S) scheme (such as `socks4://` / `socks5://`).
-    pub fn resolve_proxy_for_url(
+    fn select_proxy_for_url(
         &self,
         url: &HttpUrl,
         bypass_loopback: bool,
-    ) -> Result<Option<String>, AdfontesError> {
+        no_proxy_rules: &[NoProxyEntry],
+    ) -> Result<Option<ValidatedProxy>, AdfontesError> {
         if bypass_loopback && is_loopback_url(url) {
             return Ok(None);
         }
-        if matches_no_proxy(url, &self.no_proxy) {
+        let port = url.port_or_default();
+        if no_proxy_rules
+            .iter()
+            .any(|rule| rule.matches(url.host(), port))
+        {
             return Ok(None);
         }
         let selected = match url.scheme() {
-            SCHEME_HTTPS => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),
-            SCHEME_HTTP => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),
+            SCHEME_HTTPS => self.https.as_deref().or(self.all.as_deref()),
+            SCHEME_HTTP => self.http.as_deref().or(self.all.as_deref()),
             _ => None,
         };
         let Some(raw_proxy) = selected.map(str::trim).filter(|value| !value.is_empty()) else {
             return Ok(None);
         };
-        validate_http_proxy_url(raw_proxy)?;
-        Ok(Some(raw_proxy.to_owned()))
+        let parsed = parse_http_proxy_url(raw_proxy)?;
+        Ok(Some(ValidatedProxy {
+            raw: raw_proxy.to_owned(),
+            parsed,
+        }))
     }
 }
 
@@ -264,7 +276,7 @@ impl Default for TransportConfig {
     }
 }
 
-/// Completed HTTP response with final post-redirect URL, headers, and bounded body bytes.
+/// Completed HTTP response with final post-redirect URL, media type, and bounded body bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     /// HTTP status code (`200`, `404`, `429`, etc.).
@@ -275,8 +287,6 @@ pub struct HttpResponse {
     pub final_url: HttpUrl,
     /// Raw `Content-Type` header value, if sent.
     pub content_type: Option<String>,
-    /// Lowercased response headers (multi-value headers combined per RFC 9110 §5.3).
-    pub headers: BTreeMap<String, String>,
     /// Bounded (and, when appropriate, content-decoded) response body bytes.
     pub body: Vec<u8>,
 }
@@ -308,24 +318,61 @@ impl HttpResponse {
 }
 
 /// Asynchronous SSRF-pinned HTTP(S) client supporting only read-only `GET` requests.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpClient {
     config: TransportConfig,
-    direct_client: Result<reqwest::Client, String>,
-    proxy_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
+    blocked_host_suffixes: Vec<String>,
+    no_proxy_rules: Vec<NoProxyEntry>,
+    direct_client: reqwest::Client,
+    proxy_clients: Arc<Mutex<ProxyClientSlots>>,
+}
+
+impl fmt::Debug for HttpClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cached_proxy_count = self
+            .proxy_clients
+            .lock()
+            .ok()
+            .map(|guard| guard.cached_count());
+        formatter
+            .debug_struct("HttpClient")
+            .field("config", &self.config)
+            .field("cached_proxy_count", &cached_proxy_count)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpClient {
-    /// Constructs a new [`HttpClient`] caching the SSRF-pinned HTTP(S) connection pool (backed by
-    /// `reqwest`'s `rustls`/`aws-lc-rs` OS platform verifier) and per-proxy clients.
-    #[must_use]
-    pub fn new(config: TransportConfig) -> Self {
-        let direct_client = build_direct_client(&config);
-        Self {
+    /// Constructs a validated [`HttpClient`], pre-parsing configured blocked host suffixes and
+    /// `NO_PROXY` rules and building the SSRF-pinned direct HTTP(S) connection pool (backed by
+    /// `reqwest`'s `rustls`/`aws-lc-rs` OS platform verifier).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdfontesError::SafetyBlock`] if any `ADFONTES_BLOCKED_HOST_SUFFIXES` entry is
+    /// malformed, or [`AdfontesError::Transport`] if `User-Agent` is invalid or `reqwest` fails
+    /// to initialize the TLS/HTTP client.
+    pub fn try_new(config: TransportConfig) -> Result<Self, AdfontesError> {
+        validate_user_agent(&config.user_agent)?;
+        let blocked_host_suffixes = config
+            .blocked_host_suffixes
+            .iter()
+            .map(|raw| normalize_and_validate_blocked_suffix(raw))
+            .collect::<Result<Vec<_>, _>>()?;
+        let no_proxy_rules = config
+            .proxy
+            .no_proxy
+            .iter()
+            .filter_map(|raw| parse_no_proxy_entry(raw))
+            .collect();
+        let direct_client = build_direct_client(&config)?;
+        Ok(Self {
             config,
+            blocked_host_suffixes,
+            no_proxy_rules,
             direct_client,
-            proxy_clients: Arc::new(Mutex::new(HashMap::new())),
-        }
+            proxy_clients: Arc::new(Mutex::new(ProxyClientSlots::default())),
+        })
     }
 
     /// Executes a validated `GET` request with an explicit per-request [`PdfByteLimit`].
@@ -344,10 +391,9 @@ impl HttpClient {
         &self,
         url: &HttpUrl,
         accept: Option<&str>,
-        extra_headers: &[(&str, &str)],
         pdf_limit: PdfByteLimit,
     ) -> Result<HttpResponse, AdfontesError> {
-        self.execute(url, accept, extra_headers, pdf_limit).await
+        self.execute(url, accept, pdf_limit).await
     }
 
     /// Validates `url` against static SSRF and configured blocked-host rules without performing
@@ -358,53 +404,41 @@ impl HttpClient {
     /// Returns [`AdfontesError::SafetyBlock`] if `url` violates built-in or configured host policy.
     pub fn validate_url_policy(&self, url: &HttpUrl) -> Result<(), AdfontesError> {
         let allow_loopback = self.is_loopback_target_allowed(url);
-        validate_hostname_policy_with_suffixes(
-            url,
-            allow_loopback,
-            &self.config.blocked_host_suffixes,
-        )
+        validate_hostname_policy(url, allow_loopback, &self.blocked_host_suffixes)
     }
 
     async fn execute(
         &self,
         initial_url: &HttpUrl,
         accept: Option<&str>,
-        extra_headers: &[(&str, &str)],
         pdf_limit: PdfByteLimit,
     ) -> Result<HttpResponse, AdfontesError> {
-        validate_header_value("User-Agent", &self.config.user_agent, initial_url.as_str())?;
-        validate_extra_headers(extra_headers, initial_url.as_str())?;
-
         let deadline = Instant::now()
             .checked_add(self.config.timeout)
             .unwrap_or_else(Instant::now);
-        let initial_origin = url_origin(initial_url);
-        let mut same_origin = true;
         let mut current_url = initial_url.clone();
         let mut redirect_chain = Vec::new();
 
         for hop in 0..=self.config.max_redirects {
-            same_origin &= url_origin(&current_url) == initial_origin;
             let remaining = remaining_timeout(deadline, current_url.as_str())?;
             let allow_loopback = self.is_loopback_target_allowed(&current_url);
-            validate_hostname_policy_with_suffixes(
+            validate_hostname_policy(&current_url, allow_loopback, &self.blocked_host_suffixes)?;
+            let proxy = self.config.proxy.select_proxy_for_url(
                 &current_url,
                 allow_loopback,
-                &self.config.blocked_host_suffixes,
+                &self.no_proxy_rules,
             )?;
-            let proxy_url = self
-                .config
-                .proxy
-                .resolve_proxy_for_url(&current_url, allow_loopback)?;
-            if proxy_url.is_some() {
+            if proxy.is_some() {
                 validate_proxied_target_dns(&current_url, &self.config, remaining).await?;
             }
 
             let hop_timeout = remaining_timeout(deadline, current_url.as_str())?;
-            let client = self.client_for_hop(&current_url, proxy_url.as_deref())?;
-            let hop_headers = filter_hop_headers(extra_headers, same_origin);
-            let response =
-                send_single_hop(&client, &current_url, accept, &hop_headers, hop_timeout).await?;
+            let client = self
+                .client_for_hop(&current_url, proxy.as_ref())
+                .map_err(|error| scrub_hop_error(error, proxy.as_ref()))?;
+            let response = send_single_hop(&client, &current_url, accept, hop_timeout)
+                .await
+                .map_err(|error| scrub_hop_error(error, proxy.as_ref()))?;
             let response_status = response.status();
             let status = response_status.as_u16();
 
@@ -412,12 +446,7 @@ impl HttpClient {
                 let location =
                     extract_single_location_header(response.headers(), current_url.as_str())?;
                 if hop >= self.config.max_redirects {
-                    return Err(AdfontesError::SafetyBlock {
-                        reason: format!(
-                            "exceeded maximum of {} HTTP redirects starting from {initial_url}",
-                            self.config.max_redirects
-                        ),
-                    });
+                    return Err(redirect_limit_error(self.config.max_redirects, initial_url));
                 }
                 if hop > 0 {
                     redirect_chain.push(current_url.clone());
@@ -428,8 +457,7 @@ impl HttpClient {
 
             let content_encodings =
                 extract_content_encoding_tokens(response.headers(), current_url.as_str())?;
-            let mut headers = collect_response_headers(response.headers());
-            let content_type = headers.get(CONTENT_TYPE.as_str()).cloned();
+            let content_type = extract_content_type(response.headers());
             let body_policy = select_body_read_policy(
                 content_type.as_deref(),
                 pdf_limit,
@@ -437,61 +465,52 @@ impl HttpClient {
                 deadline,
                 Instant::now(),
             );
-            let raw_body =
-                read_bounded_http_body(response, body_policy, current_url.as_str()).await?;
-            let decoded = decode_content_encoding(
+            let raw_body = read_bounded_http_body(response, body_policy, current_url.as_str())
+                .await
+                .map_err(|error| scrub_hop_error(error, proxy.as_ref()))?;
+            let body = decode_content_encoding(
                 raw_body,
                 &content_encodings,
                 content_type.as_deref(),
                 body_policy.limit.bytes(),
             )?;
-            if decoded.was_decoded {
-                headers.remove(CONTENT_ENCODING.as_str());
-                headers.remove(CONTENT_LENGTH.as_str());
-            }
 
             return Ok(HttpResponse {
                 status,
                 redirect_chain,
                 final_url: current_url,
                 content_type,
-                headers,
-                body: decoded.bytes,
+                body,
             });
         }
 
-        Err(AdfontesError::SafetyBlock {
-            reason: format!(
-                "exceeded maximum of {} HTTP redirects starting from {initial_url}",
-                self.config.max_redirects
-            ),
-        })
+        Err(redirect_limit_error(self.config.max_redirects, initial_url))
     }
 
     fn client_for_hop(
         &self,
         url: &HttpUrl,
-        proxy_url: Option<&str>,
+        proxy: Option<&ValidatedProxy>,
     ) -> Result<reqwest::Client, AdfontesError> {
-        let Some(proxy_raw) = proxy_url else {
-            return self
-                .direct_client
-                .clone()
-                .map_err(|detail| AdfontesError::Transport {
-                    url: url.to_string(),
-                    detail,
-                });
+        let Some(proxy) = proxy else {
+            return Ok(self.direct_client.clone());
         };
-        let mut cache = self
+        let mut slots = self
             .proxy_clients
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(client) = cache.get(proxy_raw) {
+        if let Some(client) = slots.find_by_raw_url(&proxy.raw) {
             return Ok(client.clone());
         }
-        let client = build_proxy_client(&self.config, proxy_raw, url)?;
-        cache.insert(proxy_raw.to_owned(), client.clone());
-        drop(cache);
+        let client = build_proxy_client(&self.config, proxy, url)?;
+        slots.store(
+            url.scheme(),
+            CachedProxyClient {
+                raw_url: proxy.raw.clone(),
+                client: client.clone(),
+            },
+        );
+        drop(slots);
         Ok(client)
     }
 
@@ -538,25 +557,59 @@ pub fn is_forbidden_ip(address: IpAddr) -> bool {
     }
 }
 
-/// Validates a URL's hostname against built-in and configured SSRF suffix blocklists.
-///
-/// Built-in checks reject `localhost`, metadata services, single-label domains, and wildcard DNS
-/// rebinding domains; additional operator-configured suffixes match both exact domains and
-/// subdomains.
-///
-/// # Errors
-///
-/// Returns [`AdfontesError::SafetyBlock`] if the host violates SSRF policy.
-pub fn validate_hostname_policy_with_suffixes(
-    url: &HttpUrl,
-    allow_loopback: bool,
-    extra_blocked_suffixes: &[String],
-) -> Result<(), AdfontesError> {
-    let mut validated_suffixes = Vec::with_capacity(extra_blocked_suffixes.len());
-    for raw in extra_blocked_suffixes {
-        validated_suffixes.push(normalize_and_validate_blocked_suffix(raw)?);
+#[derive(Default)]
+struct ProxyClientSlots {
+    http: Option<CachedProxyClient>,
+    https: Option<CachedProxyClient>,
+}
+
+#[derive(Clone)]
+struct CachedProxyClient {
+    raw_url: String,
+    client: reqwest::Client,
+}
+
+impl ProxyClientSlots {
+    const fn cached_count(&self) -> usize {
+        self.http.is_some() as usize + self.https.is_some() as usize
     }
 
+    fn find_by_raw_url(&self, raw_url: &str) -> Option<&reqwest::Client> {
+        [&self.http, &self.https]
+            .into_iter()
+            .flatten()
+            .find(|entry| entry.raw_url == raw_url)
+            .map(|entry| &entry.client)
+    }
+
+    fn store(&mut self, scheme: &str, entry: CachedProxyClient) {
+        if scheme == SCHEME_HTTPS {
+            self.https = Some(entry);
+        } else {
+            self.http = Some(entry);
+        }
+    }
+}
+
+struct ValidatedProxy {
+    raw: String,
+    parsed: reqwest::Url,
+}
+
+impl fmt::Debug for ValidatedProxy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ValidatedProxy")
+            .field("url", &redact_proxy_url(&self.raw))
+            .finish_non_exhaustive()
+    }
+}
+
+fn validate_hostname_policy(
+    url: &HttpUrl,
+    allow_loopback: bool,
+    validated_suffixes: &[String],
+) -> Result<(), AdfontesError> {
     match url.host() {
         UrlHost::Ip(address) => {
             if address.is_loopback() && allow_loopback {
@@ -601,71 +654,14 @@ pub fn validate_hostname_policy_with_suffixes(
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct UrlOrigin {
-    scheme: String,
-    host: String,
-    port: u16,
-}
-
-struct DecodedBody {
-    bytes: Vec<u8>,
-    was_decoded: bool,
-}
-
-fn url_origin(url: &HttpUrl) -> UrlOrigin {
-    let host = match url.host() {
-        UrlHost::Domain(domain) => domain.to_ascii_lowercase(),
-        UrlHost::Ip(ip) => ip.to_string(),
-    };
-    UrlOrigin {
-        scheme: url.scheme().to_owned(),
-        host,
-        port: url.port_or_default(),
-    }
-}
-
-fn validate_extra_headers(headers: &[(&str, &str)], url: &str) -> Result<(), AdfontesError> {
-    for &(name, value) in headers {
-        let valid_name = !name.is_empty()
-            && HeaderName::from_bytes(name.as_bytes()).is_ok_and(|parsed| parsed != HOST);
-        if !valid_name {
-            return Err(AdfontesError::Transport {
-                url: url.to_owned(),
-                detail: format!("disallowed HTTP header name `{name}`"),
-            });
-        }
-        validate_header_value(name, value, url)?;
-    }
-    Ok(())
-}
-
-fn validate_header_value(name: &str, value: &str, url: &str) -> Result<(), AdfontesError> {
+fn validate_user_agent(value: &str) -> Result<(), AdfontesError> {
     if value.is_empty() || !value.is_ascii() || HeaderValue::from_str(value).is_err() {
         return Err(AdfontesError::Transport {
-            url: url.to_owned(),
-            detail: format!("invalid HTTP header value for `{name}`"),
+            url: TRANSPORT_CONFIG_TARGET.to_owned(),
+            detail: "invalid HTTP header value for `User-Agent`".to_owned(),
         });
     }
     Ok(())
-}
-
-fn filter_hop_headers<'a>(
-    extra_headers: &'a [(&'a str, &'a str)],
-    same_origin: bool,
-) -> Vec<(&'a str, &'a str)> {
-    if same_origin {
-        return extra_headers.to_vec();
-    }
-    extra_headers
-        .iter()
-        .copied()
-        .filter(|&(name, _)| {
-            !SENSITIVE_REDIRECT_HEADERS
-                .iter()
-                .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
-        })
-        .collect()
 }
 
 async fn validate_proxied_target_dns(
@@ -687,7 +683,6 @@ async fn validate_proxied_target_dns(
     {
         Ok(_) => Ok(()),
         Err(HostResolutionError::SafetyBlock(reason)) => Err(AdfontesError::SafetyBlock { reason }),
-        Err(HostResolutionError::Transport(_)) if config.proxy.allow_proxy_remote_dns => Ok(()),
         Err(HostResolutionError::Transport(detail)) => Err(AdfontesError::Transport {
             url: url.to_string(),
             detail,
@@ -695,31 +690,40 @@ async fn validate_proxied_target_dns(
     }
 }
 
-fn build_direct_client(transport_config: &TransportConfig) -> Result<reqwest::Client, String> {
+fn build_direct_client(
+    transport_config: &TransportConfig,
+) -> Result<reqwest::Client, AdfontesError> {
     let builder = base_client_builder(transport_config)
-        .no_proxy()
         .dns_resolver(Arc::new(SsrfDnsResolver::new(transport_config)));
-    finish_client_builder(builder)
+    finish_client_builder(builder).map_err(|detail| AdfontesError::Transport {
+        url: TRANSPORT_CONFIG_TARGET.to_owned(),
+        detail,
+    })
 }
 
 fn build_proxy_client(
     transport_config: &TransportConfig,
-    proxy_raw: &str,
+    proxy: &ValidatedProxy,
     url: &HttpUrl,
 ) -> Result<reqwest::Client, AdfontesError> {
-    let proxy = reqwest::Proxy::all(proxy_raw).map_err(|proxy_error| AdfontesError::Transport {
-        url: proxy_raw.to_owned(),
-        detail: format!("invalid proxy URL: {proxy_error}"),
+    let reqwest_proxy = reqwest::Proxy::all(proxy.parsed.as_str()).map_err(|proxy_error| {
+        let sanitized_error = proxy_error.without_url();
+        let detail = scrub_proxy_userinfo(&format_error_chain(&sanitized_error), proxy);
+        AdfontesError::Transport {
+            url: redact_proxy_url(&proxy.raw),
+            detail: format!("invalid proxy URL: {detail}"),
+        }
     })?;
-    let builder = base_client_builder(transport_config).proxy(proxy);
+    let builder = base_client_builder(transport_config).proxy(reqwest_proxy);
     finish_client_builder(builder).map_err(|detail| AdfontesError::Transport {
         url: url.to_string(),
-        detail,
+        detail: scrub_proxy_userinfo(&detail, proxy),
     })
 }
 
 fn base_client_builder(transport_config: &TransportConfig) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .no_proxy()
         .tls_backend_rustls()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(transport_config.timeout)
@@ -867,7 +871,6 @@ async fn send_single_hop(
     client: &reqwest::Client,
     url: &HttpUrl,
     accept: Option<&str>,
-    extra_headers: &[(&str, &str)],
     hop_timeout: Duration,
 ) -> Result<reqwest::Response, AdfontesError> {
     let mut request = client
@@ -875,9 +878,6 @@ async fn send_single_hop(
         .header(ACCEPT_ENCODING, "gzip, deflate");
     if let Some(accept_value) = accept {
         request = request.header(ACCEPT, accept_value);
-    }
-    for &(name, value) in extra_headers {
-        request = request.header(name, value);
     }
     tokio::time::timeout(hop_timeout, request.send())
         .await
@@ -901,6 +901,16 @@ fn map_reqwest_error(http_error: &reqwest::Error, url: &HttpUrl) -> AdfontesErro
     AdfontesError::Transport {
         url: url.to_string(),
         detail: format_error_chain(http_error),
+    }
+}
+
+fn scrub_hop_error(error: AdfontesError, proxy: Option<&ValidatedProxy>) -> AdfontesError {
+    match (error, proxy) {
+        (AdfontesError::Transport { url, detail }, Some(proxy)) => AdfontesError::Transport {
+            url: scrub_proxy_userinfo(&url, proxy),
+            detail: scrub_proxy_userinfo(&detail, proxy),
+        },
+        (other, _) => other,
     }
 }
 
@@ -958,21 +968,20 @@ fn extract_content_encoding_tokens(
     Ok(tokens)
 }
 
-fn collect_response_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
-    for (name, value) in headers {
+fn extract_content_type(headers: &HeaderMap) -> Option<String> {
+    let mut combined = String::new();
+    for value in headers.get_all(CONTENT_TYPE) {
         if let Ok(text) = value.to_str() {
-            let key = name.as_str().to_ascii_lowercase();
             let trimmed = text.trim();
-            map.entry(key)
-                .and_modify(|existing| {
-                    existing.push_str(", ");
-                    existing.push_str(trimmed);
-                })
-                .or_insert_with(|| trimmed.to_owned());
+            if !trimmed.is_empty() {
+                if !combined.is_empty() {
+                    combined.push_str(", ");
+                }
+                combined.push_str(trimmed);
+            }
         }
     }
-    map
+    (!combined.is_empty()).then_some(combined)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1086,12 +1095,9 @@ fn decode_content_encoding(
     encodings: &[String],
     content_type: Option<&str>,
     max_bytes: usize,
-) -> Result<DecodedBody, AdfontesError> {
+) -> Result<Vec<u8>, AdfontesError> {
     if raw_body.is_empty() || encodings.is_empty() {
-        return Ok(DecodedBody {
-            bytes: raw_body,
-            was_decoded: false,
-        });
+        return Ok(raw_body);
     }
 
     if encodings.len() > MAX_CONTENT_ENCODING_LAYERS {
@@ -1124,10 +1130,7 @@ fn decode_content_encoding(
         && RAW_ARCHIVE_MIME_TYPES.contains(&media_type.as_str())
         && is_gzip_magic(&raw_body)
     {
-        return Ok(DecodedBody {
-            bytes: raw_body,
-            was_decoded: false,
-        });
+        return Ok(raw_body);
     }
 
     let mut current = raw_body;
@@ -1143,10 +1146,7 @@ fn decode_content_encoding(
             }
         };
     }
-    Ok(DecodedBody {
-        bytes: current,
-        was_decoded: true,
-    })
+    Ok(current)
 }
 
 const fn is_redirect_status(status: StatusCode) -> bool {
@@ -1158,6 +1158,14 @@ const fn is_redirect_status(status: StatusCode) -> bool {
             | StatusCode::TEMPORARY_REDIRECT
             | StatusCode::PERMANENT_REDIRECT
     )
+}
+
+fn redirect_limit_error(max_redirects: usize, initial_url: &HttpUrl) -> AdfontesError {
+    AdfontesError::SafetyBlock {
+        reason: format!(
+            "exceeded maximum of {max_redirects} HTTP redirects starting from {initial_url}"
+        ),
+    }
 }
 
 fn is_forbidden_ipv6(ipv6: Ipv6Addr) -> bool {
@@ -1201,42 +1209,98 @@ const fn ipv4_from_segments(high: u16, low: u16) -> Ipv4Addr {
     Ipv4Addr::new(hi0, hi1, lo0, lo1)
 }
 
-fn validate_http_proxy_url(raw_proxy: &str) -> Result<(), AdfontesError> {
-    let Some((scheme, rest)) = raw_proxy.split_once("://") else {
+fn parse_http_proxy_url(raw_proxy: &str) -> Result<reqwest::Url, AdfontesError> {
+    let has_disallowed_chars = raw_proxy
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace());
+    let parsed = (!has_disallowed_chars)
+        .then(|| reqwest::Url::parse(raw_proxy).ok())
+        .flatten()
+        .filter(|url| !url.cannot_be_a_base())
+        .ok_or_else(|| AdfontesError::Transport {
+            url: redact_proxy_url(raw_proxy),
+            detail: "invalid proxy URL (expected http:// or https:// URL with host)".to_owned(),
+        })?;
+    if !matches!(parsed.scheme(), SCHEME_HTTP | SCHEME_HTTPS) {
         return Err(AdfontesError::Transport {
-            url: raw_proxy.to_owned(),
-            detail: "proxy URL must begin with `http://` or `https://`".to_owned(),
-        });
-    };
-    if !scheme.eq_ignore_ascii_case(SCHEME_HTTP) && !scheme.eq_ignore_ascii_case(SCHEME_HTTPS) {
-        return Err(AdfontesError::Transport {
-            url: raw_proxy.to_owned(),
+            url: redact_proxy_url(raw_proxy),
             detail: format!(
-                "unsupported proxy scheme `{scheme}` (only http and https proxies are supported)"
+                "unsupported proxy scheme `{}` (only http and https proxies are supported)",
+                parsed.scheme()
             ),
         });
     }
-    if rest.is_empty()
-        || raw_proxy
-            .chars()
-            .any(|character| character.is_control() || character.is_ascii_whitespace())
+    let after_scheme = raw_proxy
+        .get(parsed.scheme().len()..)
+        .and_then(|rest| rest.strip_prefix("://"));
+    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    let has_ambiguous_at = raw_proxy.matches('@').count() > usize::from(has_userinfo);
+    if after_scheme.is_none_or(|rest| rest.starts_with('/'))
+        || parsed.host_str().is_none_or(str::is_empty)
+        || has_ambiguous_at
     {
         return Err(AdfontesError::Transport {
-            url: raw_proxy.to_owned(),
-            detail: "proxy URL is empty or contains whitespace or control characters".to_owned(),
+            url: redact_proxy_url(raw_proxy),
+            detail: "invalid proxy URL authority".to_owned(),
         });
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_userinfo, host_part)| host_part);
-    if host_port.is_empty() || host_port.starts_with(':') {
-        return Err(AdfontesError::Transport {
-            url: raw_proxy.to_owned(),
-            detail: "proxy URL authority host is empty".to_owned(),
-        });
+    Ok(parsed)
+}
+
+fn scrub_proxy_userinfo(message: &str, proxy: &ValidatedProxy) -> String {
+    let username = proxy.parsed.username();
+    let password = proxy.parsed.password();
+    if username.is_empty() && password.is_none() {
+        return message.to_owned();
     }
-    Ok(())
+    let normalized_userinfo = password.map_or_else(
+        || format!("{username}@"),
+        |secret| format!("{username}:{secret}@"),
+    );
+    let mut scrubbed = message.replace(&normalized_userinfo, REDACTED_USERINFO_AT);
+    if let Some((_, rest)) = proxy.raw.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((raw_userinfo, _)) = authority.rsplit_once('@')
+            && !raw_userinfo.is_empty()
+        {
+            scrubbed = scrubbed.replace(&format!("{raw_userinfo}@"), REDACTED_USERINFO_AT);
+        }
+    }
+    scrubbed
+}
+
+fn redact_proxy_url(raw_proxy: &str) -> String {
+    if raw_proxy
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return REDACTED_PROXY_PLACEHOLDER.to_owned();
+    }
+    let Ok(parsed) = reqwest::Url::parse(raw_proxy) else {
+        return REDACTED_PROXY_PLACEHOLDER.to_owned();
+    };
+    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    // Never echo raw proxy strings whose `@` count or extra path/query/fragment could reflect
+    // unescaped credentials (for example `P@ss#123` split into a URL fragment).
+    let ambiguous_at = raw_proxy.matches('@').count() > usize::from(has_userinfo);
+    let has_extra_parts = !matches!(parsed.path(), "" | "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some();
+    if ambiguous_at || has_extra_parts {
+        return REDACTED_PROXY_PLACEHOLDER.to_owned();
+    }
+    let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
+        return REDACTED_PROXY_PLACEHOLDER.to_owned();
+    };
+    let userinfo = if has_userinfo {
+        REDACTED_USERINFO_AT
+    } else {
+        ""
+    };
+    parsed.port().map_or_else(
+        || format!("{}://{userinfo}{host}", parsed.scheme()),
+        |port| format!("{}://{userinfo}{host}:{port}", parsed.scheme()),
+    )
 }
 
 fn parse_blocked_host_suffixes(raw: &str) -> Vec<String> {
@@ -1307,19 +1371,7 @@ fn is_loopback_url(url: &HttpUrl) -> bool {
     }
 }
 
-fn matches_no_proxy(url: &HttpUrl, no_proxy: &[String]) -> bool {
-    let port = url.port_or_default();
-    for raw_rule in no_proxy {
-        let Some(entry) = parse_no_proxy_entry(raw_rule) else {
-            continue;
-        };
-        if entry.matches(url.host(), port) {
-            return true;
-        }
-    }
-    false
-}
-
+#[derive(Clone)]
 enum NoProxyEntry {
     MatchAll,
     Ip { address: IpAddr, port: Option<u16> },
@@ -1459,8 +1511,8 @@ mod tests {
     use std::thread;
 
     use rstest::rstest;
-    use wiremock::matchers::{header, method, path};
-    use wiremock::{Mock, MockServer, Request as WiremockRequest, ResponseTemplate};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::archive::{test_gzip_bytes, test_zlib_bytes};
@@ -1470,12 +1522,13 @@ mod tests {
         for &addr in allowed_addrs {
             addrs.insert(addr);
         }
-        HttpClient::new(TransportConfig {
+        HttpClient::try_new(TransportConfig {
             timeout: Duration::from_secs(5),
             max_response_bytes,
             allowed_loopback_addrs: addrs,
             ..TransportConfig::default()
         })
+        .unwrap()
     }
 
     #[rstest]
@@ -1533,9 +1586,10 @@ mod tests {
     #[case("http://2130706433/paper.pdf")]
     #[case("http://0x7f000001/paper.pdf")]
     fn blocks_ssrf_hostnames_rebind_services_and_single_labels(#[case] raw_url: &str) {
+        let client = HttpClient::try_new(TransportConfig::default()).unwrap();
         let url = HttpUrl::parse(raw_url).unwrap();
         assert!(matches!(
-            validate_hostname_policy_with_suffixes(&url, false, &[]).unwrap_err(),
+            client.validate_url_policy(&url).unwrap_err(),
             AdfontesError::SafetyBlock { .. }
         ));
     }
@@ -1549,11 +1603,16 @@ mod tests {
         #[case] raw_url: &str,
         #[case] expected_blocked: bool,
     ) {
-        let suffixes =
-            parse_blocked_host_suffixes(" *.CORP.example.com. , .private.example.org , ");
+        let client = HttpClient::try_new(TransportConfig {
+            blocked_host_suffixes: parse_blocked_host_suffixes(
+                " *.CORP.example.com. , .private.example.org , ",
+            ),
+            ..TransportConfig::default()
+        })
+        .unwrap();
         let url = HttpUrl::parse(raw_url).unwrap();
 
-        let result = validate_hostname_policy_with_suffixes(&url, false, &suffixes);
+        let result = client.validate_url_policy(&url);
 
         assert_eq!(
             matches!(result, Err(AdfontesError::SafetyBlock { .. })),
@@ -1568,10 +1627,11 @@ mod tests {
     #[case("corp.example.com:443")]
     #[case("corp..example.com")]
     fn rejects_malformed_blocked_host_suffix_entries_fail_closed(#[case] bad_entry: &str) {
-        let suffixes = parse_blocked_host_suffixes(bad_entry);
-        let url = HttpUrl::parse("https://example.org/paper").unwrap();
-
-        let error = validate_hostname_policy_with_suffixes(&url, false, &suffixes).unwrap_err();
+        let error = HttpClient::try_new(TransportConfig {
+            blocked_host_suffixes: parse_blocked_host_suffixes(bad_entry),
+            ..TransportConfig::default()
+        })
+        .unwrap_err();
 
         assert!(matches!(error, AdfontesError::SafetyBlock { .. }));
     }
@@ -1579,12 +1639,12 @@ mod tests {
     #[test]
     fn rejects_socks_proxy_url_cleanly_without_panicking() {
         let config = ProxyConfig {
-            all_proxy: Some("socks5h://127.0.0.1:1080".to_owned()),
+            all: Some("socks5h://127.0.0.1:1080".to_owned()),
             ..ProxyConfig::none()
         };
         let url = HttpUrl::parse("https://example.org/paper.pdf").unwrap();
         assert!(matches!(
-            config.resolve_proxy_for_url(&url, false).unwrap_err(),
+            config.select_proxy_for_url(&url, false, &[]).unwrap_err(),
             AdfontesError::Transport { .. }
         ));
     }
@@ -1607,9 +1667,9 @@ mod tests {
         #[case] expected_proxy: Option<&str>,
     ) {
         let config = ProxyConfig {
-            http_proxy: Some("http://proxy-http.example:8080".to_owned()),
-            https_proxy: Some("http://proxy-https.example:8443".to_owned()),
-            all_proxy: None,
+            http: Some("http://proxy-http.example:8080".to_owned()),
+            https: Some("http://proxy-https.example:8443".to_owned()),
+            all: None,
             no_proxy: vec![
                 "*.ArXiv.org.".to_owned(),
                 "10.9.8.7/8".to_owned(),
@@ -1620,62 +1680,26 @@ mod tests {
                 "[::1]:badport".to_owned(),
                 "0.1".to_owned(),
             ],
-            allow_proxy_remote_dns: false,
         };
+        let rules: Vec<NoProxyEntry> = config
+            .no_proxy
+            .iter()
+            .filter_map(|raw| parse_no_proxy_entry(raw))
+            .collect();
         let url = HttpUrl::parse(raw_url).unwrap();
 
         assert_eq!(
             config
-                .resolve_proxy_for_url(&url, false)
+                .select_proxy_for_url(&url, false, &rules)
                 .unwrap()
+                .map(|proxy| proxy.raw)
                 .as_deref(),
             expected_proxy
         );
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn strips_authorization_header_across_cross_origin_redirects() {
-        let dest_server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/final"))
-            .and(|request: &WiremockRequest| !request.headers.contains_key("authorization"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("STRIPPED"))
-            .expect(1)
-            .mount(&dest_server)
-            .await;
-
-        let start_server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/start"))
-            .and(header("authorization", "Bearer secret"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("Location", format!("{}/final", dest_server.uri())),
-            )
-            .expect(1)
-            .mount(&start_server)
-            .await;
-
-        let client = loopback_client(&[*start_server.address(), *dest_server.address()], 4096);
-        let url = HttpUrl::parse(&format!("{}/start", start_server.uri())).unwrap();
-        let response = client
-            .get(
-                &url,
-                None,
-                &[("Authorization", "Bearer secret")],
-                PdfByteLimit::DEFAULT,
-            )
-            .await
-            .unwrap();
-        start_server.verify().await;
-        dest_server.verify().await;
-
-        assert_eq!(response.final_url.path(), "/final");
-        assert_eq!(response.decode_text(), "STRIPPED");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn decodes_deflate_with_windows_1252_charset_and_clears_content_encoding() {
+    async fn decodes_deflate_with_windows_1252_charset() {
         let latin1_bytes = encoding_rs::WINDOWS_1252.encode("Café").0.into_owned();
         let compressed = test_zlib_bytes(&latin1_bytes);
         let server = MockServer::start().await;
@@ -1691,13 +1715,9 @@ mod tests {
 
         let client = loopback_client(&[*server.address()], 4096);
         let url = HttpUrl::parse(&format!("{}/latin1", server.uri())).unwrap();
-        let response = client
-            .get(&url, None, &[], PdfByteLimit::DEFAULT)
-            .await
-            .unwrap();
+        let response = client.get(&url, None, PdfByteLimit::DEFAULT).await.unwrap();
 
         assert_eq!(response.decode_text(), "Café");
-        assert!(!response.headers.contains_key("content-encoding"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1717,10 +1737,7 @@ mod tests {
 
         let client = loopback_client(&[*server.address()], 4096);
         let url = HttpUrl::parse(&format!("{}/src/2409.13740", server.uri())).unwrap();
-        let response = client
-            .get(&url, None, &[], PdfByteLimit::DEFAULT)
-            .await
-            .unwrap();
+        let response = client.get(&url, None, PdfByteLimit::DEFAULT).await.unwrap();
 
         assert_eq!(response.body, expected);
     }
@@ -1749,11 +1766,11 @@ mod tests {
         let stacked_url = HttpUrl::parse(&format!("{}/stacked", server.uri())).unwrap();
         let big_url = HttpUrl::parse(&format!("{}/big", server.uri())).unwrap();
         let stacked_failure = client
-            .get(&stacked_url, None, &[], PdfByteLimit::DEFAULT)
+            .get(&stacked_url, None, PdfByteLimit::DEFAULT)
             .await
             .unwrap_err();
         let oversized_failure = client
-            .get(&big_url, None, &[], PdfByteLimit::DEFAULT)
+            .get(&big_url, None, PdfByteLimit::DEFAULT)
             .await
             .unwrap_err();
 
@@ -1785,7 +1802,7 @@ mod tests {
         let client = loopback_client(&[*server.address()], 256);
         let url = HttpUrl::parse(&format!("{}/bomb", server.uri())).unwrap();
         let failure = client
-            .get(&url, None, &[], PdfByteLimit::DEFAULT)
+            .get(&url, None, PdfByteLimit::DEFAULT)
             .await
             .unwrap_err();
 
@@ -1807,7 +1824,7 @@ mod tests {
         let client = loopback_client(&[*server.address()], 4096);
         let url = HttpUrl::parse(&format!("{}/hop", server.uri())).unwrap();
         let failure = client
-            .get(&url, None, &[], PdfByteLimit::DEFAULT)
+            .get(&url, None, PdfByteLimit::DEFAULT)
             .await
             .unwrap_err();
 
@@ -1823,7 +1840,6 @@ mod tests {
             redirect_chain: Vec::new(),
             final_url: HttpUrl::parse("https://example.org/doc").unwrap(),
             content_type: Some("text/plain".to_owned()),
-            headers: BTreeMap::new(),
             body: bytes,
         };
         assert_eq!(response.decode_text(), "\u{FEFF}body");
@@ -1860,7 +1876,6 @@ mod tests {
             redirect_chain: Vec::new(),
             final_url: HttpUrl::parse("https://example.org/doc").unwrap(),
             content_type: content_type.map(str::to_owned),
-            headers: BTreeMap::new(),
             body: latin1_bytes,
         };
         assert_eq!(response.mime_type(), expected_mime);
@@ -1919,12 +1934,11 @@ mod tests {
         let config = TransportConfig::default();
         let inner = SsrfDnsResolver::new(&config);
         let client = base_client_builder(&config)
-            .no_proxy()
             .dns_resolver(Arc::new(BlockedTestResolver(inner)))
             .build()
             .unwrap();
         let target = HttpUrl::parse("http://blocked-dns.example/paper").unwrap();
-        let failure = send_single_hop(&client, &target, None, &[], Duration::from_secs(5))
+        let failure = send_single_hop(&client, &target, None, Duration::from_secs(5))
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1976,14 +1990,8 @@ mod tests {
 
         let client = loopback_client(&[addr], 4096);
         let url = HttpUrl::parse(&format!("http://{addr}/ping")).unwrap();
-        let first = client
-            .get(&url, None, &[], PdfByteLimit::DEFAULT)
-            .await
-            .unwrap();
-        let second = client
-            .get(&url, None, &[], PdfByteLimit::DEFAULT)
-            .await
-            .unwrap();
+        let first = client.get(&url, None, PdfByteLimit::DEFAULT).await.unwrap();
+        let second = client.get(&url, None, PdfByteLimit::DEFAULT).await.unwrap();
         drop(client);
         server.join().unwrap();
 
@@ -1991,61 +1999,6 @@ mod tests {
         assert_eq!(second.decode_text(), "ok");
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
         assert_eq!(request_count.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn strips_authorization_permanently_across_redirect_bounce_back() {
-        let origin_server = MockServer::start().await;
-        let mid_server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/start"))
-            .and(header("authorization", "Bearer secret"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("Location", format!("{}/mid", mid_server.uri())),
-            )
-            .expect(1)
-            .mount(&origin_server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/mid"))
-            .and(|request: &WiremockRequest| !request.headers.contains_key("authorization"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("Location", format!("{}/final", origin_server.uri())),
-            )
-            .expect(1)
-            .mount(&mid_server)
-            .await;
-
-        let final_url = format!("{}/final", origin_server.uri());
-        Mock::given(method("GET"))
-            .and(path("/final"))
-            .and(|request: &WiremockRequest| !request.headers.contains_key("authorization"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("STRIPPED"))
-            .expect(1)
-            .mount(&origin_server)
-            .await;
-
-        let client = loopback_client(&[*origin_server.address(), *mid_server.address()], 4096);
-        let start_url = HttpUrl::parse(&format!("{}/start", origin_server.uri())).unwrap();
-        let response = client
-            .get(
-                &start_url,
-                None,
-                &[("Authorization", "Bearer secret")],
-                PdfByteLimit::DEFAULT,
-            )
-            .await
-            .unwrap();
-        origin_server.verify().await;
-        mid_server.verify().await;
-
-        assert_eq!(response.status, 200);
-        assert_eq!(response.final_url.as_str(), final_url);
-        assert_eq!(response.decode_text(), "STRIPPED");
     }
 
     #[derive(Debug)]
@@ -2100,7 +2053,7 @@ mod tests {
         let client = loopback_client(&[closed_addr], LOOPBACK_BUFFER_BYTES);
         let url = HttpUrl::parse(&format!("http://{closed_addr}/unreachable")).unwrap();
         let error_text = client
-            .get(&url, None, &[], PdfByteLimit::DEFAULT)
+            .get(&url, None, PdfByteLimit::DEFAULT)
             .await
             .unwrap_err()
             .to_string();
@@ -2129,13 +2082,115 @@ mod tests {
     #[case("http://proxy.example:8080", true)]
     #[case("https://user@proxy.example/path", true)]
     #[case("http://proxy .example:8080", false)]
+    #[case("http://proxy\u{00A0}.example:8080", false)]
     #[case("http://proxy.example:8080\t", false)]
     #[case("http:///path", false)]
     #[case("http://:8080", false)]
     #[case("http://user@", false)]
     #[case("http://user@:8080/path", false)]
+    #[case("http://proxy.example:99999", false)]
     fn validates_http_proxy_url(#[case] raw_proxy: &str, #[case] expected_ok: bool) {
-        assert_eq!(validate_http_proxy_url(raw_proxy).is_ok(), expected_ok);
+        assert_eq!(parse_http_proxy_url(raw_proxy).is_ok(), expected_ok);
+    }
+
+    #[rstest]
+    #[case(
+        "socks5://alice:s3cr3t@proxy.corp:1080",
+        "socks5://<redacted>@proxy.corp:1080",
+        "s3cr3t"
+    )]
+    #[case("alice:s3cr3t@proxy.corp:8080", "<configured proxy>", "s3cr3t")]
+    #[case(
+        "alice:s3cr3t@proxy.corp:8080/r?u=http://x",
+        "<configured proxy>",
+        "s3cr3t"
+    )]
+    #[case("alice:p://w@proxy.corp:8080", "<configured proxy>", "p://w")]
+    #[case(
+        "socks5://alice:P@ss#123@proxy.corp:1080",
+        "<configured proxy>",
+        "ss#123"
+    )]
+    #[case("http://alice:s3cr@t@:8080", "<configured proxy>", "s3cr@t")]
+    #[case(
+        "http://alice:s3/cr3t@proxy.corp:8080\t",
+        "<configured proxy>",
+        "s3/cr3t"
+    )]
+    #[case("http://alice:s3cr3t@proxy.corp:99999", "<configured proxy>", "s3cr3t")]
+    #[case(
+        "http://alice:8080/s3cr3t@proxy.corp:8080",
+        "<configured proxy>",
+        "s3cr3t"
+    )]
+    fn redacts_proxy_credentials_in_validation_errors(
+        #[case] raw_proxy: &str,
+        #[case] expected_redacted: &str,
+        #[case] secret: &str,
+    ) {
+        let rendered = parse_http_proxy_url(raw_proxy).unwrap_err().to_string();
+        assert!(rendered.contains(expected_redacted));
+        assert!(!rendered.contains(secret));
+        assert!(!rendered.contains("alice"));
+    }
+
+    #[test]
+    fn scrubs_proxy_userinfo_without_corrupting_short_usernames_and_redacts_debug() {
+        let short_proxy = ValidatedProxy {
+            raw: "http://e@proxy.corp:8080".to_owned(),
+            parsed: parse_http_proxy_url("http://e@proxy.corp:8080").unwrap(),
+        };
+        let short_scrubbed = scrub_proxy_userinfo(
+            "error sending request: proxy http://e@proxy.corp:8080/ refused",
+            &short_proxy,
+        );
+        let encoded_proxy = ValidatedProxy {
+            raw: "http://alice:p^ss@proxy.corp:8080".to_owned(),
+            parsed: parse_http_proxy_url("http://alice:p^ss@proxy.corp:8080").unwrap(),
+        };
+        let encoded_scrubbed = scrub_proxy_userinfo(
+            "connect failed via http://alice:p%5Ess@proxy.corp:8080/",
+            &encoded_proxy,
+        );
+        let secret_proxy = "http://alice:s3cr3t@proxy.corp:8080";
+        let validated_secret = ValidatedProxy {
+            raw: secret_proxy.to_owned(),
+            parsed: parse_http_proxy_url(secret_proxy).unwrap(),
+        };
+        let config = TransportConfig {
+            proxy: ProxyConfig {
+                https: Some(secret_proxy.to_owned()),
+                ..ProxyConfig::none()
+            },
+            ..TransportConfig::default()
+        };
+        let client = HttpClient::try_new(config).unwrap();
+        let target_url = HttpUrl::parse("https://example.org/paper").unwrap();
+        let _ = client
+            .client_for_hop(&target_url, Some(&validated_secret))
+            .unwrap();
+        let debug_repr = format!("{client:?}");
+
+        assert_eq!(
+            short_scrubbed,
+            "error sending request: proxy http://<redacted>@proxy.corp:8080/ refused"
+        );
+        assert_eq!(
+            encoded_scrubbed,
+            "connect failed via http://<redacted>@proxy.corp:8080/"
+        );
+        assert!(!debug_repr.contains("s3cr3t"));
+        assert!(!debug_repr.contains("alice"));
+    }
+
+    #[test]
+    fn rejects_invalid_user_agent_at_client_construction() {
+        let error = HttpClient::try_new(TransportConfig {
+            user_agent: "bad\r\nagent".to_owned(),
+            ..TransportConfig::default()
+        })
+        .unwrap_err();
+        assert!(matches!(error, AdfontesError::Transport { .. }));
     }
 
     #[test]
@@ -2171,8 +2226,8 @@ mod tests {
         let huge_url = HttpUrl::parse(&format!("{}/huge.pdf", server.uri())).unwrap();
         let one_mib = PdfByteLimit::from_mib(1).unwrap();
 
-        let ok = client.get(&pdf_url, None, &[], one_mib).await.unwrap();
-        let failure = client.get(&huge_url, None, &[], one_mib).await.unwrap_err();
+        let ok = client.get(&pdf_url, None, one_mib).await.unwrap();
+        let failure = client.get(&huge_url, None, one_mib).await.unwrap_err();
 
         assert_eq!(ok.body.len(), pdf_body.len());
         assert!(matches!(
