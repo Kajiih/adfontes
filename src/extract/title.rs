@@ -13,6 +13,7 @@ const MIN_SETEXT_UNDERLINE_LEN: usize = 3;
 const MIN_FENCE_LEN: usize = 3;
 const MAX_HEADING_LEVEL: usize = 6;
 const MAX_CODE_LANGUAGE_LEN: usize = 32;
+pub(super) const MAX_GFM_TABLE_COLUMNS: usize = 128;
 const TITLE_HEADER_PREFIX: &str = "title:";
 const YAML_FRONTMATTER_DELIMITER: &str = "---";
 const YAML_FRONTMATTER_END_DOTS: &str = "...";
@@ -212,15 +213,25 @@ pub(super) fn push_inline_code(out: &mut String, text: &str) {
 }
 
 /// Renders a non-empty grid of pre-escaped cells as a GitHub-Flavored Markdown pipe table.
+///
+/// Caps rendered width at [`MAX_GFM_TABLE_COLUMNS`] and omits synthetic empty trailing cells on
+/// body rows so rendering stays strictly linear in actual cells (GFM §4.10 treats omitted trailing
+/// cells in body rows as empty).
 #[must_use]
 pub(super) fn render_gfm_table(rows: &[Vec<String>]) -> String {
     let Some(header) = rows.first() else {
         return String::new();
     };
-    let width = rows.iter().map(Vec::len).max().unwrap_or(header.len());
+    let width = rows
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(header.len())
+        .min(MAX_GFM_TABLE_COLUMNS);
     if width == 0 {
         return String::new();
     }
+
     let mut out = String::new();
     push_gfm_row(&mut out, header, width);
     out.push('|');
@@ -229,7 +240,7 @@ pub(super) fn render_gfm_table(rows: &[Vec<String>]) -> String {
     }
     out.push('\n');
     for row in rows.iter().skip(1) {
-        push_gfm_row(&mut out, row, width);
+        push_gfm_row(&mut out, row, row.len().clamp(1, width));
     }
     out
 }
@@ -821,5 +832,23 @@ mod tests {
             extract_markdown_h1_title("# Alpha<br>Beta").as_deref(),
             Some("Alpha Beta")
         );
+    }
+
+    #[test]
+    fn bounds_ragged_and_wide_gfm_tables_without_quadratic_padding() {
+        let mut rows = vec![vec!["H".to_owned(); MAX_GFM_TABLE_COLUMNS + 200]];
+        rows.extend((0..5_000).map(|_| vec!["v".to_owned()]));
+        let rendered = render_gfm_table(&rows);
+        let delimiter_cols = rendered.lines().nth(1).unwrap().matches(" --- |").count();
+
+        let small_ragged = render_gfm_table(&[
+            vec!["A".to_owned(), "B".to_owned(), "C".to_owned()],
+            vec!["1".to_owned()],
+        ]);
+
+        assert_eq!(delimiter_cols, MAX_GFM_TABLE_COLUMNS);
+        assert!(rendered.len() < 40_000);
+        assert!(rendered.lines().nth(2).is_some_and(|line| line == "| v |"));
+        assert!(small_ragged.ends_with("| 1 |\n"));
     }
 }

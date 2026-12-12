@@ -6,6 +6,7 @@
 
 architecture_component!(Extract);
 
+mod css;
 mod html;
 mod rfc;
 mod tex;

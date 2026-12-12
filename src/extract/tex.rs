@@ -2,8 +2,9 @@
 //!
 //! Safely unpacks `.tar.gz`, uncompressed `.tar`, single-file `.tex.gz`, and plain `.tex`
 //! submissions via `Archive`, flattens `\input{}` / `\include{}` trees under cycle, depth,
-//! inclusion-count (`2,000`), and cumulative expanded-byte (`10 MiB`) caps, and converts
-//! structural LaTeX commands to Markdown iteratively while preserving math spans verbatim.
+//! inclusion-count (`2,000`), cumulative scanned-byte (`20 MiB`), and cumulative expanded-byte
+//! (`10 MiB`) caps, and converts structural LaTeX commands to Markdown iteratively while preserving
+//! math spans verbatim.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +28,8 @@ const ITEM_COMMAND: &str = "\\item";
 const MAX_TEX_INCLUDE_DEPTH: usize = 12;
 const MAX_TEX_INCLUSIONS: usize = 2_000;
 const MAX_EXPANDED_TEX_BYTES: usize = 10 * 1024 * 1024;
+const MAX_SCANNED_TEX_BYTES: usize = 20 * 1024 * 1024;
+const MAX_TEX_INCLUDE_TARGET_BYTES: usize = 512;
 const MAX_FAILED_LOOKAHEAD_BYTES: usize = 1024 * 1024;
 const MAX_INLINE_TEX_WRAP_DEPTH: usize = 32;
 const FLAG_NO_CLOSE_BRACKET_MATH: u8 = 1 << 0;
@@ -111,29 +114,32 @@ pub fn extract_arxiv_source_archive(raw_bytes: &[u8]) -> Result<ExtractedText, A
 ///
 /// # Errors
 ///
-/// Returns [`AdfontesError::SafetyBlock`] if expanded TeX output exceeds `10 MiB` or `2,000`
-/// inclusions, or [`AdfontesError::Extraction`] if `entry_path` is missing from `files`.
+/// Returns [`AdfontesError::SafetyBlock`] if expanded TeX output exceeds `10 MiB`, scanned TeX
+/// input exceeds `20 MiB`, or inclusions exceed `2,000`, or [`AdfontesError::Extraction`] if
+/// `entry_path` is missing from `files`.
 pub fn flatten_and_convert_tex(
     files: &BTreeMap<String, String>,
     entry_path: &str,
 ) -> Result<ExtractedText, AdfontesError> {
-    if !files.contains_key(entry_path) {
+    let Some((entry_key, _)) = files.get_key_value(entry_path) else {
         return Err(AdfontesError::Extraction {
             format: TEX_FORMAT_LABEL,
             detail: format!("entry TeX file `{entry_path}` not found"),
         });
-    }
+    };
 
     let mut active_stack = BTreeSet::new();
     let mut state = ExpansionBudget {
         expanded_bytes: 0,
+        scanned_bytes: 0,
         inclusions: 0,
         scan_budget: TexScanBudget::new(),
+        candidate_buf: String::new(),
     };
     let mut flattened = String::new();
     expand_tex_file(
         files,
-        entry_path,
+        entry_key.as_str(),
         0,
         &mut active_stack,
         &mut state,
@@ -191,23 +197,33 @@ struct TexCandidate<'a> {
 
 struct ExpansionBudget {
     expanded_bytes: usize,
+    scanned_bytes: usize,
     inclusions: usize,
     scan_budget: TexScanBudget,
+    candidate_buf: String,
 }
 
-fn expand_tex_file(
-    files: &BTreeMap<String, String>,
-    current_path: &str,
+fn expand_tex_file<'a>(
+    files: &'a BTreeMap<String, String>,
+    current_path: &'a str,
     depth: usize,
-    active_stack: &mut BTreeSet<String>,
+    active_stack: &mut BTreeSet<&'a str>,
     budget: &mut ExpansionBudget,
     out: &mut String,
 ) -> Result<(), AdfontesError> {
-    if depth > MAX_TEX_INCLUDE_DEPTH || !active_stack.insert(current_path.to_owned()) {
+    if depth > MAX_TEX_INCLUDE_DEPTH || !active_stack.insert(current_path) {
         return Ok(());
     }
 
     let source = files.get(current_path).map_or("", String::as_str);
+    budget.scanned_bytes = budget.scanned_bytes.saturating_add(source.len());
+    if budget.scanned_bytes > MAX_SCANNED_TEX_BYTES {
+        return Err(AdfontesError::SafetyBlock {
+            reason: format!(
+                "TeX \\input expansion scanned bytes exceeded {MAX_SCANNED_TEX_BYTES}-byte ceiling"
+            ),
+        });
+    }
     let current_dir = current_path.rsplit_once('/').map_or("", |(dir, _)| dir);
 
     for raw_line in source.lines() {
@@ -222,9 +238,12 @@ fn expand_tex_file(
             if let Some(before) = slice.get(..directive.start) {
                 append_bounded_tex(out, before, &mut budget.expanded_bytes)?;
             }
-            if let Some(resolved_key) =
-                resolve_tex_include_key(files, current_dir, directive.target)
-            {
+            if let Some(resolved_key) = resolve_tex_include_key(
+                files,
+                current_dir,
+                directive.target,
+                &mut budget.candidate_buf,
+            ) {
                 budget.inclusions = budget.inclusions.saturating_add(1);
                 if budget.inclusions > MAX_TEX_INCLUSIONS {
                     return Err(AdfontesError::SafetyBlock {
@@ -234,7 +253,7 @@ fn expand_tex_file(
                     });
                 }
                 append_bounded_tex(out, "\n", &mut budget.expanded_bytes)?;
-                expand_tex_file(files, &resolved_key, depth + 1, active_stack, budget, out)?;
+                expand_tex_file(files, resolved_key, depth + 1, active_stack, budget, out)?;
                 append_bounded_tex(out, "\n", &mut budget.expanded_bytes)?;
             }
             cursor += directive.end;
@@ -282,13 +301,15 @@ fn strip_tex_comment(line: &str) -> &str {
     line
 }
 
-fn resolve_tex_include_key(
-    files: &BTreeMap<String, String>,
+fn resolve_tex_include_key<'a>(
+    files: &'a BTreeMap<String, String>,
     current_dir: &str,
     raw_target: &str,
-) -> Option<String> {
+    candidate_buf: &mut String,
+) -> Option<&'a str> {
     let cleaned = raw_target.trim().trim_start_matches("./");
     if cleaned.is_empty()
+        || cleaned.len() > MAX_TEX_INCLUDE_TARGET_BYTES
         || cleaned.contains("..")
         || cleaned.starts_with('/')
         || cleaned.contains('\\')
@@ -296,20 +317,38 @@ fn resolve_tex_include_key(
     {
         return None;
     }
-    let with_extension = if cleaned.to_ascii_lowercase().ends_with(TEX_EXTENSION) {
-        cleaned.to_owned()
-    } else {
-        format!("{cleaned}{TEX_EXTENSION}")
-    };
-    let mut candidates = Vec::new();
-    if !current_dir.is_empty() {
-        candidates.push(format!("{current_dir}/{with_extension}"));
-        candidates.push(format!("{current_dir}/{cleaned}"));
-    }
-    candidates.push(with_extension);
-    candidates.push(cleaned.to_owned());
+    let has_tex_extension = cleaned
+        .as_bytes()
+        .last_chunk::<{ TEX_EXTENSION.len() }>()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(TEX_EXTENSION.as_bytes()));
 
-    candidates.into_iter().find(|key| files.contains_key(key))
+    let mut lookup = |prefix: &str, append_extension: bool| -> Option<&'a str> {
+        candidate_buf.clear();
+        if !prefix.is_empty() {
+            candidate_buf.push_str(prefix);
+            candidate_buf.push('/');
+        }
+        candidate_buf.push_str(cleaned);
+        if append_extension {
+            candidate_buf.push_str(TEX_EXTENSION);
+        }
+        files
+            .get_key_value(candidate_buf.as_str())
+            .map(|(key, _)| key.as_str())
+    };
+
+    if !current_dir.is_empty() {
+        if !has_tex_extension && let Some(found) = lookup(current_dir, true) {
+            return Some(found);
+        }
+        if let Some(found) = lookup(current_dir, false) {
+            return Some(found);
+        }
+    }
+    if !has_tex_extension && let Some(found) = lookup("", true) {
+        return Some(found);
+    }
+    files.get_key_value(cleaned).map(|(key, _)| key.as_str())
 }
 
 fn extract_command_argument<'a>(source: &'a str, command_name: &str) -> Option<&'a str> {
@@ -1314,5 +1353,44 @@ mod tests {
         );
         let extracted = extract_arxiv_source_archive(tex.as_bytes()).unwrap();
         assert!(extracted.markdown.contains("DeepLeaf"));
+    }
+
+    #[test]
+    fn blocks_repeated_comment_only_tex_scanned_bytes_bomb() {
+        let mut files = BTreeMap::new();
+        files.insert("main.tex".to_owned(), "\\input{comments}\n".repeat(60));
+        files.insert(
+            "comments.tex".to_owned(),
+            format!("%{}\n", "a".repeat(512 * 1024)),
+        );
+        let error = flatten_and_convert_tex(&files, "main.tex").unwrap_err();
+        assert!(matches!(error, AdfontesError::SafetyBlock { .. }));
+    }
+
+    #[test]
+    fn blocks_repeated_unresolved_huge_include_targets() {
+        let huge_target = "a".repeat(512 * 1024);
+        let mut bomb = BTreeMap::new();
+        bomb.insert("main.tex".to_owned(), "\\input{unres}\n".repeat(60));
+        bomb.insert(
+            "unres.tex".to_owned(),
+            format!("\\input{{{huge_target}}}\n"),
+        );
+        let error = flatten_and_convert_tex(&bomb, "main.tex").unwrap_err();
+        assert!(matches!(error, AdfontesError::SafetyBlock { .. }));
+    }
+
+    #[test]
+    fn skips_single_oversized_unresolved_include_target_cleanly() {
+        let huge_target = "a".repeat(512 * 1024);
+        let mut single = BTreeMap::new();
+        single.insert(
+            "main.tex".to_owned(),
+            format!(
+                "\\documentclass{{article}}\\begin{{document}}\\input{{{huge_target}}}VisibleTail\\end{{document}}"
+            ),
+        );
+        let extracted = flatten_and_convert_tex(&single, "main.tex").unwrap();
+        assert!(extracted.markdown.contains("VisibleTail"));
     }
 }

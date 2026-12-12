@@ -10,8 +10,9 @@ use std::fmt::Write as _;
 use roxmltree::{Document, Node, ParsingOptions};
 
 use super::title::{
-    ExtractedText, normalize_markdown_spacing, push_fenced_code_block, push_inline_code,
-    push_markdown_blockquote, push_markdown_heading, render_gfm_table, sanitize_inline_text,
+    ExtractedText, MAX_GFM_TABLE_COLUMNS, normalize_markdown_spacing, push_fenced_code_block,
+    push_inline_code, push_markdown_blockquote, push_markdown_heading, render_gfm_table,
+    sanitize_inline_text,
 };
 use crate::model::AdfontesError;
 
@@ -943,6 +944,7 @@ fn render_xml_table(table: Node<'_, '_>) -> String {
             let cells: Vec<String> = current
                 .children()
                 .filter(|cell| cell.has_tag_name("th") || cell.has_tag_name("td"))
+                .take(MAX_GFM_TABLE_COLUMNS)
                 .map(|cell| collect_inline_xml_text(cell).replace('|', "\\|"))
                 .collect();
             if !cells.is_empty() {
@@ -1484,5 +1486,26 @@ mod tests {
     fn reject_unsafe_xml_dtd_scans_multibyte_utf8_and_trailing_angle_bracket() {
         let clean = "\u{FEFF}<?xml version=\"1.0\"?><!-- αβγ --><doc>café &amp; naïve <";
         assert!(reject_unsafe_xml_dtd(clean).is_ok());
+    }
+
+    #[test]
+    fn bounds_ragged_jats_table_without_quadratic_expansion() {
+        let wide_header = "<th>H</th>".repeat(1_000);
+        let narrow_rows = "<tr><td>v</td></tr>".repeat(4_000);
+        let jats = format!(
+            "<article><body><table-wrap><table><tr>{wide_header}</tr>{narrow_rows}</table></table-wrap></body></article>"
+        );
+        let JatsExtraction::FullText { markdown, .. } = extract_jats_xml(&jats).unwrap() else {
+            panic!("expected FullText extraction");
+        };
+        assert!(markdown.len() < 40_000);
+        assert!(markdown.contains("| v |"));
+        assert_eq!(
+            markdown
+                .lines()
+                .find(|line| line.starts_with("| --- |"))
+                .map_or(0, |line| line.matches(" --- |").count()),
+            MAX_GFM_TABLE_COLUMNS
+        );
     }
 }

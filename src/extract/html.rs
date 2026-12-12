@@ -8,14 +8,13 @@
 
 use std::fmt::Write as _;
 
-use cssparser::{Delimiter, ParseError, Parser as CssParser, Token, parse_important};
-use cssparser_color::Color as CssColor;
 use scraper::node::{Element, Node};
 use scraper::{ElementRef, Html};
 
+use super::css::is_hidden_inline_style;
 use super::title::{
-    ExtractedText, normalize_markdown_spacing, push_fenced_code_block, push_inline_code,
-    push_markdown_blockquote, render_gfm_table, sanitize_inline_text,
+    ExtractedText, MAX_GFM_TABLE_COLUMNS, normalize_markdown_spacing, push_fenced_code_block,
+    push_inline_code, push_markdown_blockquote, render_gfm_table, sanitize_inline_text,
 };
 
 const TAG_BR: &str = "br";
@@ -34,75 +33,15 @@ const ATTR_CLASS: &str = "class";
 const ATTR_BLOCK: &str = "block";
 const ATTR_DISPLAY: &str = "display";
 const ATTR_TYPE: &str = "type";
-const CSS_PROP_DISPLAY: &str = "display";
-const CSS_PROP_CLIP: &str = "clip";
 const VALUE_TRUE: &str = "true";
 const ATTR_HIDDEN: &str = "hidden";
-const KW_AUTO: &str = "auto";
-const KW_CLIP: &str = "clip";
-const KW_HIDDEN: &str = "hidden";
-const KW_NONE: &str = "none";
-const CSS_RECT_ARG_COUNT: usize = 4;
-const CSS_INSET_MAX_ARGS: usize = 4;
-const CSS_SCALE3D_ARG_COUNT: usize = 3;
-const CSS_GLOBAL_KEYWORDS: &[&str] = &["initial", "inherit", "unset", "revert", "revert-layer"];
-const FONT_SIZE_KEYWORDS: &[&str] = &[
-    "xx-small",
-    "x-small",
-    "small",
-    "medium",
-    "large",
-    "x-large",
-    "xx-large",
-    "xxx-large",
-    "smaller",
-    "larger",
-    "math",
-];
-const BOX_DIMENSION_KEYWORDS: &[&str] = &[
-    "auto",
-    "none",
-    "min-content",
-    "max-content",
-    "fit-content",
-    "stretch",
-];
-const GEOMETRY_BOX_KEYWORDS: &[&str] = &[
-    "border-box",
-    "padding-box",
-    "content-box",
-    "margin-box",
-    "fill-box",
-    "stroke-box",
-    "view-box",
-];
-const TRANSFORM_OTHER_FUNCTIONS: &[&str] = &[
-    "matrix",
-    "matrix3d",
-    "translate",
-    "translatex",
-    "translatey",
-    "translatez",
-    "translate3d",
-    "rotate",
-    "rotatex",
-    "rotatey",
-    "rotatez",
-    "rotate3d",
-    "skew",
-    "skewx",
-    "skewy",
-    "perspective",
-];
-const CLIP_OTHER_SHAPE_FUNCTIONS: &[&str] = &[
-    "circle", "ellipse", "polygon", "path", "xywh", "rect", "shape",
-];
 const CLASS_KATEX_DISPLAY: &str = "katex-display";
 const MAX_SCORE_CHARS: usize = 50_000;
 const MIN_BODY_FALLBACK_CHARS: usize = 200;
 const ARTICLE_COVERAGE_DENOMINATOR: usize = 5;
 const ARTICLE_COVERAGE_NUMERATOR: usize = 2;
 const MAX_BLOCKQUOTE_DEPTH: usize = 8;
+const MAX_LIST_INDENT_DEPTH: usize = 8;
 
 const SKIPPED_HTML_TAGS: &[&str] = &[
     "head", "style", "noscript", "svg", "canvas", "template", "iframe", "nav", "footer", "aside",
@@ -362,23 +301,29 @@ impl HtmlRenderState {
 
     fn enter_list_item(&mut self) -> CloseAction {
         self.ensure_newline();
-        let indent_level = self.list_stack.len().saturating_sub(1);
-        let prefix = if let Some(list_context) = self.list_stack.last_mut() {
+        let indent_level = self
+            .list_stack
+            .len()
+            .saturating_sub(1)
+            .min(MAX_LIST_INDENT_DEPTH);
+        let ordered_index = self.list_stack.last_mut().and_then(|list_context| {
             if list_context.ordered {
-                let idx = list_context.next_index;
-                list_context.next_index += 1;
-                format!("{idx}. ")
+                let item_index = list_context.next_index;
+                list_context.next_index = list_context.next_index.saturating_add(1);
+                Some(item_index)
             } else {
-                "- ".to_owned()
+                None
             }
-        } else {
-            "- ".to_owned()
-        };
+        });
         let out = self.current_output();
         for _ in 0..indent_level {
             out.push_str("  ");
         }
-        out.push_str(&prefix);
+        if let Some(item_index) = ordered_index {
+            let _ = write!(out, "{item_index}. ");
+        } else {
+            out.push_str("- ");
+        }
         CloseAction::Newline
     }
 
@@ -781,16 +726,27 @@ fn extract_html_title(document: &Html) -> Option<String> {
         return Some(h1_title);
     }
 
-    for node in root.descendants() {
-        let Some(elem) = ElementRef::wrap(node) else {
+    find_first_html_title_tag(root)
+}
+
+fn find_first_html_title_tag(root: ElementRef<'_>) -> Option<String> {
+    let mut stack = vec![root];
+    while let Some(elem) = stack.pop() {
+        let tag = elem.value().name();
+        if tag == "svg" {
             continue;
-        };
-        if elem.value().name() == TAG_TITLE {
+        }
+        if tag == TAG_TITLE {
             let cleaned = sanitize_inline_text(&collect_element_raw_text(elem));
             if !cleaned.is_empty() {
                 return Some(cleaned);
             }
+            continue;
         }
+        let mut children: Vec<ElementRef<'_>> =
+            elem.children().filter_map(ElementRef::wrap).collect();
+        children.reverse();
+        stack.extend(children);
     }
     None
 }
@@ -818,36 +774,32 @@ fn find_first_visible_h1(root: ElementRef<'_>) -> Option<String> {
 }
 
 fn find_math_alttext(elem: ElementRef<'_>) -> Option<String> {
-    for descendant in elem.descendants() {
-        let Some(child) = ElementRef::wrap(descendant) else {
-            continue;
-        };
+    find_in_visible_descendants(elem, |child| {
         if child.value().name() == TAG_MATH
             && let Some(alt) = child.value().attr(ATTR_ALTTEXT)
         {
             let cleaned = sanitize_inline_text(alt);
             if !cleaned.is_empty() {
-                return Some(cleaned);
+                return DescendantMatch::Found(cleaned);
             }
         }
-    }
-    None
+        DescendantMatch::Descend
+    })
 }
 
 fn find_assistive_mathml_text(elem: ElementRef<'_>) -> Option<String> {
-    for descendant in elem.descendants() {
-        let Some(child) = ElementRef::wrap(descendant) else {
-            continue;
-        };
+    find_in_visible_descendants(elem, |child| {
         let name = child.value().name();
-        if name == "mjx-assistive-mml" || name == TAG_MATH {
-            let cleaned = sanitize_inline_text(&collect_visible_raw_text(child));
-            if !cleaned.is_empty() {
-                return Some(cleaned);
-            }
+        if name != "mjx-assistive-mml" && name != TAG_MATH {
+            return DescendantMatch::Descend;
         }
-    }
-    None
+        let cleaned = sanitize_inline_text(&collect_visible_raw_text(child));
+        if cleaned.is_empty() {
+            DescendantMatch::SkipSubtree
+        } else {
+            DescendantMatch::Found(cleaned)
+        }
+    })
 }
 
 fn collect_visible_math_formulas(root: ElementRef<'_>, formulas: &mut Vec<String>) {
@@ -877,24 +829,53 @@ fn collect_visible_math_formulas(root: ElementRef<'_>, formulas: &mut Vec<String
 }
 
 fn find_tex_annotation(elem: ElementRef<'_>) -> Option<String> {
-    for descendant in elem.descendants() {
-        let Some(child) = ElementRef::wrap(descendant) else {
-            continue;
-        };
+    find_in_visible_descendants(elem, |child| {
         if child.value().name() != "annotation" {
-            continue;
+            return DescendantMatch::Descend;
         }
         let encoding = child
             .value()
             .attr("encoding")
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if encoding.contains("tex") {
-            let tex = sanitize_inline_text(&collect_element_raw_text(child));
-            if !tex.is_empty() {
-                return Some(tex);
-            }
+        if !encoding.contains("tex") {
+            return DescendantMatch::Descend;
         }
+        let tex = sanitize_inline_text(&collect_visible_raw_text(child));
+        if tex.is_empty() {
+            DescendantMatch::SkipSubtree
+        } else {
+            DescendantMatch::Found(tex)
+        }
+    })
+}
+
+enum DescendantMatch<T> {
+    Found(T),
+    SkipSubtree,
+    Descend,
+}
+
+fn find_in_visible_descendants<'a, T>(
+    root: ElementRef<'a>,
+    mut predicate: impl FnMut(ElementRef<'a>) -> DescendantMatch<T>,
+) -> Option<T> {
+    let mut stack: Vec<ElementRef<'a>> = root.children().filter_map(ElementRef::wrap).collect();
+    stack.reverse();
+    while let Some(elem) = stack.pop() {
+        let tag = elem.value().name();
+        if tag == TAG_SCRIPT || should_skip_element(tag, elem.value()) {
+            continue;
+        }
+        match predicate(elem) {
+            DescendantMatch::Found(found) => return Some(found),
+            DescendantMatch::SkipSubtree => continue,
+            DescendantMatch::Descend => {}
+        }
+        let mut children: Vec<ElementRef<'a>> =
+            elem.children().filter_map(ElementRef::wrap).collect();
+        children.reverse();
+        stack.extend(children);
     }
     None
 }
@@ -931,6 +912,7 @@ fn render_html_gfm_table(table: ElementRef<'_>) -> String {
                 let name = cell.value().name();
                 (name == TAG_TH || name == TAG_TD) && !should_skip_element(name, cell.value())
             })
+            .take(MAX_GFM_TABLE_COLUMNS)
             .map(|cell| render_table_cell_text(cell).replace('|', "\\|"))
             .collect();
         if !cells.is_empty() {
@@ -1067,449 +1049,6 @@ fn parse_html_heading_level(tag: &str) -> Option<usize> {
         return None;
     };
     Some(usize::from(*level - b'0'))
-}
-
-const BIT_DISPLAY: u16 = 1 << 0;
-const BIT_VISIBILITY: u16 = 1 << 1;
-const BIT_CONTENT_VISIBILITY: u16 = 1 << 2;
-const BIT_OPACITY: u16 = 1 << 3;
-const BIT_FONT_SIZE: u16 = 1 << 4;
-const BIT_COLOR: u16 = 1 << 5;
-const BIT_TRANSFORM: u16 = 1 << 6;
-const BIT_CLIP_PATH: u16 = 1 << 7;
-const BIT_POSITION: u16 = 1 << 8;
-const BIT_CLIP: u16 = 1 << 9;
-const BIT_WIDTH: u16 = 1 << 10;
-const BIT_MAX_WIDTH: u16 = 1 << 11;
-const BIT_HEIGHT: u16 = 1 << 12;
-const BIT_MAX_HEIGHT: u16 = 1 << 13;
-const BIT_OVERFLOW_X: u16 = 1 << 14;
-const BIT_OVERFLOW_Y: u16 = 1 << 15;
-const DIRECT_HIDE_BITS: u16 = BIT_DISPLAY
-    | BIT_VISIBILITY
-    | BIT_CONTENT_VISIBILITY
-    | BIT_OPACITY
-    | BIT_FONT_SIZE
-    | BIT_COLOR
-    | BIT_TRANSFORM
-    | BIT_CLIP_PATH;
-
-fn is_hidden_inline_style(style: &str) -> bool {
-    let mut input = CssParser::new(style);
-    let mut cascade = InlineStyleCascade::default();
-    while !input.is_exhausted() {
-        let _ =
-            input.parse_until_after(Delimiter::Semicolon, |decl| cascade.parse_declaration(decl));
-    }
-    cascade.is_hidden()
-}
-
-#[derive(Default)]
-struct InlineStyleCascade {
-    hidden: u16,
-    important: u16,
-}
-
-impl InlineStyleCascade {
-    fn parse_declaration(&mut self, decl: &mut CssParser<'_>) -> Result<(), ParseError<()>> {
-        let name = decl.expect_ident()?.to_ascii_lowercase();
-        decl.expect_colon()?;
-        let update = decl.parse_until_before(Delimiter::Bang, |value| {
-            let update = parse_css_update(&name, value)?;
-            value.expect_exhausted()?;
-            Ok(update)
-        })?;
-        let important = if decl.is_exhausted() {
-            false
-        } else {
-            parse_important(decl)?;
-            decl.expect_exhausted()?;
-            true
-        };
-        match update {
-            CssUpdate::Single { bit, hidden } => self.set(bit, hidden, important),
-            CssUpdate::Overflow { x_hidden, y_hidden } => {
-                self.set(BIT_OVERFLOW_X, x_hidden, important);
-                self.set(BIT_OVERFLOW_Y, y_hidden, important);
-            }
-        }
-        Ok(())
-    }
-
-    const fn set(&mut self, bit: u16, is_hidden: bool, is_important: bool) {
-        if is_important || (self.important & bit) == 0 {
-            if is_hidden {
-                self.hidden |= bit;
-            } else {
-                self.hidden &= !bit;
-            }
-            if is_important {
-                self.important |= bit;
-            }
-        }
-    }
-
-    const fn is_hidden(&self) -> bool {
-        let clipped = (self.hidden & (BIT_CLIP | BIT_POSITION)) == (BIT_CLIP | BIT_POSITION);
-        let zero_box = (self.hidden & (BIT_WIDTH | BIT_MAX_WIDTH)) != 0
-            && (self.hidden & (BIT_HEIGHT | BIT_MAX_HEIGHT)) != 0
-            && (self.hidden & (BIT_OVERFLOW_X | BIT_OVERFLOW_Y)) != 0;
-        (self.hidden & DIRECT_HIDE_BITS) != 0 || clipped || zero_box
-    }
-}
-
-enum CssUpdate {
-    Single { bit: u16, hidden: bool },
-    Overflow { x_hidden: bool, y_hidden: bool },
-}
-
-fn parse_css_update(
-    property_name: &str,
-    input: &mut CssParser<'_>,
-) -> Result<CssUpdate, ParseError<()>> {
-    let (bit, hidden) = match property_name {
-        CSS_PROP_DISPLAY => (
-            BIT_DISPLAY,
-            input.expect_ident()?.eq_ignore_ascii_case(KW_NONE),
-        ),
-        "visibility" => {
-            let ident = input.expect_ident()?;
-            (
-                BIT_VISIBILITY,
-                ident.eq_ignore_ascii_case(KW_HIDDEN) || ident.eq_ignore_ascii_case("collapse"),
-            )
-        }
-        "content-visibility" => (
-            BIT_CONTENT_VISIBILITY,
-            input.expect_ident()?.eq_ignore_ascii_case(KW_HIDDEN),
-        ),
-        "opacity" => (
-            BIT_OPACITY,
-            match input.next()? {
-                Token::Number { value, .. }
-                | Token::Percentage {
-                    unit_value: value, ..
-                } => value.is_finite() && *value <= 0.0,
-                _ => return Err(ParseError::unexpected_token()),
-            },
-        ),
-        "font-size" => (
-            BIT_FONT_SIZE,
-            parse_box_dimension(input, FONT_SIZE_KEYWORDS)?,
-        ),
-        "width" => (
-            BIT_WIDTH,
-            parse_box_dimension(input, BOX_DIMENSION_KEYWORDS)?,
-        ),
-        "max-width" => (
-            BIT_MAX_WIDTH,
-            parse_box_dimension(input, BOX_DIMENSION_KEYWORDS)?,
-        ),
-        "height" => (
-            BIT_HEIGHT,
-            parse_box_dimension(input, BOX_DIMENSION_KEYWORDS)?,
-        ),
-        "max-height" => (
-            BIT_MAX_HEIGHT,
-            parse_box_dimension(input, BOX_DIMENSION_KEYWORDS)?,
-        ),
-        "color" => (BIT_COLOR, is_transparent_css_color(input)?),
-        "transform" => (BIT_TRANSFORM, parse_transform_hidden(input)?),
-        "clip-path" => (BIT_CLIP_PATH, parse_hidden_clip_path(input)?),
-        "position" => (BIT_POSITION, parse_position_hidden(input)?),
-        CSS_PROP_CLIP => (BIT_CLIP, parse_zero_clip_rect(input)?),
-        "overflow" => {
-            let first = parse_overflow_keyword(input)?;
-            let second = if input.is_exhausted() {
-                first
-            } else {
-                parse_overflow_keyword(input)?
-            };
-            return Ok(CssUpdate::Overflow {
-                x_hidden: first,
-                y_hidden: second,
-            });
-        }
-        "overflow-x" => (BIT_OVERFLOW_X, parse_overflow_keyword(input)?),
-        "overflow-y" => (BIT_OVERFLOW_Y, parse_overflow_keyword(input)?),
-        _ => return Err(ParseError::unexpected_token()),
-    };
-    Ok(CssUpdate::Single { bit, hidden })
-}
-
-fn parse_box_dimension(
-    input: &mut CssParser<'_>,
-    allowed_keywords: &[&str],
-) -> Result<bool, ParseError<()>> {
-    match input.next()? {
-        Token::Ident(ident)
-            if CSS_GLOBAL_KEYWORDS
-                .iter()
-                .chain(allowed_keywords.iter())
-                .any(|keyword| ident.eq_ignore_ascii_case(keyword)) =>
-        {
-            Ok(false)
-        }
-        Token::Number { value, .. } if *value == 0.0 => Ok(true),
-        Token::Dimension { value, .. } if value.is_finite() && *value >= 0.0 => Ok(*value == 0.0),
-        Token::Percentage { unit_value, .. } if unit_value.is_finite() && *unit_value >= 0.0 => {
-            Ok(*unit_value == 0.0)
-        }
-        _ => Err(ParseError::unexpected_token()),
-    }
-}
-
-fn is_transparent_css_color(input: &mut CssParser<'_>) -> Result<bool, ParseError<()>> {
-    let alpha = match CssColor::parse(input)? {
-        CssColor::CurrentColor => return Ok(false),
-        CssColor::Rgba(color) => color.alpha,
-        CssColor::Hsl(color) => color.alpha.unwrap_or(0.0),
-        CssColor::Hwb(color) => color.alpha.unwrap_or(0.0),
-        CssColor::Lab(color) => color.alpha.unwrap_or(0.0),
-        CssColor::Lch(color) => color.alpha.unwrap_or(0.0),
-        CssColor::Oklab(color) => color.alpha.unwrap_or(0.0),
-        CssColor::Oklch(color) => color.alpha.unwrap_or(0.0),
-        CssColor::ColorFunction(color) => color.alpha.unwrap_or(0.0),
-    };
-    Ok(alpha <= 0.0)
-}
-
-fn parse_transform_hidden(input: &mut CssParser<'_>) -> Result<bool, ParseError<()>> {
-    let mut saw_none = false;
-    let mut func_count = 0usize;
-    let mut zero_scale = false;
-    while !input.is_exhausted() {
-        match input.next()? {
-            Token::Ident(ident)
-                if ident.eq_ignore_ascii_case(KW_NONE) && !saw_none && func_count == 0 =>
-            {
-                saw_none = true;
-            }
-            Token::Function(name) if !saw_none => {
-                func_count += 1;
-                if name.eq_ignore_ascii_case("scale") {
-                    zero_scale |=
-                        input.parse_nested_block(|nested| parse_scale_args(nested, 1, 2))?;
-                } else if name.eq_ignore_ascii_case("scalex") || name.eq_ignore_ascii_case("scaley")
-                {
-                    zero_scale |=
-                        input.parse_nested_block(|nested| parse_scale_args(nested, 1, 1))?;
-                } else if name.eq_ignore_ascii_case("scale3d") {
-                    zero_scale |= input.parse_nested_block(|nested| {
-                        parse_scale_args(nested, CSS_SCALE3D_ARG_COUNT, CSS_SCALE3D_ARG_COUNT)
-                    })?;
-                } else if TRANSFORM_OTHER_FUNCTIONS
-                    .iter()
-                    .any(|func| name.eq_ignore_ascii_case(func))
-                {
-                    input.parse_nested_block(consume_non_empty_valid_tokens)?;
-                } else {
-                    return Err(ParseError::unexpected_token());
-                }
-            }
-            _ => return Err(ParseError::unexpected_token()),
-        }
-    }
-    if saw_none || func_count > 0 {
-        Ok(zero_scale)
-    } else {
-        Err(ParseError::unexpected_token())
-    }
-}
-
-fn parse_scale_args(
-    nested: &mut CssParser<'_>,
-    min_args: usize,
-    max_args: usize,
-) -> Result<bool, ParseError<()>> {
-    let mut count = 0usize;
-    let mut zero_xy = false;
-    loop {
-        if count > 0 {
-            if nested.is_exhausted() {
-                break;
-            }
-            nested.expect_comma()?;
-        }
-        if count >= max_args {
-            return Err(ParseError::unexpected_token());
-        }
-        let value = match nested.next()? {
-            Token::Number { value, .. }
-            | Token::Percentage {
-                unit_value: value, ..
-            } if value.is_finite() => *value,
-            _ => return Err(ParseError::unexpected_token()),
-        };
-        if count < 2 && value == 0.0 {
-            zero_xy = true;
-        }
-        count += 1;
-        if nested.is_exhausted() {
-            break;
-        }
-    }
-    if count < min_args {
-        return Err(ParseError::unexpected_token());
-    }
-    Ok(zero_xy)
-}
-
-fn parse_hidden_clip_path(input: &mut CssParser<'_>) -> Result<bool, ParseError<()>> {
-    let hidden = match input.next()? {
-        Token::Ident(ident)
-            if CSS_GLOBAL_KEYWORDS
-                .iter()
-                .chain(GEOMETRY_BOX_KEYWORDS.iter())
-                .copied()
-                .chain(std::iter::once(KW_NONE))
-                .any(|keyword| ident.eq_ignore_ascii_case(keyword)) =>
-        {
-            return Ok(false);
-        }
-        Token::Function(name) if name.eq_ignore_ascii_case("inset") => {
-            input.parse_nested_block(parse_inset_collapsed)?
-        }
-        Token::Function(name)
-            if CLIP_OTHER_SHAPE_FUNCTIONS
-                .iter()
-                .any(|func| name.eq_ignore_ascii_case(func)) =>
-        {
-            input.parse_nested_block(consume_non_empty_valid_tokens)?;
-            false
-        }
-        _ => return Err(ParseError::unexpected_token()),
-    };
-    if !input.is_exhausted() {
-        let box_ident = input.expect_ident()?;
-        if !GEOMETRY_BOX_KEYWORDS
-            .iter()
-            .any(|keyword| box_ident.eq_ignore_ascii_case(keyword))
-        {
-            return Err(ParseError::unexpected_token());
-        }
-    }
-    Ok(hidden)
-}
-
-fn parse_inset_collapsed(nested: &mut CssParser<'_>) -> Result<bool, ParseError<()>> {
-    let mut edges: [Option<f32>; CSS_INSET_MAX_ARGS] = [None; CSS_INSET_MAX_ARGS];
-    let mut count = 0usize;
-    while let Ok(token) = nested.next() {
-        if let Token::Ident(ident) = token
-            && ident.eq_ignore_ascii_case("round")
-        {
-            consume_non_empty_valid_tokens(nested)?;
-            break;
-        }
-        if count >= CSS_INSET_MAX_ARGS {
-            return Err(ParseError::unexpected_token());
-        }
-        edges[count] = match token {
-            Token::Percentage { unit_value, .. } if unit_value.is_finite() => Some(*unit_value),
-            Token::Number { value, .. } if *value == 0.0 => Some(0.0),
-            Token::Dimension { value, .. } if value.is_finite() => (*value == 0.0).then_some(0.0),
-            Token::Function(_) => None,
-            _ => return Err(ParseError::unexpected_token()),
-        };
-        count += 1;
-    }
-
-    let (top, right, bottom, left) = match edges.get(..count) {
-        Some(&[all]) => (all, all, all, all),
-        Some(&[vertical, horizontal]) => (vertical, horizontal, vertical, horizontal),
-        Some(&[top, horizontal, bottom]) => (top, horizontal, bottom, horizontal),
-        Some(&[top, right, bottom, left]) => (top, right, bottom, left),
-        _ => return Err(ParseError::unexpected_token()),
-    };
-    let collapses = |first: Option<f32>, second: Option<f32>| {
-        first.is_some_and(|first_offset| {
-            second.is_some_and(|second_offset| (first_offset + second_offset) >= 1.0)
-        })
-    };
-    Ok(collapses(top, bottom) || collapses(left, right))
-}
-
-fn parse_position_hidden(input: &mut CssParser<'_>) -> Result<bool, ParseError<()>> {
-    let ident = input.expect_ident()?;
-    if ident.eq_ignore_ascii_case("absolute") || ident.eq_ignore_ascii_case("fixed") {
-        Ok(true)
-    } else if ident.eq_ignore_ascii_case("static")
-        || ident.eq_ignore_ascii_case("relative")
-        || ident.eq_ignore_ascii_case("sticky")
-    {
-        Ok(false)
-    } else {
-        Err(ParseError::unexpected_token())
-    }
-}
-
-fn parse_zero_clip_rect(input: &mut CssParser<'_>) -> Result<bool, ParseError<()>> {
-    match input.next()? {
-        Token::Ident(ident) if ident.eq_ignore_ascii_case(KW_AUTO) => return Ok(false),
-        Token::Function(name) if name.eq_ignore_ascii_case("rect") => {}
-        _ => return Err(ParseError::unexpected_token()),
-    }
-    input.parse_nested_block(|nested| {
-        let mut collapsed = [false; CSS_RECT_ARG_COUNT];
-        let mut uses_commas = None;
-        for (index, slot) in collapsed.iter_mut().enumerate() {
-            if index > 0 {
-                let saw_comma = nested.try_parse(CssParser::expect_comma).is_ok();
-                match uses_commas {
-                    None => uses_commas = Some(saw_comma),
-                    Some(expected) if expected != saw_comma => {
-                        return Err(ParseError::unexpected_token());
-                    }
-                    Some(_) => {}
-                }
-            }
-            *slot = parse_clip_rect_arg(nested, index)?;
-        }
-        nested.expect_exhausted()?;
-        let [top, right, bottom, left] = collapsed;
-        Ok((top && bottom) || (right && left))
-    })
-}
-
-fn parse_clip_rect_arg(nested: &mut CssParser<'_>, index: usize) -> Result<bool, ParseError<()>> {
-    match nested.next()? {
-        Token::Ident(ident) if ident.eq_ignore_ascii_case(KW_AUTO) => {
-            Ok(index == 0 || index + 1 == CSS_RECT_ARG_COUNT)
-        }
-        Token::Number { value, .. } if *value == 0.0 => Ok(true),
-        Token::Dimension { value, .. } if value.is_finite() => Ok(*value == 0.0),
-        _ => Err(ParseError::unexpected_token()),
-    }
-}
-
-fn parse_overflow_keyword(input: &mut CssParser<'_>) -> Result<bool, ParseError<()>> {
-    let ident = input.expect_ident()?;
-    if ident.eq_ignore_ascii_case(KW_HIDDEN) || ident.eq_ignore_ascii_case(KW_CLIP) {
-        Ok(true)
-    } else if ident.eq_ignore_ascii_case("visible")
-        || ident.eq_ignore_ascii_case("scroll")
-        || ident.eq_ignore_ascii_case(KW_AUTO)
-    {
-        Ok(false)
-    } else {
-        Err(ParseError::unexpected_token())
-    }
-}
-
-fn consume_non_empty_valid_tokens(nested: &mut CssParser<'_>) -> Result<(), ParseError<()>> {
-    let mut saw_token = false;
-    while let Ok(token) = nested.next() {
-        if matches!(token, Token::BadUrl(_) | Token::BadString(_)) {
-            return Err(ParseError::unexpected_token());
-        }
-        saw_token = true;
-    }
-    if saw_token {
-        Ok(())
-    } else {
-        Err(ParseError::unexpected_token())
-    }
 }
 
 enum WalkStep<'a> {
@@ -1688,6 +1227,12 @@ mod tests {
     #[case("transform: scale(0)")]
     #[case("width: 0; height: 0; overflow: hidden")]
     #[case("width: 0; height: 0; overflow-x: hidden")]
+    #[case("height: 0; overflow: hidden")]
+    #[case("max-height: 0; overflow-y: clip")]
+    #[case("width: 0; overflow-x: hidden")]
+    #[case("width: 0; width: 100px; height: 0; overflow: hidden")]
+    #[case("height: 0; overflow: hidden; height: none")]
+    #[case("max-height: 0; overflow-y: clip; max-height: auto")]
     #[case(r"\64 isplay: none")]
     #[case("font-family: '/*'; bad: [closed] !bogus; display: none")]
     #[case(r"123bad: x; display: \6e one")]
@@ -1703,7 +1248,11 @@ mod tests {
     #[case("position: absolute; clip: rect(0, 0, auto, 0)")]
     #[case("position: absolute; clip: rect(0, 0, 0, 0); clip: rect(10%, 10%, 10%, 10%)")]
     #[case("clip-path: inset(50%) border-box")]
+    #[case("clip-path: border-box inset(50%)")]
     #[case("clip-path: inset(50%); clip-path: inset(10)")]
+    #[case("clip-path: circle(0)")]
+    #[case("clip-path: circle(0px at 50% 50%)")]
+    #[case("clip-path: border-box circle(0)")]
     #[case("font-size: 0; font-size: -10px")]
     #[case("font-size: 0; font-size: 'bogus'")]
     #[case("width: 0; height: 0; overflow: hidden; width: -1px")]
@@ -1747,30 +1296,6 @@ mod tests {
         assert!(extracted.markdown.contains("Visible"));
         assert!(extracted.markdown.contains("| OK |"));
         assert!(leaked.is_empty(), "leaked {leaked:?} for style {style}");
-    }
-
-    #[rstest]
-    #[case("color: rgb(255 0 0 / 50%)")]
-    #[case("color: #g000")]
-    #[case("opacity: 0.5 !important")]
-    #[case("transform: scale(1.2)")]
-    #[case("transform: scale(-1)")]
-    #[case("transform: scaleX(-1)")]
-    #[case("transform: scale3d(1, 1, 0)")]
-    #[case("font-size: -10px")]
-    #[case("width: -1px; height: -1px; overflow: hidden")]
-    #[case("clip-path: inset(0 round 100%)")]
-    #[case("clip: rect(0, 0, 0, 0)")]
-    #[case("clip: rect(-20px, 0, 0, -20px)")]
-    #[case("clip: rect(0, auto, auto, 0)")]
-    #[case("display: none; display: block")]
-    #[case("width: 0; width: 100px; height: 0; overflow: hidden")]
-    #[case("width: 0; height: 0; overflow: hidden; overflow: visible")]
-    #[case("display: none bogus")]
-    #[case("transform: scale(0) !important !important")]
-    #[case("overflow: hidden; overflow: visible bogus")]
-    fn preserves_visible_css_declarations(#[case] style: &str) {
-        assert!(!is_hidden_inline_style(style));
     }
 
     #[test]
@@ -1898,6 +1423,87 @@ mod tests {
         let extracted = extract_html_to_markdown(&html);
         assert!(extracted.markdown.contains("Quoted"));
         assert!(!extracted.markdown.contains("> > > > > > > > >"));
+    }
+
+    #[test]
+    fn caps_deeply_nested_html_lists_without_quadratic_growth() {
+        let open = "<ul>".repeat(2_000);
+        let items = "<li>Item</li>".repeat(2_000);
+        let close = "</ul>".repeat(2_000);
+        let html = format!("<article>{open}{items}{close}</article>");
+        let extracted = extract_html_to_markdown(&html);
+        let max_indent = extracted
+            .markdown
+            .lines()
+            .map(|line| line.bytes().take_while(|&byte| byte == b' ').count())
+            .max()
+            .unwrap_or(0);
+        assert!(extracted.markdown.contains("- Item"));
+        assert_eq!(max_indent, MAX_LIST_INDENT_DEPTH * 2);
+        assert!(extracted.markdown.len() < 80_000);
+    }
+
+    #[test]
+    fn bounds_ragged_html_table_without_quadratic_expansion() {
+        let wide_header = "<th>H</th>".repeat(1_000);
+        let narrow_rows = "<tr><td>v</td></tr>".repeat(4_000);
+        let html = format!("<article><table><tr>{wide_header}</tr>{narrow_rows}</table></article>");
+        let extracted = extract_html_to_markdown(&html);
+        assert!(extracted.markdown.len() < 40_000);
+        assert!(extracted.markdown.contains("| v |"));
+        assert_eq!(
+            extracted
+                .markdown
+                .lines()
+                .find(|line| line.starts_with("| --- |"))
+                .map_or(0, |line| line.matches(" --- |").count()),
+            MAX_GFM_TABLE_COLUMNS
+        );
+    }
+
+    #[test]
+    fn strips_hidden_math_annotations_alttext_and_assistive_mml() {
+        let html = indoc! {r#"
+            <article>
+              <span class="katex">
+                <span style="display:none"><math><annotation encoding="application/x-tex">INJECT_KATEX</annotation></math></span>
+                <span class="katex-mathml"><math><annotation style="display:none" encoding="application/x-tex">INJECT_ATTR</annotation><annotation encoding="application/x-tex">a + <mtext style="display:none">INJECT_INNER</mtext>b</annotation></math></span>
+              </span>
+              <mjx-container>
+                <div style="display:none"><math alttext="INJECT_ALT">hidden</math></div>
+                <math alttext="c + d">visible</math>
+              </mjx-container>
+              <mjx-container>
+                <div style="height:0;overflow:hidden"><mjx-assistive-mml>INJECT_MML</mjx-assistive-mml></div>
+                <mjx-assistive-mml>e + f</mjx-assistive-mml>
+              </mjx-container>
+            </article>
+        "#};
+        let extracted = extract_html_to_markdown(html);
+        assert!(extracted.markdown.contains("$a + b$"));
+        assert!(extracted.markdown.contains("$c + d$"));
+        assert!(extracted.markdown.contains("$e + f$"));
+        assert!(!extracted.markdown.contains("INJECT_"));
+    }
+
+    #[test]
+    fn bounds_nested_empty_mathml_and_svg_titles_in_linear_time() {
+        let nested_mml = format!(
+            "<mjx-container>{}   {}</mjx-container>",
+            "<mjx-assistive-mml>".repeat(1_500),
+            "</mjx-assistive-mml>".repeat(1_500)
+        );
+        let nested_svg_titles = format!(
+            "{}   {}",
+            "<svg><title>".repeat(1_500),
+            "</title></svg>".repeat(1_500)
+        );
+        let html = format!(
+            "<html><body>{nested_svg_titles}<article>{nested_mml}<p>VisibleBody</p></article><title>Real Title</title></body></html>"
+        );
+        let extracted = extract_html_to_markdown(&html);
+        assert_eq!(extracted.title.as_deref(), Some("Real Title"));
+        assert!(extracted.markdown.contains("VisibleBody"));
     }
 
     #[test]
