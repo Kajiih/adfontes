@@ -113,7 +113,7 @@ define_architecture! {
     Pdf          => [Model] (owns_external: ["lopdf"]) (modules: {
         object => [],
         load   => [object],
-        cmap   => [object],
+        cmap   => [],
         font   => [cmap, object],
         text   => [font, object],
     }),

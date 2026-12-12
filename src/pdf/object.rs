@@ -14,9 +14,6 @@ pub(super) const MAX_PARENT_TREE_DEPTH: usize = 64;
 /// Standard ISO 32000-1 glyph-space units per em (`1000` units = `1 em`).
 pub(super) const GLYPH_UNITS_PER_EM: f64 = 1000.0;
 
-/// Numeric value of hexadecimal `'a'`/`'A'`.
-const HEX_ALPHA_OFFSET: u8 = 10;
-
 /// Cumulative whole-document decompression allowance shared across page content and font stream
 /// decoders.
 #[derive(Clone, Copy)]
@@ -123,29 +120,6 @@ pub(super) fn decode_stream_bounded(stream: &Stream, limit: usize) -> BoundedStr
         Err(_) => BoundedStreamDecode::DecodeError {
             bytes_charged: min_work,
         },
-    }
-}
-
-/// Returns `true` when `byte` is an ISO 32000-1 §7.2.2 PDF whitespace character.
-pub(super) const fn is_pdf_whitespace(byte: u8) -> bool {
-    matches!(byte, 0x00 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
-}
-
-/// Returns `true` when `byte` is an ISO 32000-1 §7.2.2 PDF delimiter character.
-pub(super) const fn is_pdf_delimiter(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-    )
-}
-
-/// Decodes a single ASCII hexadecimal digit byte to `0..=15`.
-pub(super) const fn decode_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + HEX_ALPHA_OFFSET),
-        b'A'..=b'F' => Some(byte - b'A' + HEX_ALPHA_OFFSET),
-        _ => None,
     }
 }
 

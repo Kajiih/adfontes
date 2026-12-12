@@ -2,12 +2,12 @@
 //!
 //! Replaces `lopdf`'s `ToUnicodeCMap` parser on untrusted PDFs so wide `bfrange` declarations stay
 //! compact intervals in `O(1)` memory without eagerly materializing a `reverse_map` `HashMap`,
-//! while bounding decoded character output per call.
+//! while streaming decoded glyphs to callers for width accounting and output budgeting.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
-use super::object::{decode_hex_nibble, is_pdf_delimiter, is_pdf_whitespace};
 use crate::model::AdfontesError;
 
 const MAX_CMAP_CODESPACE_RANGES: usize = 256;
@@ -17,13 +17,10 @@ const MAX_CMAP_CODE_HEX_DIGITS: usize = 8;
 const HEX_DIGITS_PER_OCTET: usize = 2;
 const HEX_DIGITS_PER_UTF16_UNIT: usize = 4;
 const BITS_PER_HEX_NIBBLE: u32 = 4;
-
-/// Streaming outcome returned by [`ForwardToUnicodeCMap::decode_bounded_with_codes`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct DecodeOutcome {
-    pub(super) input_bytes_consumed: usize,
-    pub(super) truncated: bool,
-}
+const HEX_ALPHA_OFFSET: u8 = 10;
+const KEY_END_CODESPACE_RANGE: &[u8] = b"endcodespacerange";
+const KEY_END_BFCHAR: &[u8] = b"endbfchar";
+const KEY_END_BFRANGE: &[u8] = b"endbfrange";
 
 /// Bounded forward-only `/ToUnicode` mapping table.
 #[derive(Debug)]
@@ -37,93 +34,75 @@ impl ForwardToUnicodeCMap {
     /// `bfrange` definitions or building a reverse map.
     ///
     /// Returns `Ok(None)` when the stream defines no `bfchar` or `bfrange` mappings, or
-    /// `Err(AdfontesError::SafetyBlock)` if codespace or target-string limits are exceeded.
+    /// `Err(AdfontesError::SafetyBlock)` if a target string exceeds [`MAX_CMAP_TARGET_UTF16_UNITS`].
     pub(super) fn parse(data: &[u8], page_number: u32) -> Result<Option<Self>, AdfontesError> {
-        let mut cursor = 0usize;
-        let mut state = CmapBuildState::new();
+        let mut lexer = CmapLexer::new(data);
+        let mut codespace_ranges = Vec::new();
+        let mut mappings: [BTreeMap<u32, RangeEntry>; MAX_CMAP_CODE_BYTES as usize] =
+            Default::default();
+        let mut has_mappings = false;
 
-        while let Some(token) =
-            next_cmap_token(data, &mut cursor, state.expects_target(), page_number)?
-        {
-            state.advance(token, page_number)?;
+        while let Some(token) = lexer.next_token() {
+            let RawToken::Word(word) = token else {
+                continue;
+            };
+            match word {
+                b"begincodespacerange" => {
+                    parse_codespace_section(&mut lexer, &mut codespace_ranges);
+                }
+                b"beginbfchar" => {
+                    has_mappings |= parse_bfchar_section(&mut lexer, &mut mappings, page_number)?;
+                }
+                b"beginbfrange" => {
+                    has_mappings |= parse_bfrange_section(&mut lexer, &mut mappings, page_number)?;
+                }
+                _ => {}
+            }
         }
-        Ok(state.into_cmap())
+
+        Ok(has_mappings.then_some(Self {
+            codespace_ranges,
+            mappings,
+        }))
     }
 
-    /// Decodes a PDF string operand into `out`, stopping cleanly once `out.len() > max_out_bytes`.
-    #[cfg(test)]
-    pub(super) fn decode_bounded(
-        &self,
-        bytes: &[u8],
-        out: &mut String,
-        max_out_bytes: usize,
-    ) -> DecodeOutcome {
-        self.decode_bounded_with_codes(bytes, out, max_out_bytes, |_, _, _, _| {})
-    }
-
-    /// Decodes a PDF string operand into `out` while invoking
-    /// `on_glyph(code, code_len, before_len, out)` after each segmented glyph is emitted so
-    /// callers can accumulate glyph advances and apply per-glyph spacing without splitting
-    /// multi-character ligatures.
-    pub(super) fn decode_bounded_with_codes<F>(
-        &self,
-        bytes: &[u8],
-        out: &mut String,
-        max_out_bytes: usize,
-        mut on_glyph: F,
-    ) -> DecodeOutcome
+    /// Streams segmented glyphs from `bytes` to `on_glyph(code, code_len, text)` until either
+    /// `bytes` is exhausted or `on_glyph` returns [`ControlFlow::Break`].
+    pub(super) fn decode_glyphs<F>(&self, bytes: &[u8], mut on_glyph: F)
     where
-        F: FnMut(u32, u8, usize, &mut String),
+        F: FnMut(u32, u8, &str) -> ControlFlow<()>,
     {
         let mut code_len: u8 = 0;
         let mut code: u32 = 0;
+        let mut glyph = String::new();
 
-        for (index, &byte) in bytes.iter().enumerate() {
+        for &byte in bytes {
             if code_len == MAX_CMAP_CODE_BYTES {
-                let before_len = out.len();
-                self.emit_or_replace(code, code_len, out);
-                on_glyph(code, code_len, before_len, out);
+                glyph.clear();
+                self.emit_or_replace(code, code_len, &mut glyph);
+                if on_glyph(code, code_len, &glyph).is_break() {
+                    return;
+                }
                 code = 0;
                 code_len = 0;
-                if out.len() > max_out_bytes {
-                    return DecodeOutcome {
-                        input_bytes_consumed: index,
-                        truncated: true,
-                    };
-                }
             }
 
             code_len += 1;
             code = (code << u8::BITS) | u32::from(byte);
-            let before_len = out.len();
-            if self.try_emit_matched_code(code, code_len, out) {
-                on_glyph(code, code_len, before_len, out);
+            glyph.clear();
+            if self.try_emit_matched_code(code, code_len, &mut glyph) {
+                if on_glyph(code, code_len, &glyph).is_break() {
+                    return;
+                }
                 code = 0;
                 code_len = 0;
-                if out.len() > max_out_bytes {
-                    return DecodeOutcome {
-                        input_bytes_consumed: index + 1,
-                        truncated: true,
-                    };
-                }
             }
         }
 
         if code_len > 0 {
-            let before_len = out.len();
-            self.emit_or_replace(code, code_len, out);
-            on_glyph(code, code_len, before_len, out);
-            if out.len() > max_out_bytes {
-                return DecodeOutcome {
-                    input_bytes_consumed: bytes.len(),
-                    truncated: true,
-                };
-            }
-        }
-
-        DecodeOutcome {
-            input_bytes_consumed: bytes.len(),
-            truncated: false,
+            glyph.clear();
+            self.emit_or_replace(code, code_len, &mut glyph);
+            let _ = on_glyph(code, code_len, &glyph);
         }
     }
 
@@ -164,253 +143,6 @@ impl ForwardToUnicodeCMap {
     }
 }
 
-struct CmapBuildState {
-    section: CmapSection,
-    codespace_ranges: Vec<CodespaceRange>,
-    mappings: [BTreeMap<u32, RangeEntry>; MAX_CMAP_CODE_BYTES as usize],
-    has_mappings: bool,
-}
-
-impl CmapBuildState {
-    fn new() -> Self {
-        Self {
-            section: CmapSection::Outside,
-            codespace_ranges: Vec::new(),
-            mappings: Default::default(),
-            has_mappings: false,
-        }
-    }
-
-    const fn expects_target(&self) -> bool {
-        matches!(
-            self.section,
-            CmapSection::BfChar(BfCharPhase::ExpectDst { .. })
-                | CmapSection::BfRange(
-                    BfRangePhase::ExpectDstOrArray { .. } | BfRangePhase::InArray { .. }
-                )
-        )
-    }
-
-    fn advance(&mut self, token: CmapToken<'_>, page_number: u32) -> Result<(), AdfontesError> {
-        if let CmapToken::Word(word) = token {
-            match word {
-                b"begincodespacerange" => {
-                    self.section = CmapSection::Codespace(CodespacePhase::ExpectLow);
-                }
-                b"beginbfchar" => self.section = CmapSection::BfChar(BfCharPhase::ExpectSrc),
-                b"beginbfrange" => self.section = CmapSection::BfRange(BfRangePhase::ExpectStart),
-                b"endcodespacerange" | b"endbfchar" | b"endbfrange" => {
-                    self.section = CmapSection::Outside;
-                }
-                _ => {}
-            }
-            return Ok(());
-        }
-
-        match (&mut self.section, token) {
-            (CmapSection::Codespace(CodespacePhase::ExpectLow), CmapToken::Hex(hex)) => {
-                self.section = CmapSection::Codespace(CodespacePhase::ExpectHigh { low: hex.code });
-            }
-            (CmapSection::Codespace(CodespacePhase::ExpectHigh { low }), CmapToken::Hex(hex)) => {
-                if let (Some(low_code), Some(high_code)) = (*low, hex.code) {
-                    self.push_codespace(low_code, high_code, page_number)?;
-                }
-                self.section = CmapSection::Codespace(CodespacePhase::ExpectLow);
-            }
-            (CmapSection::BfChar(BfCharPhase::ExpectSrc), CmapToken::Hex(hex)) => {
-                self.section = CmapSection::BfChar(BfCharPhase::ExpectDst { src: hex.code });
-            }
-            (CmapSection::BfChar(BfCharPhase::ExpectDst { src }), CmapToken::Hex(hex)) => {
-                if let (Some(src_code), Some(units)) = (*src, hex.target_units) {
-                    self.insert_range(
-                        CmapCodeRange {
-                            start: src_code.value,
-                            end: src_code.value,
-                            code_len: src_code.len,
-                        },
-                        BfTarget::Incrementing(units),
-                    );
-                }
-                self.section = CmapSection::BfChar(BfCharPhase::ExpectSrc);
-            }
-            (CmapSection::BfRange(_), other) => self.advance_bfrange(other),
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn advance_bfrange(&mut self, token: CmapToken<'_>) {
-        let CmapSection::BfRange(phase) = &mut self.section else {
-            return;
-        };
-        match (phase, token) {
-            (BfRangePhase::ExpectStart, CmapToken::Hex(hex)) => {
-                self.section = CmapSection::BfRange(BfRangePhase::ExpectEnd { start: hex.code });
-            }
-            (BfRangePhase::ExpectEnd { start }, CmapToken::Hex(hex)) => {
-                let bounds = match (*start, hex.code) {
-                    (Some(start_code), Some(end_code))
-                        if start_code.len == end_code.len && start_code.value <= end_code.value =>
-                    {
-                        Some(CmapCodeRange {
-                            start: start_code.value,
-                            end: end_code.value,
-                            code_len: start_code.len,
-                        })
-                    }
-                    _ => None,
-                };
-                self.section = CmapSection::BfRange(BfRangePhase::ExpectDstOrArray { bounds });
-            }
-            (BfRangePhase::ExpectDstOrArray { bounds }, CmapToken::Hex(hex)) => {
-                if let (Some(range), Some(units)) = (*bounds, hex.target_units) {
-                    self.insert_range(range, BfTarget::Incrementing(units));
-                }
-                self.section = CmapSection::BfRange(BfRangePhase::ExpectStart);
-            }
-            (BfRangePhase::ExpectDstOrArray { bounds }, CmapToken::ArrayOpen) => {
-                self.section = CmapSection::BfRange(BfRangePhase::InArray {
-                    bounds: *bounds,
-                    targets: Vec::new(),
-                    valid: bounds.is_some(),
-                });
-            }
-            (BfRangePhase::InArray { targets, valid, .. }, CmapToken::Hex(hex)) => {
-                if let Some(units) = hex.target_units {
-                    if *valid {
-                        targets.push(units);
-                    }
-                } else {
-                    *valid = false;
-                }
-            }
-            (
-                BfRangePhase::InArray {
-                    bounds,
-                    targets,
-                    valid,
-                },
-                CmapToken::ArrayClose,
-            ) => {
-                let mut collected = std::mem::take(targets);
-                if *valid
-                    && !collected.is_empty()
-                    && let Some(range) = *bounds
-                {
-                    let target = if collected.len() == 1 {
-                        // Match `lopdf` 0.47.0's convention of treating single-element `bfrange`
-                        // arrays (`[<0058>]`) as incrementing bases across the source range.
-                        BfTarget::Incrementing(collected.swap_remove(0))
-                    } else {
-                        BfTarget::Array(collected)
-                    };
-                    self.insert_range(range, target);
-                }
-                self.section = CmapSection::BfRange(BfRangePhase::ExpectStart);
-            }
-            _ => {}
-        }
-    }
-
-    fn push_codespace(
-        &mut self,
-        low: CmapCode,
-        high: CmapCode,
-        page_number: u32,
-    ) -> Result<(), AdfontesError> {
-        if low.len != high.len || low.value > high.value {
-            return Ok(());
-        }
-        if self.codespace_ranges.len() >= MAX_CMAP_CODESPACE_RANGES {
-            return Err(AdfontesError::SafetyBlock {
-                reason: format!(
-                    "PDF page {page_number} font ToUnicode CMap exceeded {MAX_CMAP_CODESPACE_RANGES} codespace ranges"
-                ),
-            });
-        }
-        self.codespace_ranges.push(CodespaceRange {
-            low: low.value,
-            high: high.value,
-            code_len: low.len,
-        });
-        Ok(())
-    }
-
-    fn insert_range(&mut self, range: CmapCodeRange, target: BfTarget) {
-        if let Some(slot) = usize::from(range.code_len).checked_sub(1)
-            && let Some(map) = self.mappings.get_mut(slot)
-        {
-            insert_range_interval(map, range.start, range.end, target);
-            self.has_mappings = true;
-        }
-    }
-
-    fn into_cmap(self) -> Option<ForwardToUnicodeCMap> {
-        self.has_mappings.then_some(ForwardToUnicodeCMap {
-            codespace_ranges: self.codespace_ranges,
-            mappings: self.mappings,
-        })
-    }
-}
-
-enum CmapSection {
-    Outside,
-    Codespace(CodespacePhase),
-    BfChar(BfCharPhase),
-    BfRange(BfRangePhase),
-}
-
-enum CodespacePhase {
-    ExpectLow,
-    ExpectHigh { low: Option<CmapCode> },
-}
-
-enum BfCharPhase {
-    ExpectSrc,
-    ExpectDst { src: Option<CmapCode> },
-}
-
-enum BfRangePhase {
-    ExpectStart,
-    ExpectEnd {
-        start: Option<CmapCode>,
-    },
-    ExpectDstOrArray {
-        bounds: Option<CmapCodeRange>,
-    },
-    InArray {
-        bounds: Option<CmapCodeRange>,
-        targets: Vec<Vec<u16>>,
-        valid: bool,
-    },
-}
-
-enum CmapToken<'a> {
-    Word(&'a [u8]),
-    ArrayOpen,
-    ArrayClose,
-    Hex(HexToken),
-    Other,
-}
-
-struct HexToken {
-    code: Option<CmapCode>,
-    target_units: Option<Vec<u16>>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CmapCode {
-    value: u32,
-    len: u8,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CmapCodeRange {
-    start: u32,
-    end: u32,
-    code_len: u8,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct CodespaceRange {
     low: u32,
@@ -431,47 +163,354 @@ enum BfTarget {
     Array(Vec<Vec<u16>>),
 }
 
-fn emit_entry(entry: &RangeEntry, code: u32, out: &mut String) {
-    match entry.target.as_ref() {
-        BfTarget::Incrementing(units) => {
-            let offset =
-                u16::try_from((code - entry.orig_start) & u32::from(u16::MAX)).unwrap_or(0);
-            emit_utf16_with_last_offset(units, offset, out);
-        }
-        BfTarget::Array(targets) => {
-            let target = usize::try_from(code - entry.orig_start)
-                .ok()
-                .and_then(|idx| targets.get(idx));
-            if let Some(units) = target {
-                emit_utf16_with_last_offset(units, 0, out);
+struct CmapLexer<'a> {
+    data: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> CmapLexer<'a> {
+    const fn new(data: &'a [u8]) -> Self {
+        Self { data, cursor: 0 }
+    }
+
+    fn next_token(&mut self) -> Option<RawToken<'a>> {
+        self.skip_whitespace_and_comments();
+        let &byte = self.data.get(self.cursor)?;
+        let token = match byte {
+            b'[' => {
+                self.cursor += 1;
+                RawToken::ArrayOpen
+            }
+            b']' => {
+                self.cursor += 1;
+                RawToken::ArrayClose
+            }
+            b'(' => {
+                self.skip_literal_string();
+                RawToken::Other
+            }
+            b'<' => {
+                self.cursor += 1;
+                if self.data.get(self.cursor) == Some(&b'<') {
+                    self.cursor += 1;
+                    RawToken::Other
+                } else {
+                    RawToken::Hex(self.scan_hex_slice())
+                }
+            }
+            b'>' => {
+                self.cursor += 1;
+                if self.data.get(self.cursor) == Some(&b'>') {
+                    self.cursor += 1;
+                }
+                RawToken::Other
+            }
+            other if is_pdf_delimiter(other) => {
+                self.cursor += 1;
+                RawToken::Other
+            }
+            _ => {
+                let start = self.cursor;
+                while let Some(&next) = self.data.get(self.cursor) {
+                    if is_pdf_whitespace(next) || is_pdf_delimiter(next) {
+                        break;
+                    }
+                    self.cursor += 1;
+                }
+                RawToken::Word(&self.data[start..self.cursor])
+            }
+        };
+        Some(token)
+    }
+
+    fn skip_whitespace_and_comments(&mut self) {
+        while let Some(&byte) = self.data.get(self.cursor) {
+            if is_pdf_whitespace(byte) {
+                self.cursor += 1;
+            } else if byte == b'%' {
+                self.cursor += 1;
+                while let Some(&comment) = self.data.get(self.cursor) {
+                    self.cursor += 1;
+                    if matches!(comment, b'\n' | b'\r') {
+                        break;
+                    }
+                }
             } else {
-                out.push(char::REPLACEMENT_CHARACTER);
+                break;
             }
         }
     }
-}
 
-fn emit_utf16_with_last_offset(units: &[u16], last_offset: u16, out: &mut String) {
-    let Some((&last, prefix)) = units.split_last() else {
-        return;
-    };
-    let adjusted_last = last.wrapping_add(last_offset);
-    let iter = prefix.iter().copied().chain(std::iter::once(adjusted_last));
-    for decoded in char::decode_utf16(iter) {
-        out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+    fn skip_literal_string(&mut self) {
+        self.cursor += 1;
+        let mut paren_depth: usize = 1;
+        while let Some(&byte) = self.data.get(self.cursor) {
+            self.cursor += 1;
+            match byte {
+                b'\\' => {
+                    if self.cursor < self.data.len() {
+                        self.cursor += 1;
+                    }
+                }
+                b'(' => paren_depth += 1,
+                b')' => {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn scan_hex_slice(&mut self) -> &'a [u8] {
+        let start = self.cursor;
+        while let Some(&byte) = self.data.get(self.cursor) {
+            if byte == b'>' {
+                let slice = &self.data[start..self.cursor];
+                self.cursor += 1;
+                return slice;
+            }
+            self.cursor += 1;
+        }
+        &self.data[start..self.cursor]
     }
 }
 
-fn matches_codespace_range(range: CodespaceRange, code: u32, code_len: u8) -> bool {
-    if range.code_len != code_len {
+enum RawToken<'a> {
+    Word(&'a [u8]),
+    Hex(&'a [u8]),
+    ArrayOpen,
+    ArrayClose,
+    Other,
+}
+
+fn parse_codespace_section(lexer: &mut CmapLexer<'_>, out: &mut Vec<CodespaceRange>) {
+    while let Some(token) = lexer.next_token() {
+        match token {
+            RawToken::Word(KEY_END_CODESPACE_RANGE) => break,
+            RawToken::Hex(low_hex) => match lexer.next_token() {
+                None | Some(RawToken::Word(KEY_END_CODESPACE_RANGE)) => break,
+                Some(RawToken::Hex(high_hex)) => {
+                    if out.len() < MAX_CMAP_CODESPACE_RANGES
+                        && let (Some(low), Some(high)) =
+                            (parse_cmap_code(low_hex), parse_cmap_code(high_hex))
+                        && low.len == high.len
+                        && low.value <= high.value
+                    {
+                        out.push(CodespaceRange {
+                            low: low.value,
+                            high: high.value,
+                            code_len: low.len,
+                        });
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn parse_bfchar_section(
+    lexer: &mut CmapLexer<'_>,
+    mappings: &mut [BTreeMap<u32, RangeEntry>; MAX_CMAP_CODE_BYTES as usize],
+    page_number: u32,
+) -> Result<bool, AdfontesError> {
+    let mut inserted = false;
+    while let Some(token) = lexer.next_token() {
+        match token {
+            RawToken::Word(KEY_END_BFCHAR) => break,
+            RawToken::Hex(src_hex) => match lexer.next_token() {
+                None | Some(RawToken::Word(KEY_END_BFCHAR)) => break,
+                Some(RawToken::Hex(dst_hex)) => {
+                    let units = parse_cmap_target(dst_hex, page_number)?;
+                    if !units.is_empty()
+                        && let Some(src) = parse_cmap_code(src_hex)
+                    {
+                        inserted |= insert_cmap_mapping(
+                            mappings,
+                            src.len,
+                            src.value,
+                            src.value,
+                            BfTarget::Incrementing(units),
+                        );
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(inserted)
+}
+
+fn parse_bfrange_section(
+    lexer: &mut CmapLexer<'_>,
+    mappings: &mut [BTreeMap<u32, RangeEntry>; MAX_CMAP_CODE_BYTES as usize],
+    page_number: u32,
+) -> Result<bool, AdfontesError> {
+    let mut inserted = false;
+    while let Some(token) = lexer.next_token() {
+        match token {
+            RawToken::Word(KEY_END_BFRANGE) => break,
+            RawToken::Hex(start_hex) => {
+                let end_hex = match lexer.next_token() {
+                    None | Some(RawToken::Word(KEY_END_BFRANGE)) => break,
+                    Some(RawToken::Hex(end_hex)) => end_hex,
+                    _ => continue,
+                };
+                let bounds = parse_cmap_code(start_hex)
+                    .zip(parse_cmap_code(end_hex))
+                    .filter(|(start, end)| start.len == end.len && start.value <= end.value);
+                match lexer.next_token() {
+                    None | Some(RawToken::Word(KEY_END_BFRANGE)) => break,
+                    Some(RawToken::Hex(dst_hex)) => {
+                        let units = parse_cmap_target(dst_hex, page_number)?;
+                        if !units.is_empty()
+                            && let Some((start, end)) = bounds
+                        {
+                            inserted |= insert_cmap_mapping(
+                                mappings,
+                                start.len,
+                                start.value,
+                                end.value,
+                                BfTarget::Incrementing(units),
+                            );
+                        }
+                    }
+                    Some(RawToken::ArrayOpen) => {
+                        if let Some(target) = parse_bfrange_array(lexer, page_number)?
+                            && let Some((start, end)) = bounds
+                        {
+                            inserted |= insert_cmap_mapping(
+                                mappings,
+                                start.len,
+                                start.value,
+                                end.value,
+                                target,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(inserted)
+}
+
+fn parse_bfrange_array(
+    lexer: &mut CmapLexer<'_>,
+    page_number: u32,
+) -> Result<Option<BfTarget>, AdfontesError> {
+    let mut targets = Vec::new();
+    let mut valid = true;
+    while let Some(token) = lexer.next_token() {
+        match token {
+            RawToken::ArrayClose => {
+                if !valid || targets.is_empty() {
+                    return Ok(None);
+                }
+                let target = if targets.len() == 1 {
+                    // Match `lopdf` 0.48's convention of treating single-element `bfrange`
+                    // arrays (`[<0058>]`) as incrementing bases across the source range.
+                    BfTarget::Incrementing(targets.swap_remove(0))
+                } else {
+                    BfTarget::Array(targets)
+                };
+                return Ok(Some(target));
+            }
+            RawToken::Hex(hex) => {
+                let units = parse_cmap_target(hex, page_number)?;
+                if units.is_empty() {
+                    valid = false;
+                } else if valid {
+                    targets.push(units);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CmapCode {
+    value: u32,
+    len: u8,
+}
+
+fn parse_cmap_code(hex: &[u8]) -> Option<CmapCode> {
+    let mut value: u32 = 0;
+    let mut digit_count: usize = 0;
+    for &byte in hex {
+        if let Some(nibble) = decode_hex_nibble(byte) {
+            if digit_count >= MAX_CMAP_CODE_HEX_DIGITS {
+                return None;
+            }
+            value = (value << BITS_PER_HEX_NIBBLE) | u32::from(nibble);
+            digit_count += 1;
+        } else if !is_pdf_whitespace(byte) {
+            return None;
+        }
+    }
+    if digit_count == 0 || !digit_count.is_multiple_of(HEX_DIGITS_PER_OCTET) {
+        return None;
+    }
+    let len = u8::try_from(digit_count / HEX_DIGITS_PER_OCTET).ok()?;
+    Some(CmapCode { value, len })
+}
+
+fn parse_cmap_target(hex: &[u8], page_number: u32) -> Result<Vec<u16>, AdfontesError> {
+    let mut units = Vec::new();
+    let mut current_unit: u16 = 0;
+    let mut unit_nibbles: usize = 0;
+
+    for &byte in hex {
+        if let Some(nibble) = decode_hex_nibble(byte) {
+            current_unit = (current_unit << BITS_PER_HEX_NIBBLE) | u16::from(nibble);
+            unit_nibbles += 1;
+            if unit_nibbles == HEX_DIGITS_PER_UTF16_UNIT {
+                if units.len() >= MAX_CMAP_TARGET_UTF16_UNITS {
+                    return Err(AdfontesError::SafetyBlock {
+                        reason: format!(
+                            "PDF page {page_number} font ToUnicode CMap target exceeded {MAX_CMAP_TARGET_UTF16_UNITS}-unit ceiling"
+                        ),
+                    });
+                }
+                units.push(current_unit);
+                current_unit = 0;
+                unit_nibbles = 0;
+            }
+        } else if !is_pdf_whitespace(byte) {
+            return Ok(Vec::new());
+        }
+    }
+
+    if unit_nibbles > 0 {
+        return Ok(Vec::new());
+    }
+    Ok(units)
+}
+
+fn insert_cmap_mapping(
+    mappings: &mut [BTreeMap<u32, RangeEntry>; MAX_CMAP_CODE_BYTES as usize],
+    code_len: u8,
+    start: u32,
+    end: u32,
+    target: BfTarget,
+) -> bool {
+    let Some(slot) = usize::from(code_len).checked_sub(1) else {
         return false;
-    }
-    let start_slot = usize::from(MAX_CMAP_CODE_BYTES - code_len);
-    let low_bytes = range.low.to_be_bytes();
-    let high_bytes = range.high.to_be_bytes();
-    let code_bytes = code.to_be_bytes();
-    (start_slot..usize::from(MAX_CMAP_CODE_BYTES))
-        .all(|idx| low_bytes[idx] <= code_bytes[idx] && code_bytes[idx] <= high_bytes[idx])
+    };
+    let Some(map) = mappings.get_mut(slot) else {
+        return false;
+    };
+    insert_range_interval(map, start, end, target);
+    true
 }
 
 fn insert_range_interval(
@@ -519,180 +558,66 @@ fn insert_range_interval(
     }
 }
 
-fn next_cmap_token<'a>(
-    data: &'a [u8],
-    cursor: &mut usize,
-    collect_target: bool,
-    page_number: u32,
-) -> Result<Option<CmapToken<'a>>, AdfontesError> {
-    skip_cmap_whitespace_and_comments(data, cursor);
-    let Some(&byte) = data.get(*cursor) else {
-        return Ok(None);
-    };
-    let token = match byte {
-        b'[' => {
-            *cursor += 1;
-            CmapToken::ArrayOpen
+fn emit_entry(entry: &RangeEntry, code: u32, out: &mut String) {
+    match entry.target.as_ref() {
+        BfTarget::Incrementing(units) => {
+            let offset =
+                u16::try_from((code - entry.orig_start) & u32::from(u16::MAX)).unwrap_or(0);
+            emit_utf16_with_last_offset(units, offset, out);
         }
-        b']' => {
-            *cursor += 1;
-            CmapToken::ArrayClose
-        }
-        b'(' => {
-            skip_cmap_literal_string(data, cursor);
-            CmapToken::Other
-        }
-        b'<' => {
-            *cursor += 1;
-            if data.get(*cursor) == Some(&b'<') {
-                *cursor += 1;
-                CmapToken::Other
+        BfTarget::Array(targets) => {
+            let target = usize::try_from(code - entry.orig_start)
+                .ok()
+                .and_then(|idx| targets.get(idx));
+            if let Some(units) = target {
+                emit_utf16_with_last_offset(units, 0, out);
             } else {
-                CmapToken::Hex(scan_cmap_hex_token(
-                    data,
-                    cursor,
-                    collect_target,
-                    page_number,
-                )?)
+                out.push(char::REPLACEMENT_CHARACTER);
             }
         }
-        b'>' => {
-            *cursor += 1;
-            if data.get(*cursor) == Some(&b'>') {
-                *cursor += 1;
-            }
-            CmapToken::Other
-        }
-        other if is_pdf_delimiter(other) => {
-            *cursor += 1;
-            CmapToken::Other
-        }
-        _ => {
-            let start = *cursor;
-            while let Some(&next) = data.get(*cursor) {
-                if is_pdf_whitespace(next) || is_pdf_delimiter(next) {
-                    break;
-                }
-                *cursor += 1;
-            }
-            CmapToken::Word(&data[start..*cursor])
-        }
+    }
+}
+
+fn emit_utf16_with_last_offset(units: &[u16], last_offset: u16, out: &mut String) {
+    let Some((&last, prefix)) = units.split_last() else {
+        return;
     };
-    Ok(Some(token))
-}
-
-fn skip_cmap_whitespace_and_comments(data: &[u8], cursor: &mut usize) {
-    while let Some(&byte) = data.get(*cursor) {
-        if is_pdf_whitespace(byte) {
-            *cursor += 1;
-        } else if byte == b'%' {
-            *cursor += 1;
-            skip_cmap_comment(data, cursor);
-        } else {
-            break;
-        }
+    let adjusted_last = last.wrapping_add(last_offset);
+    let iter = prefix.iter().copied().chain(std::iter::once(adjusted_last));
+    for decoded in char::decode_utf16(iter) {
+        out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
 }
 
-fn skip_cmap_literal_string(data: &[u8], cursor: &mut usize) {
-    *cursor += 1;
-    let mut paren_depth: usize = 1;
-    while let Some(&byte) = data.get(*cursor) {
-        *cursor += 1;
-        match byte {
-            b'\\' => {
-                if *cursor < data.len() {
-                    *cursor += 1;
-                }
-            }
-            b'(' => paren_depth += 1,
-            b')' => {
-                paren_depth -= 1;
-                if paren_depth == 0 {
-                    break;
-                }
-            }
-            _ => {}
-        }
+fn matches_codespace_range(range: CodespaceRange, code: u32, code_len: u8) -> bool {
+    if range.code_len != code_len {
+        return false;
     }
+    let start_slot = usize::from(MAX_CMAP_CODE_BYTES - code_len);
+    let low_bytes = range.low.to_be_bytes();
+    let high_bytes = range.high.to_be_bytes();
+    let code_bytes = code.to_be_bytes();
+    (start_slot..usize::from(MAX_CMAP_CODE_BYTES))
+        .all(|idx| low_bytes[idx] <= code_bytes[idx] && code_bytes[idx] <= high_bytes[idx])
 }
 
-fn scan_cmap_hex_token(
-    data: &[u8],
-    cursor: &mut usize,
-    collect_target: bool,
-    page_number: u32,
-) -> Result<HexToken, AdfontesError> {
-    let mut digit_count: usize = 0;
-    let mut raw_code: u32 = 0;
-    let mut valid_code_hex = true;
-    let mut current_unit: u16 = 0;
-    let mut unit_nibbles: usize = 0;
-    let mut target_units = collect_target.then(Vec::new);
-    let mut valid_target = collect_target;
-
-    while let Some(&byte) = data.get(*cursor) {
-        *cursor += 1;
-        if byte == b'>' {
-            break;
-        }
-        if let Some(nibble) = decode_hex_nibble(byte) {
-            if digit_count < MAX_CMAP_CODE_HEX_DIGITS {
-                raw_code = (raw_code << BITS_PER_HEX_NIBBLE) | u32::from(nibble);
-            }
-            digit_count += 1;
-            if let Some(units) = target_units.as_mut() {
-                current_unit = (current_unit << BITS_PER_HEX_NIBBLE) | u16::from(nibble);
-                unit_nibbles += 1;
-                if unit_nibbles == HEX_DIGITS_PER_UTF16_UNIT {
-                    if units.len() >= MAX_CMAP_TARGET_UTF16_UNITS {
-                        return Err(AdfontesError::SafetyBlock {
-                            reason: format!(
-                                "PDF page {page_number} font ToUnicode CMap target exceeded {MAX_CMAP_TARGET_UTF16_UNITS}-unit ceiling"
-                            ),
-                        });
-                    }
-                    units.push(current_unit);
-                    current_unit = 0;
-                    unit_nibbles = 0;
-                }
-            }
-        } else if byte == b'%' {
-            valid_code_hex = false;
-            skip_cmap_comment(data, cursor);
-        } else if !is_pdf_whitespace(byte) {
-            valid_code_hex = false;
-            valid_target = false;
-        }
-    }
-    if unit_nibbles > 0 {
-        valid_target = false;
-    }
-
-    let code = if valid_code_hex
-        && digit_count > 0
-        && digit_count <= MAX_CMAP_CODE_HEX_DIGITS
-        && digit_count.is_multiple_of(HEX_DIGITS_PER_OCTET)
-    {
-        u8::try_from(digit_count / HEX_DIGITS_PER_OCTET)
-            .ok()
-            .map(|len| CmapCode {
-                value: raw_code,
-                len,
-            })
-    } else {
-        None
-    };
-    let target_units = target_units.filter(|units| valid_target && !units.is_empty());
-    Ok(HexToken { code, target_units })
+const fn is_pdf_whitespace(byte: u8) -> bool {
+    matches!(byte, 0x00 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
 }
 
-fn skip_cmap_comment(data: &[u8], cursor: &mut usize) {
-    while let Some(&comment) = data.get(*cursor) {
-        *cursor += 1;
-        if matches!(comment, b'\n' | b'\r') {
-            break;
-        }
+const fn is_pdf_delimiter(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+const fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + HEX_ALPHA_OFFSET),
+        b'A'..=b'F' => Some(byte - b'A' + HEX_ALPHA_OFFSET),
+        _ => None,
     }
 }
 
@@ -724,6 +649,15 @@ mod tests {
         .into_bytes()
     }
 
+    fn decode_all(cmap: &ForwardToUnicodeCMap, bytes: &[u8]) -> String {
+        let mut out = String::new();
+        cmap.decode_glyphs(bytes, |_, _, text| {
+            out.push_str(text);
+            ControlFlow::Continue(())
+        });
+        out
+    }
+
     #[test]
     fn parses_wide_4byte_bfrange_in_constant_memory_and_decodes_offsets() {
         let cmap_bytes = build_cmap(
@@ -738,11 +672,15 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut out = String::new();
-        let outcome = cmap.decode_bounded(&[0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 25], &mut out, 64);
+        let mut consumed = 0usize;
+        cmap.decode_glyphs(&[0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 25], |_, len, text| {
+            out.push_str(text);
+            consumed += usize::from(len);
+            ControlFlow::Continue(())
+        });
 
         assert_eq!(out, "ACZ");
-        assert!(!outcome.truncated);
-        assert_eq!(outcome.input_bytes_consumed, 12);
+        assert_eq!(consumed, 12);
     }
 
     #[test]
@@ -762,14 +700,15 @@ mod tests {
         let cmap = ForwardToUnicodeCMap::parse(&cmap_bytes, 1)
             .unwrap()
             .unwrap();
-        let mut out = String::new();
-        let _ = cmap.decode_bounded(&[0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x17], &mut out, 64);
 
-        assert_eq!(out, "ABabFzH");
+        assert_eq!(
+            decode_all(&cmap, &[0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x17]),
+            "ABabFzH"
+        );
     }
 
     #[test]
-    fn decodes_surrogate_pairs_ligatures_arrays_and_comment_smuggled_targets() {
+    fn decodes_surrogate_pairs_ligatures_arrays_and_ignores_invalid_hex_comments() {
         let cmap_bytes = build_cmap(
             "<00> <FF>",
             &[
@@ -788,33 +727,44 @@ mod tests {
         let cmap = ForwardToUnicodeCMap::parse(&cmap_bytes, 1)
             .unwrap()
             .unwrap();
-        let mut out = String::new();
-        let _ = cmap.decode_bounded(&[0x01, 0x02, 0x03, 0x10, 0x11, 0x20, 0x21], &mut out, 64);
 
-        assert_eq!(out, "\u{1F600}ffiABXY01");
+        assert_eq!(
+            decode_all(&cmap, &[0x01, 0x02, 0x03, 0x10, 0x11, 0x20, 0x21]),
+            "\u{1F600}ffi\u{FFFD}XY01"
+        );
     }
 
     #[test]
-    fn rejects_excessive_codespace_ranges_and_oversized_target_strings() {
-        let many_ranges = std::iter::repeat_n("<00> <FF>", MAX_CMAP_CODESPACE_RANGES + 1)
+    fn caps_excessive_codespace_ranges_and_blocks_oversized_target_strings() {
+        let many_ranges = std::iter::repeat_n("<00> <FF>", MAX_CMAP_CODESPACE_RANGES + 10)
             .collect::<Vec<_>>()
             .join("\n");
-        let count_line = format!("{} begincodespacerange", MAX_CMAP_CODESPACE_RANGES + 1);
-        let codespace_bomb = [count_line.as_str(), &many_ranges, "endcodespacerange"].join("\n");
+        let count_line = format!("{} begincodespacerange", MAX_CMAP_CODESPACE_RANGES + 10);
+        let many_codespace = [
+            count_line.as_str(),
+            &many_ranges,
+            "endcodespacerange",
+            "1 beginbfchar",
+            "<41> <0041>",
+            "endbfchar",
+        ]
+        .join("\n");
         let huge_target = "0041".repeat(MAX_CMAP_TARGET_UTF16_UNITS + 1);
         let target_line = format!("<41> <{huge_target}>");
         let target_bomb = build_cmap("<00> <FF>", &["1 beginbfchar", &target_line, "endbfchar"]);
 
-        let codespace_error =
-            ForwardToUnicodeCMap::parse(codespace_bomb.as_bytes(), 1).unwrap_err();
+        let capped = ForwardToUnicodeCMap::parse(many_codespace.as_bytes(), 1)
+            .unwrap()
+            .unwrap();
         let target_error = ForwardToUnicodeCMap::parse(&target_bomb, 1).unwrap_err();
 
-        assert!(matches!(codespace_error, AdfontesError::SafetyBlock { .. }));
+        assert_eq!(capped.codespace_ranges.len(), MAX_CMAP_CODESPACE_RANGES);
+        assert_eq!(decode_all(&capped, &[0x41]), "A");
         assert!(matches!(target_error, AdfontesError::SafetyBlock { .. }));
     }
 
     #[test]
-    fn decode_bounded_truncates_with_exact_consumed_input_byte_count() {
+    fn decode_glyphs_stops_early_with_exact_consumed_input_byte_count() {
         let fanout = "0041".repeat(16);
         let entry = format!("<41> <{fanout}>");
         let cmap_bytes = build_cmap("<00> <FF>", &["1 beginbfchar", &entry, "endbfchar"]);
@@ -822,10 +772,21 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut out = String::new();
-        let outcome = cmap.decode_bounded(&[0x41; 10], &mut out, 20);
+        let mut consumed = 0usize;
+        let mut truncated = false;
+        cmap.decode_glyphs(&[0x41; 10], |_, len, text| {
+            out.push_str(text);
+            consumed += usize::from(len);
+            if out.len() > 20 {
+                truncated = true;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
 
-        assert!(outcome.truncated);
-        assert_eq!(outcome.input_bytes_consumed, 2);
+        assert!(truncated);
+        assert_eq!(consumed, 2);
         assert_eq!(out.len(), 32);
     }
 }

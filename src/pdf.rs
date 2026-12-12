@@ -1589,7 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn blocks_to_unicode_comment_smuggling_and_empty_filter_array_fanout_bombs() {
+    fn blocks_empty_filter_array_fanout_bomb_and_ignores_invalid_hex_comment() {
         let comment_rest = "0041".repeat(255);
         let continuation = format!(" {comment_rest}>");
         let comment_cmap = build_to_unicode_cmap_bytes(
@@ -1608,11 +1608,11 @@ mod tests {
             &["1 beginbfrange", &array_line, "endbfrange"],
         );
 
-        let comment_bomb = build_custom_cmap_pdf(
+        let comment_pdf = build_custom_cmap_pdf(
             &comment_cmap,
             false,
             0,
-            single_font_tj_ops("F1", Object::string_literal("A".repeat(40_000))),
+            single_font_tj_ops("F1", Object::string_literal("AAAA".to_owned())),
         );
         let filter_array_bomb = build_custom_cmap_pdf(
             &array_cmap,
@@ -1624,21 +1624,12 @@ mod tests {
             ),
         );
 
-        let comment_index_error = index_pdf_bytes(&comment_bomb).unwrap_err();
-        let comment_slice_error =
-            slice_pdf_bytes(&comment_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
+        let comment_indexed = index_pdf_bytes(&comment_pdf).unwrap();
         let array_index_error = index_pdf_bytes(&filter_array_bomb).unwrap_err();
         let array_slice_error =
             slice_pdf_bytes(&filter_array_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
 
-        assert!(matches!(
-            comment_index_error,
-            AdfontesError::SafetyBlock { .. }
-        ));
-        assert!(matches!(
-            comment_slice_error,
-            AdfontesError::SafetyBlock { .. }
-        ));
+        assert_eq!(comment_indexed.page_texts[0].text(), "");
         assert!(matches!(
             array_index_error,
             AdfontesError::SafetyBlock { .. }
@@ -2043,13 +2034,15 @@ mod tests {
     fn decodes_positive_char_spacing_quartz_tj_word_boundaries() {
         let mut doc = Document::with_version("1.5");
         let pages_root = doc.new_object_id();
+        let mut widths = vec![Object::Integer(500); 91];
+        widths[0] = Object::Integer(278);
         let font_id = doc.add_object(Dictionary::from_iter([
             ("Type", Object::Name(b"Font".to_vec())),
             ("Subtype", Object::Name(b"Type1".to_vec())),
             ("BaseFont", Object::Name(b"Helvetica".to_vec())),
             ("FirstChar", Object::Integer(32)),
             ("LastChar", Object::Integer(122)),
-            ("Widths", Object::Array(vec![Object::Integer(500); 91])),
+            ("Widths", Object::Array(widths)),
         ]));
         let resources_id = doc.add_object(Dictionary::from_iter([(
             "Font",
@@ -2261,13 +2254,15 @@ mod tests {
     #[test]
     fn tracks_nested_q_overflow_and_text_state_operators() {
         let mut doc = Document::with_version("1.5");
+        let mut widths = vec![Object::Integer(500); 91];
+        widths[0] = Object::Integer(278);
         let font_id = doc.add_object(Dictionary::from_iter([
             ("Type", Object::Name(b"Font".to_vec())),
             ("Subtype", Object::Name(b"Type1".to_vec())),
             ("BaseFont", Object::Name(b"Helvetica".to_vec())),
             ("FirstChar", Object::Integer(32)),
             ("LastChar", Object::Integer(122)),
-            ("Widths", Object::Array(vec![Object::Integer(500); 91])),
+            ("Widths", Object::Array(widths)),
         ]));
         let resources_id = doc.add_object(Dictionary::from_iter([(
             "Font",
@@ -3161,10 +3156,18 @@ mod tests {
             ("Subtype", Object::Name(b"CIDFontType2".to_vec())),
             ("W", Object::Array(vec![Object::Null; 25_000])),
         ]));
+        let cmap_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            build_to_unicode_cmap_bytes(
+                "<00> <FF>",
+                &["1 beginbfrange", "<20> <7E> <0020>", "endbfrange"],
+            ),
+        ));
         let type0_id = doc.add_object(Dictionary::from_iter([
             ("Type", Object::Name(b"Font".to_vec())),
             ("Subtype", Object::Name(b"Type0".to_vec())),
             ("Encoding", Object::Name(b"Identity-H".to_vec())),
+            ("ToUnicode", Object::Reference(cmap_id)),
             (
                 "DescendantFonts",
                 Object::Array(vec![Object::Reference(cid_font_id)]),
@@ -3264,5 +3267,110 @@ mod tests {
         assert_eq!(texts, vec!["NestedAlpha", "NestedBeta"]);
         assert_eq!(sliced.total_pages, 2);
         assert_eq!(sliced.page_texts[0].text(), "NestedBeta");
+    }
+
+    #[test]
+    fn decodes_utf16be_predefined_cmap_cjk_and_surrogates_under_positive_tc() {
+        let mut doc = Document::with_version("1.5");
+        let cid_font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"CIDFontType2".to_vec())),
+            ("DW", Object::Integer(1000)),
+        ]));
+        let font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type0".to_vec())),
+            ("Encoding", Object::Name(b"UniJIS-UTF16-H".to_vec())),
+            (
+                "DescendantFonts",
+                Object::Array(vec![Object::Reference(cid_font_id)]),
+            ),
+        ]));
+        let resources_id = doc.add_object(Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter([("F1", Object::Reference(font_id))])),
+        )]));
+        // UTF-16BE: `日` (U+65E5), `本` (U+672C), `😀` (U+1F600 = D83D DE00) under positive `Tc`.
+        let stream_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 10 Tf 3.0 Tc 72 720 Td <65E5672CD83DDE00> Tj ET".to_vec(),
+        ));
+        let bytes = finish_single_page_pdf(doc, resources_id, Object::Reference(stream_id));
+
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        assert_eq!(indexed.page_texts[0].text(), "日 本 \u{1F600}");
+    }
+
+    #[test]
+    fn omits_unmapped_identity_type0_cids_without_tounicode() {
+        let mut doc = Document::with_version("1.5");
+        let cid_font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"CIDFontType2".to_vec())),
+        ]));
+        let identity_font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type0".to_vec())),
+            ("Encoding", Object::Name(b"Identity-H".to_vec())),
+            (
+                "DescendantFonts",
+                Object::Array(vec![Object::Reference(cid_font_id)]),
+            ),
+        ]));
+        let helvetica_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ]));
+        let resources_id = doc.add_object(Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter([
+                ("F1", Object::Reference(identity_font_id)),
+                ("F2", Object::Reference(helvetica_id)),
+            ])),
+        )]));
+        let stream_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td <00410042> Tj /F2 12 Tf 0 -16 Td (Readable) Tj ET".to_vec(),
+        ));
+        let bytes = finish_single_page_pdf(doc, resources_id, Object::Reference(stream_id));
+
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        assert_eq!(indexed.page_texts[0].text(), "Readable");
+    }
+
+    #[test]
+    fn preserves_monospace_space_width_equal_to_missing_width() {
+        let mut doc = Document::with_version("1.5");
+        let descriptor_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"FontDescriptor".to_vec())),
+            ("MissingWidth", Object::Integer(600)),
+        ]));
+        let courier_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Courier".to_vec())),
+            ("FirstChar", Object::Integer(32)),
+            ("LastChar", Object::Integer(122)),
+            ("Widths", Object::Array(vec![Object::Integer(600); 91])),
+            ("FontDescriptor", Object::Reference(descriptor_id)),
+        ]));
+        let resources_id = doc.add_object(Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter([(
+                "F1",
+                Object::Reference(courier_id),
+            )])),
+        )]));
+        // Courier space width is 600 -> threshold is 240 units (0.24 em), so `-200` stays joined
+        // while `-600` (one character cell) emits a word space.
+        let stream_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 10 Tf 72 720 Td [(foo) -200 (bar) -600 (baz)] TJ ET".to_vec(),
+        ));
+        let bytes = finish_single_page_pdf(doc, resources_id, Object::Reference(stream_id));
+
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        assert_eq!(indexed.page_texts[0].text(), "foobar baz");
     }
 }

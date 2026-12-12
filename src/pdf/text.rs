@@ -7,11 +7,12 @@
 //! character spacing emit accurate word spaces and line breaks in one pass.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use lopdf::content::Content;
 use lopdf::{Document, Object, ObjectId, Stream};
 
-use super::font::{Budgeted, CollectStep, FontCache, PageFont, StringDecodeState};
+use super::font::{Budgeted, FontCache, PageFont};
 use super::object::{
     BoundedStreamDecode, DecompressionBudget, GLYPH_UNITS_PER_EM, decode_stream_bounded,
     object_as_f64,
@@ -31,10 +32,13 @@ const MAX_PDF_PAGE_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
 
 const BOMB_RATIO_MIN_DECOMPRESSED_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_DECOMPRESSION_RATIO: usize = 64;
+const MAX_PDF_PAGE_RAW_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CMAP_AMPLIFICATION_RATIO: usize = 8;
 const MAX_PAGE_CONTENT_STREAMS: usize = 512;
 const MAX_PDF_TEXT_ARRAY_DEPTH: usize = 8;
 const MAX_CTM_STACK_DEPTH: usize = 64;
 
+const ASCII_SPACE_CODE: u32 = 0x20;
 const DEFAULT_FONT_SIZE: f64 = 12.0;
 const PERCENT_DIVISOR: f64 = 100.0;
 const MIN_SCALE_EPSILON: f64 = 1e-6;
@@ -351,18 +355,18 @@ fn append_content_stream_bounded(
 
 fn decode_positioned_page_content(
     content_bytes: &[u8],
-    fonts: &BTreeMap<&[u8], PageFont<'_>>,
+    fonts: &BTreeMap<&[u8], PageFont>,
     page_number: u32,
 ) -> Result<String, AdfontesError> {
     PageTextInterpreter::new(fonts, page_number).execute_content(content_bytes)
 }
 
 struct PageTextInterpreter<'a> {
-    fonts: &'a BTreeMap<&'a [u8], PageFont<'a>>,
+    fonts: &'a BTreeMap<&'a [u8], PageFont>,
     page_number: u32,
     out: String,
     decoded_input_bytes: usize,
-    current_font: Option<&'a PageFont<'a>>,
+    current_font: Option<&'a PageFont>,
     font_size: f64,
     char_spacing: f64,
     word_spacing: f64,
@@ -377,7 +381,7 @@ struct PageTextInterpreter<'a> {
 }
 
 impl<'a> PageTextInterpreter<'a> {
-    const fn new(fonts: &'a BTreeMap<&'a [u8], PageFont<'a>>, page_number: u32) -> Self {
+    const fn new(fonts: &'a BTreeMap<&'a [u8], PageFont>, page_number: u32) -> Self {
         Self {
             fonts,
             page_number,
@@ -595,40 +599,31 @@ impl<'a> PageTextInterpreter<'a> {
             >= (space_width_user * INTRA_STRING_TC_SPACE_RATIO)
                 .max(MIN_INTRA_STRING_TC_EM * font_size_user);
 
-        let mut decoded_segment = String::new();
-        let mut decode_state = StringDecodeState {
-            segment_out: &mut decoded_segment,
-            existing_out_bytes: self.out.len(),
-            decoded_input_bytes: &mut self.decoded_input_bytes,
-            page_number: self.page_number,
-            intra_string_tc_is_space,
-        };
-        let decoded = font.decode_string(bytes, &mut decode_state)?;
+        let decoded = self.decode_segment(font, bytes, intra_string_tc_is_space)?;
 
-        if !decoded_segment.is_empty() {
+        if !decoded.text.is_empty() {
             self.emit_positional_separator(
                 trm.offset_x,
                 trm.offset_y,
                 font_size_user,
                 space_width_user,
-                &decoded_segment,
+                &decoded.text,
             );
-            self.out.push_str(&decoded_segment);
+            self.out.push_str(&decoded.text);
         }
 
-        let glyph_count_f64 =
-            f64::from(u32::try_from(decoded.metrics.glyph_count).unwrap_or(u32::MAX));
+        let glyph_count_f64 = f64::from(u32::try_from(decoded.glyph_count).unwrap_or(u32::MAX));
         let space_count_f64 =
-            f64::from(u32::try_from(decoded.metrics.single_byte_space_count).unwrap_or(u32::MAX));
+            f64::from(u32::try_from(decoded.single_byte_space_count).unwrap_or(u32::MAX));
         let advance_text_space = self.word_spacing.mul_add(
             space_count_f64,
-            (decoded.metrics.width_units / GLYPH_UNITS_PER_EM)
+            (decoded.width_units / GLYPH_UNITS_PER_EM)
                 .mul_add(self.font_size, self.char_spacing * glyph_count_f64),
         ) * self.horiz_scale;
         // Per ISO 32000-1 §9.4.4, `Tc` is inter-character spacing appended *after* each glyph.
         // The text matrix advances past the trailing `Tc`, while the visual right edge of the last
         // glyph stops before it so Quartz-style `Tc` + `TJ` spacing yields the true visual gap.
-        let visual_end_advance = if decoded.metrics.glyph_count > 0 {
+        let visual_end_advance = if decoded.glyph_count > 0 {
             self.char_spacing
                 .mul_add(-self.horiz_scale, advance_text_space)
         } else {
@@ -639,7 +634,7 @@ impl<'a> PageTextInterpreter<'a> {
             .mul(self.ctm);
         self.tm = Affine2D::translate(advance_text_space, 0.0).mul(self.tm);
 
-        if !decoded_segment.is_empty() {
+        if !decoded.text.is_empty() {
             self.last_cursor = Some(TextCursor {
                 pos_x: visual_end_trm.offset_x,
                 pos_y: visual_end_trm.offset_y,
@@ -650,6 +645,77 @@ impl<'a> PageTextInterpreter<'a> {
         }
 
         Ok(decoded.step)
+    }
+
+    fn decode_segment(
+        &mut self,
+        font: &PageFont,
+        bytes: &[u8],
+        intra_string_tc_is_space: bool,
+    ) -> Result<DecodedSegment, AdfontesError> {
+        let remaining_budget = MAX_PDF_PAGE_RAW_TEXT_BYTES.saturating_sub(self.out.len());
+        let mut text = String::new();
+        let mut width_units = 0.0;
+        let mut glyph_count: usize = 0;
+        let mut single_byte_space_count: usize = 0;
+        let mut truncated = false;
+
+        font.decode_glyphs(bytes, |code, code_len, glyph_text| {
+            if text.len() >= remaining_budget {
+                truncated = true;
+                return ControlFlow::Break(());
+            }
+            width_units += font.glyph_width(code);
+            glyph_count = glyph_count.saturating_add(1);
+            if code_len == 1 && code == ASCII_SPACE_CODE {
+                single_byte_space_count = single_byte_space_count.saturating_add(1);
+            }
+            self.decoded_input_bytes = self
+                .decoded_input_bytes
+                .saturating_add(usize::from(code_len));
+            if intra_string_tc_is_space
+                && !text.is_empty()
+                && !glyph_text.is_empty()
+                && !text.ends_with(char::is_whitespace)
+                && !glyph_text.starts_with(char::is_whitespace)
+            {
+                text.push(' ');
+            }
+            text.push_str(glyph_text);
+            if text.len() >= remaining_budget {
+                truncated = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+
+        if truncated {
+            let total_out = self.out.len().saturating_add(text.len());
+            if total_out
+                > self
+                    .decoded_input_bytes
+                    .saturating_mul(MAX_CMAP_AMPLIFICATION_RATIO)
+            {
+                return Err(AdfontesError::SafetyBlock {
+                    reason: format!(
+                        "PDF page {} text decoding amplified output past {MAX_CMAP_AMPLIFICATION_RATIO}x and {MAX_PDF_PAGE_RAW_TEXT_BYTES}-byte ceiling",
+                        self.page_number
+                    ),
+                });
+            }
+        }
+
+        Ok(DecodedSegment {
+            text,
+            width_units,
+            glyph_count,
+            single_byte_space_count,
+            step: if truncated {
+                CollectStep::Truncated
+            } else {
+                CollectStep::Continue
+            },
+        })
     }
 
     fn emit_positional_separator(
@@ -694,6 +760,20 @@ impl<'a> PageTextInterpreter<'a> {
             self.out.push(' ');
         }
     }
+}
+
+struct DecodedSegment {
+    text: String,
+    width_units: f64,
+    glyph_count: usize,
+    single_byte_space_count: usize,
+    step: CollectStep,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectStep {
+    Continue,
+    Truncated,
 }
 
 #[derive(Debug, Clone, Copy)]
