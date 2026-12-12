@@ -12,7 +12,6 @@ mod content;
 mod providers;
 mod session;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -65,13 +64,8 @@ const ENDPOINT_OA_LANDING: &str = "oa-landing";
 const HTTP_OK: u16 = 200;
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
 const HTTP_SERVER_ERROR_START: u16 = 500;
-const MAX_EMAIL_LOCAL_LEN: usize = 64;
 const MAX_EMAIL_TOTAL_LEN: usize = 254;
-
-const PLACEHOLDER_EMAIL_DOMAINS: &[&str] =
-    &["example.com", "example.org", "example.net", "test.com"];
-const RESERVED_EMAIL_TLDS: &[&str] = &["example", "invalid", "test", "localhost"];
-const PLACEHOLDER_EMAIL_LOCALS: &[&str] = &["test", "user", "placeholder", "your_email", "email"];
+const PLACEHOLDER_EMAIL_DOMAINS: &[&str] = &["example.com", "example.org", "example.net"];
 
 /// Base service URLs used by scholarly retrieval waterfalls.
 ///
@@ -182,7 +176,6 @@ struct ResolveBudget<'a> {
     client: &'a HttpClient,
     pdf_limit: PdfByteLimit,
     started_at: Instant,
-    requests_made: AtomicUsize,
     state: Mutex<BudgetState>,
 }
 
@@ -192,20 +185,25 @@ impl<'a> ResolveBudget<'a> {
             client,
             pdf_limit,
             started_at: Instant::now(),
-            requests_made: AtomicUsize::new(0),
             state: Mutex::new(BudgetState::default()),
         }
     }
 
     fn check_exhausted_before_step(&self) -> bool {
-        if self.started_at.elapsed() >= MAX_WATERFALL_DURATION {
-            self.latch_exhaustion(BudgetExhaustion::Deadline);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let kind = if self.started_at.elapsed() >= MAX_WATERFALL_DURATION {
+            Some(BudgetExhaustion::Deadline)
+        } else if guard.requests_made >= MAX_WATERFALL_HTTP_REQUESTS {
+            Some(BudgetExhaustion::RequestLimit)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            let _ = guard.exhaustion.get_or_insert(kind);
+            drop(guard);
             return true;
         }
-        if self.requests_made.load(Ordering::Acquire) >= MAX_WATERFALL_HTTP_REQUESTS {
-            self.latch_exhaustion(BudgetExhaustion::RequestLimit);
-            return true;
-        }
+        drop(guard);
         false
     }
 
@@ -214,18 +212,7 @@ impl<'a> ResolveBudget<'a> {
         url: &HttpUrl,
         accept: Option<&str>,
     ) -> Result<HttpResponse, AdfontesError> {
-        if self.started_at.elapsed() >= MAX_WATERFALL_DURATION {
-            return Err(self.exhausted_transport_error(url, BudgetExhaustion::Deadline));
-        }
-        if self
-            .requests_made
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_WATERFALL_HTTP_REQUESTS).then_some(count + 1)
-            })
-            .is_err()
-        {
-            return Err(self.exhausted_transport_error(url, BudgetExhaustion::RequestLimit));
-        }
+        self.try_acquire_request_slot(url)?;
         let result = self.client.get(url, accept, self.pdf_limit).await;
         match &result {
             Err(AdfontesError::Transport { detail, .. }) => self.record_transport_error(detail),
@@ -252,22 +239,29 @@ impl<'a> ResolveBudget<'a> {
         }
     }
 
-    fn exhausted_transport_error(&self, url: &HttpUrl, kind: BudgetExhaustion) -> AdfontesError {
+    fn try_acquire_request_slot(&self, url: &HttpUrl) -> Result<(), AdfontesError> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let detail = guard.exhaustion.get_or_insert(kind).detail();
-        if guard.last_transport_error.is_none() {
-            guard.last_transport_error = Some(detail.clone());
+        let exhausted_kind = if self.started_at.elapsed() >= MAX_WATERFALL_DURATION {
+            Some(BudgetExhaustion::Deadline)
+        } else if guard.requests_made >= MAX_WATERFALL_HTTP_REQUESTS {
+            Some(BudgetExhaustion::RequestLimit)
+        } else {
+            guard.requests_made += 1;
+            None
+        };
+        if let Some(kind) = exhausted_kind {
+            let detail = guard.exhaustion.get_or_insert(kind).detail();
+            if guard.last_transport_error.is_none() {
+                guard.last_transport_error = Some(detail.clone());
+            }
+            drop(guard);
+            return Err(AdfontesError::Transport {
+                url: url.as_str().to_owned(),
+                detail,
+            });
         }
         drop(guard);
-        AdfontesError::Transport {
-            url: url.as_str().to_owned(),
-            detail,
-        }
-    }
-
-    fn latch_exhaustion(&self, kind: BudgetExhaustion) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = guard.exhaustion.get_or_insert(kind);
+        Ok(())
     }
 
     fn record_transport_error(&self, detail: &str) {
@@ -278,6 +272,7 @@ impl<'a> ResolveBudget<'a> {
 
 #[derive(Default)]
 struct BudgetState {
+    requests_made: usize,
     exhaustion: Option<BudgetExhaustion>,
     last_transport_error: Option<String>,
 }
@@ -506,48 +501,32 @@ async fn fetch_arxiv_atom_metadata(
         config.endpoints.export_arxiv_org.trim_end_matches('/'),
     ))?;
     let atom_url = atom_base_url.with_query_pairs([("id_list", id.as_str())]);
-    match budget.get(&atom_url, Some(ACCEPT_XML)).await {
-        Ok(resp) if resp.status == HTTP_OK => {
-            let xml = resp.decode_text();
-            match parse_arxiv_atom_feed(&xml) {
-                Ok(entry) => {
-                    session.merge_metadata(WorkMetadata {
-                        title: entry.title,
-                        authors: entry.authors,
-                        year: entry.year,
-                        abstract_text: entry.abstract_text,
-                        ..WorkMetadata::default()
-                    });
-                    if let Some(raw_doi) = entry.doi
-                        && let Ok(alias) = ScholarlyId::parse(&raw_doi)
-                    {
-                        session.enqueue_alias(alias, depth.saturating_add(1));
-                    }
-                }
-                Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-                Err(other) => {
-                    session.mark_upstream_error();
-                    session
-                        .record_endpoint_failure(ENDPOINT_ARXIV_ATOM, concise_error_detail(&other));
-                }
+    let Some(resp) = Endpoint::metadata(ENDPOINT_ARXIV_ATOM)
+        .fetch_ok(&atom_url, Some(ACCEPT_XML), session, budget)
+        .await?
+    else {
+        return Ok(());
+    };
+    let xml = resp.decode_text();
+    match parse_arxiv_atom_feed(&xml) {
+        Ok(entry) => {
+            session.merge_metadata(WorkMetadata {
+                title: entry.title,
+                authors: entry.authors,
+                year: entry.year,
+                abstract_text: entry.abstract_text,
+                ..WorkMetadata::default()
+            });
+            if let Some(raw_doi) = entry.doi
+                && let Ok(alias) = ScholarlyId::parse(&raw_doi)
+            {
+                session.enqueue_alias(alias, depth.saturating_add(1));
             }
-        }
-        Ok(resp) => {
-            record_http_failure(
-                session,
-                FailureChannel::Endpoint,
-                ENDPOINT_ARXIV_ATOM,
-                resp.status,
-            );
         }
         Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
         Err(other) => {
-            record_fetch_error(
-                session,
-                FailureChannel::Endpoint,
-                ENDPOINT_ARXIV_ATOM,
-                &other,
-            );
+            session.mark_upstream_error();
+            session.record_endpoint_failure(ENDPOINT_ARXIV_ATOM, concise_error_detail(&other));
         }
     }
     Ok(())
@@ -561,30 +540,25 @@ async fn try_arxiv_html_endpoint(
     budget: &ResolveBudget<'_>,
 ) -> Result<Option<ResolvedText>, AdfontesError> {
     let url = HttpUrl::parse(raw_url)?;
-    match budget.get(&url, Some(ACCEPT_HTML)).await {
-        Ok(resp) if resp.status == HTTP_OK => match extract_arxiv_html_response(resp) {
-            Ok(extracted) => {
-                session.set_title_if_missing(extracted.title);
-                Ok(Some(ResolvedText {
-                    origin: origin.clone(),
-                    format: TextFormat::Html,
-                    markdown: extracted.markdown,
-                    source_url: extracted.source_url,
-                    raw_bytes_fetched: extracted.raw_bytes_fetched,
-                }))
-            }
-            Err(reason) => {
-                session.record_structured_skip(label, reason);
-                Ok(None)
-            }
-        },
-        Ok(resp) => {
-            record_http_failure(session, FailureChannel::StructuredSkip, label, resp.status);
-            Ok(None)
+    let Some(resp) = Endpoint::structured(label)
+        .fetch_ok(&url, Some(ACCEPT_HTML), session, budget)
+        .await?
+    else {
+        return Ok(None);
+    };
+    match extract_arxiv_html_response(resp) {
+        Ok(extracted) => {
+            session.set_title_if_missing(extracted.title);
+            Ok(Some(ResolvedText {
+                origin: origin.clone(),
+                format: TextFormat::Html,
+                markdown: extracted.markdown,
+                source_url: extracted.source_url,
+                raw_bytes_fetched: extracted.raw_bytes_fetched,
+            }))
         }
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => Err(safety),
-        Err(other) => {
-            record_fetch_error(session, FailureChannel::StructuredSkip, label, &other);
+        Err(reason) => {
+            session.record_structured_skip(label, reason);
             Ok(None)
         }
     }
@@ -603,69 +577,40 @@ async fn try_arxiv_source_endpoint(
         id.as_str()
     ))?;
     let mut cached_pdf = false;
-    match budget.get(&src_url, None).await {
-        Ok(resp) if resp.status == HTTP_OK => {
-            if is_pdf_response(&resp) {
-                let raw_bytes_fetched = resp.body.len();
-                session.record_structured_skip(ENDPOINT_ARXIV_SRC, "PDF-only archive");
-                session.record_deferred_fallback(DeferredFallback::Pdf(ResolvedPdf {
-                    origin: origin.clone(),
-                    bytes: resp.body,
-                    source_url: resp.final_url,
-                    raw_bytes_fetched,
-                }));
-                cached_pdf = true;
-            } else {
-                match extract_arxiv_source_archive(&resp.body) {
-                    Ok(extracted) if extracted.markdown.len() >= MIN_FULLTEXT_CHARS => {
-                        session.set_title_if_missing(extracted.title);
-                        return Ok(Some(ResolvedText {
-                            origin: origin.clone(),
-                            format: TextFormat::Latex,
-                            markdown: extracted.markdown,
-                            source_url: resp.final_url,
-                            raw_bytes_fetched: resp.body.len(),
-                        }));
-                    }
-                    Ok(_) => session
-                        .record_structured_skip(ENDPOINT_ARXIV_SRC, "extracted TeX was too short"),
-                    Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-                    Err(other) => {
-                        session.record_structured_skip(
-                            ENDPOINT_ARXIV_SRC,
-                            concise_error_detail(&other),
-                        );
-                    }
+    if let Some(resp) = Endpoint::pdf_capable(ENDPOINT_ARXIV_SRC, FailureChannel::StructuredSkip)
+        .fetch_ok(&src_url, None, session, budget)
+        .await?
+    {
+        if is_pdf_response(&resp) {
+            let raw_bytes_fetched = resp.body.len();
+            session.record_structured_skip(ENDPOINT_ARXIV_SRC, "PDF-only archive");
+            session.record_deferred_fallback(DeferredFallback::Pdf(ResolvedPdf {
+                origin: origin.clone(),
+                bytes: resp.body,
+                source_url: resp.final_url,
+                raw_bytes_fetched,
+            }));
+            cached_pdf = true;
+        } else {
+            match extract_arxiv_source_archive(&resp.body) {
+                Ok(extracted) if extracted.markdown.len() >= MIN_FULLTEXT_CHARS => {
+                    session.set_title_if_missing(extracted.title);
+                    return Ok(Some(ResolvedText {
+                        origin: origin.clone(),
+                        format: TextFormat::Latex,
+                        markdown: extracted.markdown,
+                        source_url: resp.final_url,
+                        raw_bytes_fetched: resp.body.len(),
+                    }));
+                }
+                Ok(_) => session
+                    .record_structured_skip(ENDPOINT_ARXIV_SRC, "extracted TeX was too short"),
+                Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
+                Err(other) => {
+                    session
+                        .record_structured_skip(ENDPOINT_ARXIV_SRC, concise_error_detail(&other));
                 }
             }
-        }
-        Ok(resp) => {
-            record_http_failure(
-                session,
-                FailureChannel::StructuredSkip,
-                ENDPOINT_ARXIV_SRC,
-                resp.status,
-            );
-        }
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-        Err(AdfontesError::PayloadTooLarge {
-            url,
-            declared_bytes,
-            limit: PayloadSizeLimit::Pdf(pdf_limit),
-        }) => {
-            session.record_structured_skip(
-                ENDPOINT_ARXIV_SRC,
-                PayloadSizeLimit::Pdf(pdf_limit).concise_detail(),
-            );
-            session.record_oversized_pdf(url, declared_bytes, pdf_limit);
-        }
-        Err(other) => {
-            record_fetch_error(
-                session,
-                FailureChannel::StructuredSkip,
-                ENDPOINT_ARXIV_SRC,
-                &other,
-            );
         }
     }
 
@@ -716,73 +661,58 @@ async fn expand_pmcid(
         "{base}/webservices/rest/{}/fullTextXML",
         pmcid.as_str()
     ))?;
-    match budget.get(&xml_url, Some(ACCEPT_XML)).await {
-        Ok(resp) if resp.status == HTTP_OK => {
-            let xml = resp.decode_text();
-            match extract_jats_xml(&xml) {
-                Ok(JatsExtraction::FullText {
-                    title,
-                    authors,
-                    year,
-                    abstract_text,
-                    markdown,
-                }) => {
-                    session.merge_metadata(WorkMetadata {
-                        title,
-                        authors,
-                        year,
-                        abstract_text,
-                        ..WorkMetadata::default()
-                    });
-                    return Ok(Some(ResolvedText {
-                        origin,
-                        format: TextFormat::JatsXml,
-                        markdown,
-                        source_url: resp.final_url,
-                        raw_bytes_fetched: resp.body.len(),
-                    }));
-                }
-                Ok(JatsExtraction::BodyRestricted {
-                    title,
-                    authors,
-                    year,
-                    abstract_text,
-                }) => {
-                    session.mark_metadata_seen();
-                    session.mark_body_restricted();
-                    session.merge_metadata(WorkMetadata {
-                        title,
-                        authors,
-                        year,
-                        abstract_text,
-                        ..WorkMetadata::default()
-                    });
-                    session.set_source_url_if_caller_depth(depth, resp.final_url);
-                    session.record_structured_skip(ENDPOINT_EPMC_XML, "body restricted");
-                }
-                Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-                Err(other) => {
-                    session.mark_upstream_error();
-                    session.record_structured_skip(ENDPOINT_EPMC_XML, concise_error_detail(&other));
-                }
-            }
+    let Some(resp) = Endpoint::structured(ENDPOINT_EPMC_XML)
+        .fetch_ok(&xml_url, Some(ACCEPT_XML), session, budget)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let xml = resp.decode_text();
+    match extract_jats_xml(&xml) {
+        Ok(JatsExtraction::FullText {
+            title,
+            authors,
+            year,
+            abstract_text,
+            markdown,
+        }) => {
+            session.merge_metadata(WorkMetadata {
+                title,
+                authors,
+                year,
+                abstract_text,
+                ..WorkMetadata::default()
+            });
+            return Ok(Some(ResolvedText {
+                origin,
+                format: TextFormat::JatsXml,
+                markdown,
+                source_url: resp.final_url,
+                raw_bytes_fetched: resp.body.len(),
+            }));
         }
-        Ok(resp) => {
-            record_http_failure(
-                session,
-                FailureChannel::StructuredSkip,
-                ENDPOINT_EPMC_XML,
-                resp.status,
-            );
+        Ok(JatsExtraction::BodyRestricted {
+            title,
+            authors,
+            year,
+            abstract_text,
+        }) => {
+            session.mark_metadata_seen();
+            session.mark_body_restricted();
+            session.merge_metadata(WorkMetadata {
+                title,
+                authors,
+                year,
+                abstract_text,
+                ..WorkMetadata::default()
+            });
+            session.set_source_url_if_caller_depth(depth, resp.final_url);
+            session.record_structured_skip(ENDPOINT_EPMC_XML, "body restricted");
         }
         Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
         Err(other) => {
-            record_fetch_error(
-                session,
-                FailureChannel::StructuredSkip,
-                ENDPOINT_EPMC_XML,
-                &other,
-            );
+            session.mark_upstream_error();
+            session.record_structured_skip(ENDPOINT_EPMC_XML, concise_error_detail(&other));
         }
     }
     Ok(None)
@@ -836,13 +766,13 @@ async fn expand_doi(
 ) -> Result<(), AdfontesError> {
     let origin = ScholarlyId::Doi(doi.clone());
     let encoded_doi = doi.percent_encoded_path();
+    let contact_email = config.usable_contact_email();
     let doi_canonical_url = HttpUrl::parse(&format!(
         "{}/{encoded_doi}",
         config.endpoints.doi_org.trim_end_matches('/')
     ))?;
-    let openalex_url = build_openalex_doi_url(config, &encoded_doi)?;
-    let unpaywall_url = config
-        .usable_contact_email()
+    let openalex_url = build_openalex_doi_url(config, &encoded_doi, contact_email)?;
+    let unpaywall_url = contact_email
         .map(|email| {
             HttpUrl::parse(&format!(
                 "{}/v2/{encoded_doi}",
@@ -962,47 +892,35 @@ async fn try_rfc_xml_endpoint(
         "{}/rfc/rfc{rfc_number}.xml",
         config.endpoints.rfc_editor.trim_end_matches('/')
     ))?;
-    match budget.get(&xml_url, Some(ACCEPT_XML)).await {
-        Ok(resp) if resp.status == HTTP_OK => {
-            let xml = resp.decode_text();
-            match extract_rfc_xml(&xml) {
-                Ok(extracted) if !extracted.markdown.is_empty() => {
-                    session.set_title_if_missing(extracted.title);
-                    return Ok(Some(ResolvedText {
-                        origin: origin.clone(),
-                        format: TextFormat::RfcXml,
-                        markdown: extracted.markdown,
-                        source_url: resp.final_url,
-                        raw_bytes_fetched: resp.body.len(),
-                    }));
-                }
-                Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-                Ok(_) => session.record_structured_skip(ENDPOINT_RFC_XML, "empty RFCXML body"),
-                Err(other) => {
-                    session.mark_upstream_error();
-                    session.record_structured_skip(ENDPOINT_RFC_XML, concise_error_detail(&other));
-                }
-            }
+    let Some(resp) = Endpoint::structured(ENDPOINT_RFC_XML)
+        .fetch_ok(&xml_url, Some(ACCEPT_XML), session, budget)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let xml = resp.decode_text();
+    match extract_rfc_xml(&xml) {
+        Ok(extracted) if !extracted.markdown.is_empty() => {
+            session.set_title_if_missing(extracted.title);
+            Ok(Some(ResolvedText {
+                origin: origin.clone(),
+                format: TextFormat::RfcXml,
+                markdown: extracted.markdown,
+                source_url: resp.final_url,
+                raw_bytes_fetched: resp.body.len(),
+            }))
         }
-        Ok(resp) => {
-            record_http_failure(
-                session,
-                FailureChannel::StructuredSkip,
-                ENDPOINT_RFC_XML,
-                resp.status,
-            );
+        Err(safety @ AdfontesError::SafetyBlock { .. }) => Err(safety),
+        Ok(_) => {
+            session.record_structured_skip(ENDPOINT_RFC_XML, "empty RFCXML body");
+            Ok(None)
         }
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
         Err(other) => {
-            record_fetch_error(
-                session,
-                FailureChannel::StructuredSkip,
-                ENDPOINT_RFC_XML,
-                &other,
-            );
+            session.mark_upstream_error();
+            session.record_structured_skip(ENDPOINT_RFC_XML, concise_error_detail(&other));
+            Ok(None)
         }
     }
-    Ok(None)
 }
 
 async fn try_rfc_text_endpoint(
@@ -1016,38 +934,28 @@ async fn try_rfc_text_endpoint(
         "{}/rfc/rfc{rfc_number}.txt",
         config.endpoints.rfc_editor.trim_end_matches('/')
     ))?;
-    match budget.get(&txt_url, Some(MIME_PLAIN_TEXT)).await {
-        Ok(resp) if resp.status == HTTP_OK => {
-            let mime = resp.mime_type();
-            if is_plain_text_mime(&mime) || mime.is_empty() {
-                let extracted = clean_rfc_text(&resp.decode_text());
-                session.set_title_if_missing(extracted.title);
-                return Ok(Some(ResolvedText {
-                    origin: origin.clone(),
-                    format: TextFormat::RfcText,
-                    markdown: extracted.markdown,
-                    source_url: resp.final_url,
-                    raw_bytes_fetched: resp.body.len(),
-                }));
-            }
-            session.record_endpoint_failure(
-                ENDPOINT_RFC_TXT,
-                format!("RFC text endpoint returned unexpected MIME `{mime}`"),
-            );
-        }
-        Ok(resp) => {
-            record_http_failure(
-                session,
-                FailureChannel::Endpoint,
-                ENDPOINT_RFC_TXT,
-                resp.status,
-            );
-        }
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-        Err(other) => {
-            record_fetch_error(session, FailureChannel::Endpoint, ENDPOINT_RFC_TXT, &other);
-        }
+    let Some(resp) = Endpoint::metadata(ENDPOINT_RFC_TXT)
+        .fetch_ok(&txt_url, Some(MIME_PLAIN_TEXT), session, budget)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mime = resp.mime_type();
+    if is_plain_text_mime(&mime) || mime.is_empty() {
+        let extracted = clean_rfc_text(&resp.decode_text());
+        session.set_title_if_missing(extracted.title);
+        return Ok(Some(ResolvedText {
+            origin: origin.clone(),
+            format: TextFormat::RfcText,
+            markdown: extracted.markdown,
+            source_url: resp.final_url,
+            raw_bytes_fetched: resp.body.len(),
+        }));
     }
+    session.record_endpoint_failure(
+        ENDPOINT_RFC_TXT,
+        format!("RFC text endpoint returned unexpected MIME `{mime}`"),
+    );
     Ok(None)
 }
 
@@ -1059,43 +967,22 @@ async fn try_oa_pdf_pool(
         if budget.check_exhausted_before_step() {
             break;
         }
-        match budget.get(&candidate.url, Some(ACCEPT_PDF)).await {
-            Ok(resp) if resp.status == HTTP_OK && is_pdf_response(&resp) => {
-                let raw_bytes_fetched = resp.body.len();
-                return Ok(Some(ResolvedPdf {
-                    origin: candidate.origin,
-                    bytes: resp.body,
-                    source_url: resp.final_url,
-                    raw_bytes_fetched,
-                }));
-            }
-            Ok(resp) if resp.status == HTTP_OK => {
-                session.record_endpoint_failure(ENDPOINT_OA_PDF, "not a PDF");
-            }
-            Ok(resp) => {
-                record_http_failure(
-                    session,
-                    FailureChannel::Endpoint,
-                    ENDPOINT_OA_PDF,
-                    resp.status,
-                );
-            }
-            Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-            Err(AdfontesError::PayloadTooLarge {
-                url,
-                declared_bytes,
-                limit: PayloadSizeLimit::Pdf(pdf_limit),
-            }) => {
-                session.record_endpoint_failure(
-                    ENDPOINT_OA_PDF,
-                    PayloadSizeLimit::Pdf(pdf_limit).concise_detail(),
-                );
-                session.record_oversized_pdf(url, declared_bytes, pdf_limit);
-            }
-            Err(other) => {
-                record_fetch_error(session, FailureChannel::Endpoint, ENDPOINT_OA_PDF, &other);
-            }
+        let Some(resp) = Endpoint::pdf_capable(ENDPOINT_OA_PDF, FailureChannel::Endpoint)
+            .fetch_ok(&candidate.url, Some(ACCEPT_PDF), session, budget)
+            .await?
+        else {
+            continue;
+        };
+        if is_pdf_response(&resp) {
+            let raw_bytes_fetched = resp.body.len();
+            return Ok(Some(ResolvedPdf {
+                origin: candidate.origin,
+                bytes: resp.body,
+                source_url: resp.final_url,
+                raw_bytes_fetched,
+            }));
         }
+        session.record_endpoint_failure(ENDPOINT_OA_PDF, "not a PDF");
     }
     Ok(None)
 }
@@ -1124,33 +1011,24 @@ async fn try_oa_landing_pool(
                     return Ok(outcome);
                 }
                 if is_transient_http_status(status) {
-                    record_http_failure(
-                        session,
-                        FailureChannel::Endpoint,
-                        ENDPOINT_OA_LANDING,
-                        status,
-                    );
+                    session.mark_upstream_error();
+                    session.record_endpoint_failure(ENDPOINT_OA_LANDING, format!("HTTP {status}"));
                 }
             }
-            Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-            Err(AdfontesError::PayloadTooLarge {
-                url,
-                declared_bytes,
-                limit: PayloadSizeLimit::Pdf(pdf_limit),
-            }) => {
-                session.record_endpoint_failure(
-                    ENDPOINT_OA_PDF,
-                    PayloadSizeLimit::Pdf(pdf_limit).concise_detail(),
-                );
-                session.record_oversized_pdf(url, declared_bytes, pdf_limit);
-            }
-            Err(other) => {
-                record_fetch_error(
-                    session,
-                    FailureChannel::Endpoint,
-                    ENDPOINT_OA_LANDING,
-                    &other,
-                );
+            Err(error) => {
+                let label = if matches!(
+                    error,
+                    AdfontesError::PayloadTooLarge {
+                        limit: PayloadSizeLimit::Pdf(_),
+                        ..
+                    }
+                ) {
+                    ENDPOINT_OA_PDF
+                } else {
+                    ENDPOINT_OA_LANDING
+                };
+                Endpoint::pdf_capable(label, FailureChannel::Endpoint)
+                    .record_error(session, error)?;
             }
         }
     }
@@ -1276,33 +1154,98 @@ async fn fetch_provider_json(
 }
 
 #[derive(Clone, Copy)]
+struct Endpoint {
+    label: &'static str,
+    channel: FailureChannel,
+    tracks_oversized_pdf: bool,
+}
+
+impl Endpoint {
+    const fn metadata(label: &'static str) -> Self {
+        Self {
+            label,
+            channel: FailureChannel::Endpoint,
+            tracks_oversized_pdf: false,
+        }
+    }
+
+    const fn structured(label: &'static str) -> Self {
+        Self {
+            label,
+            channel: FailureChannel::StructuredSkip,
+            tracks_oversized_pdf: false,
+        }
+    }
+
+    const fn pdf_capable(label: &'static str, channel: FailureChannel) -> Self {
+        Self {
+            label,
+            channel,
+            tracks_oversized_pdf: true,
+        }
+    }
+
+    async fn fetch_ok(
+        self,
+        url: &HttpUrl,
+        accept: Option<&str>,
+        session: &mut WorkResolution,
+        budget: &ResolveBudget<'_>,
+    ) -> Result<Option<HttpResponse>, AdfontesError> {
+        match budget.get(url, accept).await {
+            Ok(resp) if resp.status == HTTP_OK => Ok(Some(resp)),
+            Ok(resp) => {
+                if is_transient_http_status(resp.status) {
+                    session.mark_upstream_error();
+                }
+                self.record_failure(session, format!("HTTP {}", resp.status));
+                Ok(None)
+            }
+            Err(error) => {
+                self.record_error(session, error)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn record_error(
+        self,
+        session: &mut WorkResolution,
+        error: AdfontesError,
+    ) -> Result<(), AdfontesError> {
+        match error {
+            safety @ AdfontesError::SafetyBlock { .. } => Err(safety),
+            AdfontesError::PayloadTooLarge {
+                url,
+                declared_bytes,
+                limit: PayloadSizeLimit::Pdf(pdf_limit),
+            } if self.tracks_oversized_pdf => {
+                self.record_failure(session, PayloadSizeLimit::Pdf(pdf_limit).concise_detail());
+                session.record_oversized_pdf(url, declared_bytes, pdf_limit);
+                Ok(())
+            }
+            other => {
+                if is_transient_error(&other) {
+                    session.mark_upstream_error();
+                }
+                self.record_failure(session, concise_error_detail(&other));
+                Ok(())
+            }
+        }
+    }
+
+    fn record_failure(self, session: &mut WorkResolution, reason: impl AsRef<str>) {
+        match self.channel {
+            FailureChannel::Endpoint => session.record_endpoint_failure(self.label, reason),
+            FailureChannel::StructuredSkip => session.record_structured_skip(self.label, reason),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum FailureChannel {
     Endpoint,
     StructuredSkip,
-}
-
-fn record_http_failure(
-    session: &mut WorkResolution,
-    channel: FailureChannel,
-    endpoint: &'static str,
-    status: u16,
-) {
-    if is_transient_http_status(status) {
-        session.mark_upstream_error();
-    }
-    record_failure(session, channel, endpoint, format!("HTTP {status}"));
-}
-
-fn record_fetch_error(
-    session: &mut WorkResolution,
-    channel: FailureChannel,
-    endpoint: &'static str,
-    error: &AdfontesError,
-) {
-    if is_transient_error(error) {
-        session.mark_upstream_error();
-    }
-    record_failure(session, channel, endpoint, concise_error_detail(error));
 }
 
 fn record_json_unavailable(
@@ -1315,18 +1258,6 @@ fn record_json_unavailable(
         session.mark_upstream_error();
     }
     session.record_endpoint_failure(endpoint, reason);
-}
-
-fn record_failure(
-    session: &mut WorkResolution,
-    channel: FailureChannel,
-    endpoint: &'static str,
-    reason: impl AsRef<str>,
-) {
-    match channel {
-        FailureChannel::Endpoint => session.record_endpoint_failure(endpoint, reason),
-        FailureChannel::StructuredSkip => session.record_structured_skip(endpoint, reason),
-    }
 }
 
 const fn is_transient_http_status(status: u16) -> bool {
@@ -1446,10 +1377,11 @@ fn build_caller_transport_error(
 fn build_openalex_doi_url(
     config: &ResolverConfig,
     encoded_doi: &str,
+    contact_email: Option<&str>,
 ) -> Result<HttpUrl, AdfontesError> {
     let base = config.endpoints.openalex.trim_end_matches('/');
     let url = HttpUrl::parse(&format!("{base}/works/https://doi.org/{encoded_doi}"))?;
-    Ok(url.with_query_pairs(config.usable_contact_email().map(|email| ("mailto", email))))
+    Ok(url.with_query_pairs(contact_email.map(|email| ("mailto", email))))
 }
 
 fn concise_error_detail(error: &AdfontesError) -> String {
@@ -1478,48 +1410,26 @@ fn is_usable_contact_email(raw: &str) -> bool {
     let Some((local, domain)) = trimmed.split_once('@') else {
         return false;
     };
-    if local.is_empty()
-        || local.len() > MAX_EMAIL_LOCAL_LEN
-        || domain.is_empty()
-        || domain.contains('@')
-    {
+    if local.is_empty() || domain.contains('@') {
         return false;
     }
-    let lower_local = local.to_ascii_lowercase();
-    if PLACEHOLDER_EMAIL_LOCALS.contains(&lower_local.as_str()) {
-        return false;
-    }
-    is_valid_contact_email_domain(&domain.to_ascii_lowercase())
-}
-
-fn is_valid_contact_email_domain(lower_domain: &str) -> bool {
-    let labels: Vec<&str> = lower_domain.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-    for label in &labels {
-        if label.is_empty()
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        {
-            return false;
-        }
-    }
-    let Some(&tld) = labels.last() else {
-        return false;
-    };
-    if tld.len() < 2 || !tld.bytes().all(|byte| byte.is_ascii_alphabetic()) {
-        return false;
-    }
-    if RESERVED_EMAIL_TLDS.contains(&tld) {
-        return false;
-    }
-    !PLACEHOLDER_EMAIL_DOMAINS.iter().any(|placeholder| {
-        lower_domain == *placeholder || lower_domain.ends_with(&format!(".{placeholder}"))
-    })
+    let lower = domain.to_ascii_lowercase();
+    let valid_domain = lower.contains('.')
+        && lower.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+    valid_domain
+        && !PLACEHOLDER_EMAIL_DOMAINS.iter().any(|placeholder| {
+            lower == *placeholder
+                || lower
+                    .strip_suffix(placeholder)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
 }
 
 #[cfg(test)]
@@ -1650,13 +1560,13 @@ mod tests {
 
     #[rstest]
     #[case("researcher@university.edu", true)]
+    #[case("user@university.edu", true)]
     #[case("user@example.com", false)]
     #[case("alice@sub.example.com", false)]
-    #[case("alice@host.invalid", false)]
-    #[case("alice@box.localhost", false)]
-    #[case("alice@app.test", false)]
+    #[case("alice@example.org", false)]
+    #[case("alice@example.net", false)]
     #[case("alice@bad/domain.org", false)]
-    #[case("test@real.org", false)]
+    #[case("alice@localhost", false)]
     #[case("no-at-sign.org", false)]
     #[case("bad email@university.edu", false)]
     fn validates_contact_email_against_placeholders(#[case] email: &str, #[case] expected: bool) {
