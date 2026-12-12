@@ -892,19 +892,19 @@ impl PageSpan {
         let Some(start_page) = NonZeroU32::new(start) else {
             return Err(AdfontesError::InvalidTarget {
                 input: raw_repr,
-                reason: "start_page must be >= 1".to_owned(),
+                reason: "start page must be >= 1".to_owned(),
             });
         };
         let Some(end_page) = NonZeroU32::new(end) else {
             return Err(AdfontesError::InvalidTarget {
                 input: raw_repr,
-                reason: "end_page must be >= 1".to_owned(),
+                reason: "end page must be >= 1".to_owned(),
             });
         };
         if end < start {
             return Err(AdfontesError::InvalidTarget {
                 input: raw_repr,
-                reason: "end_page must be >= start_page".to_owned(),
+                reason: "end page must be >= start page".to_owned(),
             });
         }
         let count = end - start + 1;
@@ -950,7 +950,7 @@ impl PageSpan {
             return Err(AdfontesError::InvalidTarget {
                 input: self.to_string(),
                 reason: format!(
-                    "start_page {} exceeds PDF page count {total_pages}",
+                    "start page {} exceeds PDF page count {total_pages}",
                     self.start.get()
                 ),
             });
@@ -1012,14 +1012,14 @@ impl PdfByteLimit {
         if mib == 0 {
             return Err(AdfontesError::InvalidTarget {
                 input: mib.to_string(),
-                reason: format!("max_pdf_mib must be between 1 and {MAX_ALLOWED_PDF_MIB}"),
+                reason: format!("PDF size limit must be between 1 and {MAX_ALLOWED_PDF_MIB} MiB"),
             });
         }
         if mib > MAX_ALLOWED_PDF_MIB {
             return Err(AdfontesError::InvalidTarget {
                 input: mib.to_string(),
                 reason: format!(
-                    "max_pdf_mib ({mib} MiB) exceeds the {MAX_ALLOWED_PDF_MIB} MiB maximum ceiling"
+                    "PDF size limit ({mib} MiB) exceeds the {MAX_ALLOWED_PDF_MIB} MiB maximum ceiling"
                 ),
             });
         }

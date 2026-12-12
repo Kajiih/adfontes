@@ -61,12 +61,21 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
           files=(dist/*)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            if (( ${#files[@]} > 0 )); then
-              gh release upload "$TAG" "${files[@]}" --clobber
+          if (( ${#files[@]} == 0 )); then
+            echo "No release assets found in dist/" >&2
+            exit 1
+          fi
+          for file in "${files[@]}"; do
+            if [[ ! -f "$file" ]]; then
+              echo "Unexpected non-file release asset: $file" >&2
+              exit 1
             fi
+          done
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
           else
             gh release create "$TAG" "${files[@]}" --generate-notes --title "$TAG"
           fi

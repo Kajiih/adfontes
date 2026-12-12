@@ -1,12 +1,12 @@
 //! Newline-delimited JSON-RPC 2.0 stdio Model Context Protocol (MCP) server.
 //!
-//! Supports MCP protocol revisions `2025-11-25` and `2025-06-18`, exposing read-only `fetch` and
-//! `slice_pdf` tools over bounded (`<= 1 MiB`) newline-delimited frames. Rejects JSON-RPC batch
-//! arrays, reports tool argument validation failures as Tool Execution Errors (`isError: true` per
-//! MCP SEP-1303) while keeping `-32602` for malformed `CallToolRequest` envelopes and unknown
-//! tools, distinguishes notifications (absent `id`) from `"id": null`, retries interrupted
-//! (`EINTR`) reads unless signaled to stop, and treats `BrokenPipe` (`EPIPE`) on stdout as a clean
-//! exit.
+//! Supports MCP protocol revisions `2025-11-25` and `2025-06-18`, exposing non-destructive,
+//! idempotent `fetch` and `slice_pdf` staging tools over bounded (`<= 1 MiB`) newline-delimited
+//! frames. Rejects JSON-RPC batch arrays and incoming `"id": null` requests (`-32600` per MCP),
+//! reports tool argument validation failures as Tool Execution Errors (`isError: true` per MCP
+//! SEP-1303) while keeping `-32602` for malformed `CallToolRequest` envelopes and unknown tools,
+//! treats absent `id` as a notification, retries interrupted (`EINTR`) reads unless signaled to
+//! stop, and treats `BrokenPipe` (`EPIPE`) on stdout as a clean exit.
 
 architecture_component!(Mcp);
 
@@ -21,7 +21,9 @@ use crate::model::{
     AdfontesError, DEFAULT_MAX_PDF_MIB, ExtractedDocument, MAX_ALLOWED_PDF_MIB, PageSpan,
     ParsedTarget, PdfByteLimit,
 };
-use crate::stage::{StagingPolicy, slice_staged_pdf, stage_document, validate_staging_dir_policy};
+use crate::stage::{
+    StagingPolicy, slice_staged_pdf, stage_document_in_plan, validate_staging_dir_policy,
+};
 
 const PROTOCOL_V2025_11_25: &str = "2025-11-25";
 const PROTOCOL_V2025_06_18: &str = "2025-06-18";
@@ -74,13 +76,22 @@ const MESSAGE_NOT_INITIALIZED: &str = "Server is not initialized; send `initiali
 
 const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
 
+/// Outcome of an interruptible retrieval call made on behalf of an MCP `fetch` tool invocation.
+#[derive(Debug)]
+pub enum FetchOutcome {
+    /// Retrieval produced an extracted document ready for confined staging.
+    Document(Box<ExtractedDocument>),
+    /// Host stop signal tripped during retrieval; exit cleanly without writing an error frame.
+    Interrupted,
+}
+
 /// Runs the stdio MCP server loop while consulting `should_stop` whenever a read is interrupted by
 /// a signal (`io::ErrorKind::Interrupted`) or during async retrieval polling inside `fetcher`.
 ///
-/// If `should_stop` returns `true` on `EINTR` or `fetcher` signals cancellation by returning
-/// [`AdfontesError::Io`] with `io::ErrorKind::Interrupted` (for example, a pending Python `SIGINT`),
-/// the server returns `Ok(())` cleanly without writing an error frame; if `should_stop` returns
-/// `false` on `EINTR` (for example, `SIGWINCH` or `SIGCHLD`), the read is retried.
+/// If `should_stop` returns `true` on `EINTR` or `fetcher` returns
+/// [`FetchOutcome::Interrupted`] (for example, on a pending Python `SIGINT`), the server returns
+/// `Ok(())` cleanly without writing an error frame; if `should_stop` returns `false` on `EINTR`
+/// (for example, `SIGWINCH` or `SIGCHLD`), the read is retried.
 ///
 /// # Errors
 ///
@@ -99,7 +110,7 @@ where
         &ParsedTarget,
         PdfByteLimit,
         &mut dyn FnMut() -> bool,
-    ) -> Result<ExtractedDocument, AdfontesError>,
+    ) -> Result<FetchOutcome, AdfontesError>,
     S: FnMut() -> bool,
 {
     let mut session = McpSession {
@@ -160,7 +171,7 @@ where
         &ParsedTarget,
         PdfByteLimit,
         &mut dyn FnMut() -> bool,
-    ) -> Result<ExtractedDocument, AdfontesError>,
+    ) -> Result<FetchOutcome, AdfontesError>,
     S: FnMut() -> bool,
 {
     fn handle_raw_frame(&mut self, frame_bytes: &[u8]) -> Result<Option<Value>, McpInterrupted> {
@@ -330,42 +341,32 @@ where
             }
         };
 
-        let target = match ParsedTarget::parse(args.target) {
-            Ok(parsed) => parsed,
-            Err(error) => return Ok(tool_text_response(request_id, &error.to_string(), true)),
-        };
-        let pdf_limit = match args
-            .max_pdf_mib
-            .map_or(Ok(PdfByteLimit::DEFAULT), PdfByteLimit::from_mib)
-        {
-            Ok(limit) => limit,
-            Err(error) => return Ok(tool_text_response(request_id, &error.to_string(), true)),
-        };
-        let output_path = args.output_dir.map(Path::new);
-        if let Err(error) = validate_staging_dir_policy(output_path, self.staging_policy) {
-            return Ok(tool_text_response(request_id, &error.to_string(), true));
+        match self.run_fetch_args(&args) {
+            Ok(Some(compact_index)) => Ok(tool_text_response(request_id, &compact_index, false)),
+            Ok(None) => Err(McpInterrupted),
+            Err(error) => Ok(tool_text_response(request_id, &error.to_string(), true)),
         }
-        let extracted = match (self.fetcher)(&target, pdf_limit, &mut *self.should_stop) {
-            Ok(document) => document,
-            Err(AdfontesError::Io { source, .. })
-                if source.kind() == io::ErrorKind::Interrupted =>
-            {
-                return Err(McpInterrupted);
-            }
-            Err(error) => return Ok(tool_text_response(request_id, &error.to_string(), true)),
+    }
+
+    fn run_fetch_args(&mut self, args: &FetchArgs<'_>) -> Result<Option<String>, AdfontesError> {
+        let target = ParsedTarget::parse(args.target)?;
+        let pdf_limit = args
+            .max_pdf_mib
+            .map_or(Ok(PdfByteLimit::DEFAULT), PdfByteLimit::from_mib)?;
+        let staging_plan =
+            validate_staging_dir_policy(args.output_dir.map(Path::new), self.staging_policy)?;
+        let FetchOutcome::Document(extracted) =
+            (self.fetcher)(&target, pdf_limit, &mut *self.should_stop)?
+        else {
+            return Ok(None);
         };
-        Ok(
-            match stage_document(
-                &target,
-                extracted,
-                output_path,
-                args.include_pdf_index.unwrap_or(true),
-                self.staging_policy,
-            ) {
-                Ok(staged) => tool_text_response(request_id, &staged.compact_index, false),
-                Err(error) => tool_text_response(request_id, &error.to_string(), true),
-            },
-        )
+        let staged = stage_document_in_plan(
+            &target,
+            *extracted,
+            &staging_plan,
+            args.include_pdf_index.unwrap_or(true),
+        )?;
+        Ok(Some(staged.compact_index))
     }
 
     fn execute_slice_pdf_tool(&self, request_id: &Value, arguments: &Map<String, Value>) -> Value {
@@ -380,21 +381,22 @@ where
             }
         };
 
-        let end_page = args.end_page.unwrap_or(args.start_page);
-        let span = match PageSpan::new(args.start_page.get(), end_page.get()) {
-            Ok(valid_span) => valid_span,
-            Err(error) => return tool_text_response(request_id, &error.to_string(), true),
-        };
-        let output_path = args.output_dir.map(Path::new);
-        match slice_staged_pdf(
-            Path::new(args.pdf_path),
-            span,
-            output_path,
-            self.staging_policy,
-        ) {
-            Ok(slice) => tool_text_response(request_id, &slice.summary, false),
+        match self.run_slice_pdf_args(&args) {
+            Ok(summary) => tool_text_response(request_id, &summary, false),
             Err(error) => tool_text_response(request_id, &error.to_string(), true),
         }
+    }
+
+    fn run_slice_pdf_args(&self, args: &SlicePdfArgs<'_>) -> Result<String, AdfontesError> {
+        let end_page = args.end_page.unwrap_or(args.start_page);
+        let span = PageSpan::new(args.start_page.get(), end_page.get())?;
+        let slice = slice_staged_pdf(
+            Path::new(args.pdf_path),
+            span,
+            args.output_dir.map(Path::new),
+            self.staging_policy,
+        )?;
+        Ok(slice.summary)
     }
 }
 
@@ -498,19 +500,18 @@ struct JsonRpcCall<'a> {
 }
 
 fn parse_jsonrpc_call(object: &Map<String, Value>) -> Result<JsonRpcCall<'_>, Value> {
-    let has_id = object.contains_key(FIELD_ID);
-    let validated_id = if has_id {
-        let raw_id = object.get(FIELD_ID).cloned().unwrap_or(Value::Null);
-        if !is_valid_jsonrpc_id(&raw_id) {
-            return Err(jsonrpc_error(
-                &Value::Null,
-                ERROR_INVALID_REQUEST,
-                "JSON-RPC `id` must be a string, integer, or null",
-            ));
+    let validated_id = match object.get(FIELD_ID) {
+        Some(raw_id) => {
+            if !is_valid_jsonrpc_id(raw_id) {
+                return Err(jsonrpc_error(
+                    &Value::Null,
+                    ERROR_INVALID_REQUEST,
+                    "JSON-RPC `id` must be a string or integer",
+                ));
+            }
+            Some(raw_id.clone())
         }
-        Some(raw_id)
-    } else {
-        None
+        None => None,
     };
 
     if object.get(FIELD_JSONRPC).and_then(Value::as_str) != Some(JSONRPC_VERSION) {
@@ -550,9 +551,9 @@ fn parse_jsonrpc_call(object: &Map<String, Value>) -> Result<JsonRpcCall<'_>, Va
 
 fn is_valid_jsonrpc_id(value: &Value) -> bool {
     match value {
-        Value::Null | Value::String(_) => true,
+        Value::String(_) => true,
         Value::Number(number) => number.is_i64() || number.is_u64(),
-        Value::Bool(_) | Value::Array(_) | Value::Object(_) => false,
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => false,
     }
 }
 
@@ -688,7 +689,7 @@ fn tool_definition(
         },
         "annotations": {
             FIELD_TITLE: title,
-            "readOnlyHint": true,
+            "readOnlyHint": false,
             "destructiveHint": false,
             "idempotentHint": true,
             "openWorldHint": open_world_hint,
@@ -850,7 +851,7 @@ mod tests {
         target: &ParsedTarget,
         _pdf_limit: PdfByteLimit,
         _should_stop: &mut dyn FnMut() -> bool,
-    ) -> Result<ExtractedDocument, AdfontesError> {
+    ) -> Result<FetchOutcome, AdfontesError> {
         Err(AdfontesError::Transport {
             url: format!("{target:?}"),
             detail: "unexpected fetch call in unit test".to_owned(),
@@ -863,7 +864,7 @@ mod tests {
             &ParsedTarget,
             PdfByteLimit,
             &mut dyn FnMut() -> bool,
-        ) -> Result<ExtractedDocument, AdfontesError>,
+        ) -> Result<FetchOutcome, AdfontesError>,
     {
         let mut output = Vec::new();
         serve_io_until(
@@ -947,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_null_id_request_from_absent_id_notification() {
+    fn rejects_null_id_request_while_ignoring_absent_id_notification() {
         let input = indoc! {r#"
             {"jsonrpc":"2.0","method":"ping"}
             {"jsonrpc":"2.0","id":null,"method":"ping"}
@@ -956,7 +957,7 @@ mod tests {
         let responses = run_sandbox_session(input);
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].get("id"), Some(&Value::Null));
-        assert_eq!(responses[0].get("result"), Some(&json!({})));
+        assert_eq!(responses[0].pointer("/error/code"), Some(&json!(-32600)));
     }
 
     #[test]
@@ -1001,6 +1002,10 @@ mod tests {
                     tool.pointer("/title").and_then(Value::as_str),
                     tool.pointer("/annotations/readOnlyHint")
                         .and_then(Value::as_bool),
+                    tool.pointer("/annotations/destructiveHint")
+                        .and_then(Value::as_bool),
+                    tool.pointer("/annotations/idempotentHint")
+                        .and_then(Value::as_bool),
                     tool.pointer("/annotations/openWorldHint")
                         .and_then(Value::as_bool),
                 )
@@ -1012,12 +1017,16 @@ mod tests {
                 (
                     Some("fetch"),
                     Some("Fetch Literature"),
+                    Some(false),
+                    Some(false),
                     Some(true),
-                    Some(true)
+                    Some(true),
                 ),
                 (
                     Some("slice_pdf"),
                     Some("Slice Staged PDF"),
+                    Some(false),
+                    Some(false),
                     Some(true),
                     Some(false),
                 ),
@@ -1285,7 +1294,7 @@ mod tests {
         let responses =
             run_mcp_session_with(&input, &policy, |_target, _pdf_limit, _should_stop| {
                 fetcher_hits.fetch_add(1, Ordering::SeqCst);
-                Ok(ExtractedDocument {
+                Ok(FetchOutcome::Document(Box::new(ExtractedDocument {
                     metadata: WorkMetadata {
                         title: Some("Grounded Paper".to_owned()),
                         source_url: HttpUrl::parse("https://example.org/paper.md").ok(),
@@ -1296,7 +1305,7 @@ mod tests {
                         markdown: body.to_owned(),
                     },
                     raw_bytes_fetched: body.len(),
-                })
+                })))
             });
         let summary = responses[2]
             .pointer("/result/content/0/text")
@@ -1333,10 +1342,7 @@ mod tests {
 
         let responses =
             run_mcp_session_with(&input, &policy, |_target, _pdf_limit, _should_stop| {
-                Err(AdfontesError::Io {
-                    context: "interrupted during network I/O".to_owned(),
-                    source: io::Error::new(io::ErrorKind::Interrupted, "operation interrupted"),
-                })
+                Ok(FetchOutcome::Interrupted)
             });
 
         assert_eq!(responses.len(), 1);
@@ -1433,40 +1439,6 @@ mod tests {
     }
 
     #[test]
-    fn stops_cleanly_without_error_frame_when_fetcher_interrupted() {
-        let sandbox = TestSandbox::new();
-        let policy = sandbox.policy();
-        let fetch_call = indoc! {r#"
-            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}
-            {"jsonrpc":"2.0","method":"notifications/initialized"}
-            {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740"}}}
-        "#};
-        let mut output = Vec::new();
-
-        serve_io_until(
-            Cursor::new(fetch_call.as_bytes()),
-            &mut output,
-            &policy,
-            |_target, _pdf_limit, _should_stop| {
-                Err(AdfontesError::Io {
-                    context: "polling interrupted fetch".to_owned(),
-                    source: io::Error::new(io::ErrorKind::Interrupted, "SIGINT"),
-                })
-            },
-            || false,
-        )
-        .unwrap();
-
-        let text = String::from_utf8(output).unwrap();
-        let responses: Vec<Value> = text
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .collect();
-        assert_eq!(responses.len(), 1);
-        assert_eq!(responses[0].get("id"), Some(&json!(1)));
-    }
-    #[test]
     fn fetch_pdf_surfaces_companion_extracted_text_and_layer_status() {
         let sandbox = TestSandbox::new();
         let (policy, seed_pdf_location) = setup_staged_sample_pdf(
@@ -1497,7 +1469,7 @@ mod tests {
 
         let responses =
             run_mcp_session_with(&input, &policy, |_target, _pdf_limit, _should_stop| {
-                Ok(ExtractedDocument {
+                Ok(FetchOutcome::Document(Box::new(ExtractedDocument {
                     metadata: WorkMetadata {
                         title: Some("Preprint PDF".to_owned()),
                         ..WorkMetadata::default()
@@ -1507,7 +1479,7 @@ mod tests {
                         fallback_skips: Vec::new(),
                     },
                     raw_bytes_fetched: pdf_bytes.len(),
-                })
+                })))
             });
         let fetch_text = responses[1]
             .pointer("/result/content/0/text")
@@ -1569,7 +1541,7 @@ mod tests {
 
         let responses = run_mcp_session_with(&input, &policy, |_target, pdf_limit, _stop| {
             captured_limit.set(Some(pdf_limit.bytes()));
-            Ok(ExtractedDocument {
+            Ok(FetchOutcome::Document(Box::new(ExtractedDocument {
                 metadata: WorkMetadata::default(),
                 payload: ExtractedPayload::FullText {
                     format: TextFormat::Markdown,
@@ -1581,7 +1553,7 @@ mod tests {
                     .to_owned(),
                 },
                 raw_bytes_fetched: 16,
-            })
+            })))
         });
 
         assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(false)));

@@ -43,7 +43,7 @@ class McpInterruptOutcome:
 
 @pytest.fixture(scope="session")
 def mcp_roundtrip(installed_venv: Venv) -> McpRoundtrip:
-    """Run one initialize/tools-list/ping/batch session and return its outcome and replies."""
+    """Run one initialize/tools-list/null-id/batch session and return its outcome and replies."""
     frames = (
         "\n".join(
             [
@@ -97,14 +97,14 @@ def test_mcp_handshake_and_tools_list(mcp_roundtrip: McpRoundtrip) -> None:
     assert [tool["name"] for tool in tools] == ["fetch", "slice_pdf"]
 
 
-def test_mcp_null_id_ping(mcp_roundtrip: McpRoundtrip) -> None:
-    """Verify null-id JSON-RPC ping returns an empty object with preserved null id."""
+def test_mcp_null_id_rejected(mcp_roundtrip: McpRoundtrip) -> None:
+    """Verify incoming null-id requests are rejected with `-32600` per MCP."""
     assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, (
         mcp_roundtrip.outcome.stderr
     )
-    _, _, ping_reply, _ = mcp_roundtrip.replies
-    assert ping_reply["id"] is None
-    assert ping_reply["result"] == {}
+    _, _, null_id_reply, _ = mcp_roundtrip.replies
+    assert null_id_reply["id"] is None
+    assert null_id_reply["error"]["code"] == -32600
 
 
 def test_mcp_batch_rejection(mcp_roundtrip: McpRoundtrip) -> None:

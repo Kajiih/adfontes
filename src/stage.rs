@@ -43,8 +43,8 @@ pub struct StagedPdfSlice {
     pub summary: String,
 }
 
-/// Stages an already-resolved [`ExtractedDocument`] with per-file atomic (`0600`) writes inside
-/// a confined staging directory and builds its bounded (`<= 3,600 B`) navigation manifest.
+/// Stages an already-resolved [`ExtractedDocument`] into a pre-validated [`ValidatedStagingPlan`]
+/// with per-file atomic (`0600`) writes and builds its bounded (`<= 3,600 B`) navigation manifest.
 ///
 /// For PDF payloads, validates, indexes, and prepares any companion `<slug>.extracted.md` text
 /// file in memory before creating directories or writing files, removes any stale companion
@@ -53,29 +53,10 @@ pub struct StagedPdfSlice {
 ///
 /// # Errors
 ///
-/// Returns [`AdfontesError::SafetyBlock`] if the target staging directory fails confinement or
-/// ownership checks or if a PDF exceeds decompression or `CMap` bounds,
-/// [`AdfontesError::Extraction`] if PDF indexing fails, or [`AdfontesError::Io`] on local
-/// filesystem write or stale-file cleanup failures.
-pub fn stage_document(
-    target: &ParsedTarget,
-    doc: ExtractedDocument,
-    output_dir: Option<&Path>,
-    include_pdf_index: bool,
-    policy: &StagingPolicy,
-) -> Result<StagedResult, AdfontesError> {
-    let plan = validate_staging_dir_policy(output_dir, policy)?;
-    stage_document_in_plan(target, doc, &plan, include_pdf_index)
-}
-
-/// Stages an already-resolved [`ExtractedDocument`] into a pre-validated [`ValidatedStagingPlan`]
-/// without re-evaluating staging root confinement policy.
-///
-/// # Errors
-///
 /// Returns [`AdfontesError::SafetyBlock`] if directory materialization detects a symlink/UID
 /// violation or if a PDF exceeds decompression or `CMap` bounds, [`AdfontesError::Extraction`] if
-/// PDF indexing fails, or [`AdfontesError::Io`] on local filesystem write or cleanup failures.
+/// PDF indexing fails, or [`AdfontesError::Io`] on local filesystem write or stale-file cleanup
+/// failures.
 pub fn stage_document_in_plan(
     target: &ParsedTarget,
     doc: ExtractedDocument,
@@ -277,6 +258,17 @@ mod tests {
     fn assert_owner_only_file(path: &Path) {
         let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    fn stage_document(
+        target: &ParsedTarget,
+        doc: ExtractedDocument,
+        output_dir: Option<&Path>,
+        include_pdf_index: bool,
+        policy: &StagingPolicy,
+    ) -> Result<StagedResult, AdfontesError> {
+        let plan = validate_staging_dir_policy(output_dir, policy)?;
+        stage_document_in_plan(target, doc, &plan, include_pdf_index)
     }
 
     #[test]

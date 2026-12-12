@@ -10,10 +10,12 @@ use std::time::Duration;
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Parser, Subcommand};
 
-use crate::mcp::serve_io_until;
-use crate::model::{AdfontesError, ExtractedDocument, PageSpan, ParsedTarget, PdfByteLimit};
+use crate::mcp::{FetchOutcome, serve_io_until};
+use crate::model::{AdfontesError, MAX_ALLOWED_PDF_MIB, PageSpan, ParsedTarget, PdfByteLimit};
 use crate::resolve::{ResolverConfig, resolve_target};
-use crate::stage::{StagingPolicy, slice_staged_pdf, stage_document, validate_staging_dir_policy};
+use crate::stage::{
+    StagingPolicy, slice_staged_pdf, stage_document_in_plan, validate_staging_dir_policy,
+};
 use crate::transport::{HttpClient, TransportConfig};
 
 const INTERRUPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -141,7 +143,6 @@ where
     });
     match outcome {
         Ok(()) => EXIT_OK,
-        Err(_) if stopped.get() => EXIT_OK,
         Err(error) => {
             let message = format!("adfontes: {error}\n");
             write_stderr_best_effort(&mut stderr, &message);
@@ -175,16 +176,16 @@ enum CliCommand {
         #[arg(long = "no-pdf-index")]
         no_pdf_index: bool,
         /// Maximum PDF download size in MiB (`1..=256`, default `100`).
-        #[arg(long = "max-pdf-mib")]
-        max_pdf_mib: Option<u16>,
+        #[arg(long = "max-pdf-mib", value_parser = parse_cli_max_pdf_mib)]
+        max_pdf_mib: Option<PdfByteLimit>,
     },
     /// Extract a lossless 1..=8-page vector PDF slice and companion extracted text from a confined staged PDF.
     SlicePdf {
         /// Path to a confined staged PDF file.
         pdf_path: PathBuf,
         /// 1-indexed page or inclusive range (`N` or `START-END`, max 8 pages).
-        #[arg(short = 'p', long = "pages")]
-        pages: String,
+        #[arg(short = 'p', long = "pages", value_parser = parse_cli_pages)]
+        pages: PageSpan,
         /// Confined output directory (defaults to `pdf_path`'s parent directory).
         #[arg(short = 'o', long = "output-dir")]
         output_dir: Option<PathBuf>,
@@ -213,26 +214,16 @@ where
             max_pdf_mib,
         } => {
             let parsed_target = ParsedTarget::parse(&target)?;
-            let pdf_limit =
-                max_pdf_mib.map_or(Ok(PdfByteLimit::DEFAULT), PdfByteLimit::from_mib)?;
-            validate_staging_dir_policy(output_dir.as_deref(), &env.staging_policy)?;
-            let runtime = build_async_runtime()?;
-            let client = HttpClient::try_new(env.transport_config.clone())?;
-            let outcome = block_on_interruptible(
-                &runtime,
-                &mut should_stop,
-                resolve_target(&parsed_target, &client, &env.resolver_config, pdf_limit),
-            );
-            drop(client);
-            runtime.shutdown_background();
-            let extracted = outcome?;
-            let staged = stage_document(
-                &parsed_target,
-                extracted,
-                output_dir.as_deref(),
-                !no_pdf_index,
-                &env.staging_policy,
-            )?;
+            let pdf_limit = max_pdf_mib.unwrap_or(PdfByteLimit::DEFAULT);
+            let staging_plan =
+                validate_staging_dir_policy(output_dir.as_deref(), &env.staging_policy)?;
+            let FetchOutcome::Document(extracted) =
+                fetch_target_interruptible(&parsed_target, pdf_limit, env, &mut should_stop)?
+            else {
+                return Ok(());
+            };
+            let staged =
+                stage_document_in_plan(&parsed_target, *extracted, &staging_plan, !no_pdf_index)?;
             write_output_line_epipe_safe(stdout, &staged.compact_index)
         }
         CliCommand::SlicePdf {
@@ -240,39 +231,71 @@ where
             pages,
             output_dir,
         } => {
-            let span = PageSpan::parse_spec(&pages)?;
             let slice =
-                slice_staged_pdf(&pdf_path, span, output_dir.as_deref(), &env.staging_policy)?;
+                slice_staged_pdf(&pdf_path, pages, output_dir.as_deref(), &env.staging_policy)?;
             write_output_line_epipe_safe(stdout, &slice.summary)
         }
         CliCommand::Mcp => {
-            let runtime = build_async_runtime()?;
-            let client = HttpClient::try_new(env.transport_config.clone())?;
-            let outcome = {
-                let resolver_config = &env.resolver_config;
-                let mut fetcher = |target: &ParsedTarget,
-                                   pdf_limit: PdfByteLimit,
-                                   stop: &mut dyn FnMut() -> bool|
-                 -> Result<ExtractedDocument, AdfontesError> {
-                    block_on_interruptible(
-                        &runtime,
-                        stop,
-                        resolve_target(target, &client, resolver_config, pdf_limit),
-                    )
-                };
-                serve_io_until(
-                    stdin,
-                    stdout,
-                    &env.staging_policy,
-                    &mut fetcher,
-                    should_stop,
-                )
+            // Build a short-lived Tokio runtime and HTTP client per `fetch` tool call so idle
+            // HTTP/2 or keep-alive sockets are never left unpolled across blocking `stdin` reads.
+            let mut fetcher = |target: &ParsedTarget,
+                               pdf_limit: PdfByteLimit,
+                               stop: &mut dyn FnMut() -> bool|
+             -> Result<FetchOutcome, AdfontesError> {
+                fetch_target_interruptible(target, pdf_limit, env, stop)
             };
-            drop(client);
-            runtime.shutdown_background();
-            outcome
+            serve_io_until(
+                stdin,
+                stdout,
+                &env.staging_policy,
+                &mut fetcher,
+                should_stop,
+            )
         }
     }
+}
+
+fn parse_cli_max_pdf_mib(raw: &str) -> Result<PdfByteLimit, String> {
+    let mib = raw
+        .parse::<u16>()
+        .map_err(|_| format!("expected an integer in 1..={MAX_ALLOWED_PDF_MIB} MiB"))?;
+    PdfByteLimit::from_mib(mib).map_err(cli_invalid_target_reason)
+}
+
+fn parse_cli_pages(raw: &str) -> Result<PageSpan, String> {
+    PageSpan::parse_spec(raw).map_err(cli_invalid_target_reason)
+}
+
+fn cli_invalid_target_reason(error: AdfontesError) -> String {
+    match error {
+        AdfontesError::InvalidTarget { reason, .. } => reason,
+        other => other.to_string(),
+    }
+}
+
+fn fetch_target_interruptible<F>(
+    target: &ParsedTarget,
+    pdf_limit: PdfByteLimit,
+    env: &CliEnv,
+    should_stop: &mut F,
+) -> Result<FetchOutcome, AdfontesError>
+where
+    F: FnMut() -> bool + ?Sized,
+{
+    let runtime = build_async_runtime()?;
+    let client = HttpClient::try_new(env.transport_config.clone())?;
+    let outcome = block_on_interruptible(
+        &runtime,
+        should_stop,
+        resolve_target(target, &client, &env.resolver_config, pdf_limit),
+    );
+    drop(client);
+    runtime.shutdown_background();
+    outcome.map(|maybe_doc| {
+        maybe_doc.map_or(FetchOutcome::Interrupted, |doc| {
+            FetchOutcome::Document(Box::new(doc))
+        })
+    })
 }
 
 fn build_async_runtime() -> Result<tokio::runtime::Runtime, AdfontesError> {
@@ -290,35 +313,28 @@ fn block_on_interruptible<F, Fut, T>(
     runtime: &tokio::runtime::Runtime,
     should_stop: &mut F,
     future: Fut,
-) -> Result<T, AdfontesError>
+) -> Result<Option<T>, AdfontesError>
 where
     F: FnMut() -> bool + ?Sized,
     Fut: Future<Output = Result<T, AdfontesError>>,
 {
     if should_stop() {
-        return Err(interrupted_error());
+        return Ok(None);
     }
     runtime.block_on(async move {
         let mut pinned = std::pin::pin!(future);
         loop {
             tokio::select! {
                 biased;
-                outcome = &mut pinned => return outcome,
+                outcome = &mut pinned => return outcome.map(Some),
                 () = tokio::time::sleep(INTERRUPT_POLL_INTERVAL) => {
                     if should_stop() {
-                        return Err(interrupted_error());
+                        return Ok(None);
                     }
                 }
             }
         }
     })
-}
-
-fn interrupted_error() -> AdfontesError {
-    AdfontesError::Io {
-        context: "interrupted during network I/O".to_owned(),
-        source: io::Error::new(io::ErrorKind::Interrupted, "operation interrupted"),
-    }
 }
 
 fn write_output_line_epipe_safe<W: Write>(writer: &mut W, text: &str) -> Result<(), AdfontesError> {
@@ -352,14 +368,16 @@ fn write_stderr_best_effort<W: Write>(writer: &mut W, text: &str) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::io::Cursor;
+    use std::io::{Cursor, Read};
     use std::net::TcpListener;
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::thread;
 
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
+    use rstest::rstest;
+    use serde_json::{Value, json};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -563,6 +581,8 @@ mod tests {
                 "-o",
                 &fetch_dir.display().to_string(),
                 "--no-pdf-index",
+                "--max-pdf-mib",
+                "150",
             ],
             &env,
             Cursor::new(b""),
@@ -706,49 +726,223 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_out_of_range_max_pdf_mib_before_network() {
+    #[rstest]
+    #[case(
+        &["adfontes", "fetch", "https://example.org/book.pdf", "--max-pdf-mib=-1"],
+        "--max-pdf-mib",
+        "max_pdf_mib"
+    )]
+    #[case(
+        &["adfontes", "fetch", "https://example.org/book.pdf", "--max-pdf-mib", "0"],
+        "--max-pdf-mib",
+        "max_pdf_mib"
+    )]
+    #[case(
+        &["adfontes", "fetch", "https://example.org/book.pdf", "--max-pdf-mib", "300"],
+        "--max-pdf-mib",
+        "max_pdf_mib"
+    )]
+    #[case(
+        &["adfontes", "fetch", "https://example.org/book.pdf", "--max-pdf-mib", "70000"],
+        "--max-pdf-mib",
+        "max_pdf_mib"
+    )]
+    #[case(
+        &["adfontes", "fetch", "https://example.org/book.pdf", "--max-pdf-mib", "abc"],
+        "--max-pdf-mib",
+        "max_pdf_mib"
+    )]
+    #[case(
+        &["adfontes", "slice-pdf", "/tmp/paper.pdf", "-p", "0"],
+        "--pages",
+        "start_page"
+    )]
+    #[case(
+        &["adfontes", "slice-pdf", "/tmp/paper.pdf", "-p", "abc"],
+        "--pages",
+        "start_page"
+    )]
+    #[case(
+        &["adfontes", "slice-pdf", "/tmp/paper.pdf", "-p", "5-2"],
+        "--pages",
+        "end_page"
+    )]
+    #[case(
+        &["adfontes", "slice-pdf", "/tmp/paper.pdf", "-p", "1-20"],
+        "--pages",
+        "end_page"
+    )]
+    fn rejects_invalid_flag_values_before_network_with_exit_2(
+        #[case] argv: &[&str],
+        #[case] expected_flag: &str,
+        #[case] forbidden_field: &str,
+    ) {
         let sandbox = TestSandbox::new();
         let env = test_env(sandbox.path());
-        let mut zero_stderr = Vec::new();
-        let mut over_stderr = Vec::new();
+        let mut stderr = Vec::new();
 
-        let zero_code = run_from_args_with_io(
-            [
-                "adfontes",
-                "fetch",
-                "https://example.org/book.pdf",
-                "--max-pdf-mib",
-                "0",
-            ],
+        let exit_code = run_from_args_with_io(
+            argv.iter().copied(),
             &env,
             Cursor::new(b""),
             &mut Vec::new(),
-            &mut zero_stderr,
+            &mut stderr,
             || false,
         );
-        let over_code = run_from_args_with_io(
-            [
-                "adfontes",
-                "fetch",
-                "https://example.org/book.pdf",
-                "--max-pdf-mib",
-                "300",
-            ],
-            &env,
-            Cursor::new(b""),
-            &mut Vec::new(),
-            &mut over_stderr,
-            || false,
-        );
+        let rendered = String::from_utf8(stderr).unwrap();
 
-        assert_eq!(zero_code, EXIT_ERROR);
-        assert_eq!(over_code, EXIT_ERROR);
+        assert_eq!(exit_code, EXIT_USAGE);
+        assert!(rendered.contains(expected_flag));
+        assert!(!rendered.contains(forbidden_field));
+    }
+
+    fn serve_single_keepalive_markdown_response(
+        listener: &TcpListener,
+        body: &str,
+    ) -> io::BufReader<std::net::TcpStream> {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = io::BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let bytes_read = reader.read_line(&mut line).unwrap();
+            if bytes_read == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let content_length = format!("Content-Length: {}", body.len());
+        let response = [
+            "HTTP/1.1 200 OK",
+            "Content-Type: text/markdown; charset=utf-8",
+            &content_length,
+            "",
+            body,
+        ]
+        .join("\r\n");
+        let stream = reader.get_mut();
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        reader
+    }
+
+    fn serve_two_sequential_keepalive_responses(
+        listener: &TcpListener,
+        first_body: &str,
+        second_body: &str,
+    ) -> bool {
+        let mut first_reader = serve_single_keepalive_markdown_response(listener, first_body);
+        // A retained `HttpClient` either leaves this keep-alive socket open or reuses it for
+        // the second request, so reading past the first request does not observe immediate EOF.
+        let mut probe = [0u8; 1];
+        let first_closed_cleanly = matches!(first_reader.read(&mut probe), Ok(0));
+        drop(first_reader);
+        if first_closed_cleanly {
+            let _second_reader = serve_single_keepalive_markdown_response(listener, second_body);
+        }
+        first_closed_cleanly
+    }
+
+    #[test]
+    fn mcp_fetch_closes_http_pool_between_sequential_calls() {
+        let sandbox = TestSandbox::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_body = indoc! {"
+            # First MCP Paper
+
+            Substantial verbatim prose for the first sequential MCP fetch call so staging succeeds cleanly.
+        "};
+        let second_body = indoc! {"
+            # Second MCP Paper
+
+            Substantial verbatim prose for the second sequential MCP fetch call after closing the first pool.
+        "};
+        let server = thread::spawn(move || {
+            serve_two_sequential_keepalive_responses(&listener, first_body, second_body)
+        });
+
+        let mut allowed_loopback_addrs = BTreeSet::new();
+        allowed_loopback_addrs.insert(addr);
+        let env = CliEnv {
+            transport_config: TransportConfig {
+                timeout: Duration::from_secs(2),
+                allowed_loopback_addrs,
+                ..TransportConfig::default()
+            },
+            resolver_config: ResolverConfig::default(),
+            staging_policy: StagingPolicy::for_sandbox(sandbox.path()),
+        };
+        let output_dir = sandbox.path().join("mcp_fetched");
+        let first_url = format!("http://{addr}/first.md");
+        let second_url = format!("http://{addr}/second.md");
+        let init_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        });
+        let first_call = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": {
+                    "target": first_url,
+                    "output_dir": output_dir.display().to_string()
+                }
+            }
+        });
+        let second_call = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": {
+                    "target": second_url,
+                    "output_dir": output_dir.display().to_string()
+                }
+            }
+        });
+        let frames = formatdoc! {"
+            {init_frame}
+            {first_call}
+            {second_call}
+        "};
+        let mut mcp_stdout = Vec::new();
+
+        let exit_code = run_from_args_with_io(
+            ["adfontes", "mcp"],
+            &env,
+            Cursor::new(frames.as_bytes()),
+            &mut mcp_stdout,
+            &mut Vec::new(),
+            || false,
+        );
+        let first_closed_cleanly = server.join().unwrap();
+        let replies: Vec<Value> = String::from_utf8(mcp_stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
+
+        assert_eq!(exit_code, EXIT_OK);
+        assert!(first_closed_cleanly);
         assert!(
-            String::from_utf8(zero_stderr)
-                .unwrap()
-                .contains("max_pdf_mib")
+            replies[1]
+                .pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("First MCP Paper"))
         );
-        assert!(String::from_utf8(over_stderr).unwrap().contains("256 MiB"));
+        assert!(
+            replies[2]
+                .pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("Second MCP Paper"))
+        );
     }
 }
