@@ -178,10 +178,6 @@ impl HtmlRenderState {
         let element = elem_ref.value();
         let tag = element.name();
 
-        if is_explicitly_hidden(element) {
-            return None;
-        }
-
         // MathJax v2 stores raw TeX inside `<script type="math/tex...">`.
         if tag == TAG_SCRIPT {
             if is_math_tex_script(element)
@@ -377,15 +373,10 @@ impl HtmlRenderState {
             let is_display = element
                 .attr(ATTR_DISPLAY)
                 .is_some_and(|val| val.eq_ignore_ascii_case(ATTR_BLOCK));
-            let formula = element
-                .attr(ATTR_ALTTEXT)
-                .map(sanitize_inline_text)
-                .filter(|val| !val.is_empty())
-                .or_else(|| find_tex_annotation(elem_ref))
-                .or_else(|| {
-                    let fallback = sanitize_inline_text(&collect_visible_raw_text(elem_ref));
-                    (!fallback.is_empty()).then_some(fallback)
-                });
+            let formula = extract_math_element_formula(elem_ref).or_else(|| {
+                let fallback = sanitize_inline_text(&collect_visible_raw_text(elem_ref));
+                (!fallback.is_empty()).then_some(fallback)
+            });
             if let Some(tex) = formula {
                 self.push_math(&tex, is_display);
             }
@@ -636,16 +627,17 @@ fn score_visible_root_candidates(root: ElementRef<'_>) -> RootCandidates<'_> {
                     element: elem,
                     pre_order,
                 });
-                let mut child_steps: Vec<ScoreStep<'_>> = elem
-                    .children()
-                    .filter_map(|child| match child.value() {
-                        Node::Text(text) => Some(ScoreStep::Text(text.text.as_ref())),
-                        Node::Element(_) => ElementRef::wrap(child).map(ScoreStep::Enter),
-                        _ => None,
-                    })
-                    .collect();
-                child_steps.reverse();
-                stack.extend(child_steps);
+                for child in elem.children().rev() {
+                    match child.value() {
+                        Node::Text(text) => stack.push(ScoreStep::Text(text.text.as_ref())),
+                        Node::Element(_) => {
+                            if let Some(child_elem) = ElementRef::wrap(child) {
+                                stack.push(ScoreStep::Enter(child_elem));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             ScoreStep::Exit { element, pre_order } => {
                 let char_count = count_stack.pop().unwrap_or(0);
@@ -743,34 +735,23 @@ fn find_first_html_title_tag(root: ElementRef<'_>) -> Option<String> {
             }
             continue;
         }
-        let mut children: Vec<ElementRef<'_>> =
-            elem.children().filter_map(ElementRef::wrap).collect();
-        children.reverse();
-        stack.extend(children);
+        stack.extend(elem.children().rev().filter_map(ElementRef::wrap));
     }
     None
 }
 
 fn find_first_visible_h1(root: ElementRef<'_>) -> Option<String> {
-    let mut stack = vec![root];
-    while let Some(elem) = stack.pop() {
-        let tag = elem.value().name();
-        if tag == TAG_SCRIPT || should_skip_element(tag, elem.value()) {
-            continue;
+    find_in_visible_descendants(root, |elem| {
+        if elem.value().name() != "h1" {
+            return DescendantMatch::Descend;
         }
-        if tag == "h1" {
-            let cleaned = collect_visible_inline_text(elem);
-            if !cleaned.is_empty() {
-                return Some(cleaned);
-            }
-            continue;
+        let cleaned = collect_visible_inline_text(elem);
+        if cleaned.is_empty() {
+            DescendantMatch::SkipSubtree
+        } else {
+            DescendantMatch::Found(cleaned)
         }
-        let mut children: Vec<ElementRef<'_>> =
-            elem.children().filter_map(ElementRef::wrap).collect();
-        children.reverse();
-        stack.extend(children);
-    }
-    None
+    })
 }
 
 fn find_math_alttext(elem: ElementRef<'_>) -> Option<String> {
@@ -803,29 +784,23 @@ fn find_assistive_mathml_text(elem: ElementRef<'_>) -> Option<String> {
 }
 
 fn collect_visible_math_formulas(root: ElementRef<'_>, formulas: &mut Vec<String>) {
-    let mut stack: Vec<ElementRef<'_>> = vec![root];
-    while let Some(elem) = stack.pop() {
-        let tag = elem.value().name();
-        if should_skip_element(tag, elem.value()) {
-            continue;
+    let _: Option<()> = find_in_visible_descendants(root, |elem| {
+        if elem.value().name() != TAG_MATH {
+            return DescendantMatch::Descend;
         }
-        if tag == TAG_MATH {
-            if let Some(tex) = elem
-                .value()
-                .attr(ATTR_ALTTEXT)
-                .map(sanitize_inline_text)
-                .filter(|val| !val.is_empty())
-                .or_else(|| find_tex_annotation(elem))
-            {
-                formulas.push(tex);
-            }
-            continue;
+        if let Some(tex) = extract_math_element_formula(elem) {
+            formulas.push(tex);
         }
-        let mut children: Vec<ElementRef<'_>> =
-            elem.children().filter_map(ElementRef::wrap).collect();
-        children.reverse();
-        stack.extend(children);
-    }
+        DescendantMatch::SkipSubtree
+    });
+}
+
+fn extract_math_element_formula(elem: ElementRef<'_>) -> Option<String> {
+    elem.value()
+        .attr(ATTR_ALTTEXT)
+        .map(sanitize_inline_text)
+        .filter(|val| !val.is_empty())
+        .or_else(|| find_tex_annotation(elem))
 }
 
 fn find_tex_annotation(elem: ElementRef<'_>) -> Option<String> {
@@ -860,8 +835,8 @@ fn find_in_visible_descendants<'a, T>(
     root: ElementRef<'a>,
     mut predicate: impl FnMut(ElementRef<'a>) -> DescendantMatch<T>,
 ) -> Option<T> {
-    let mut stack: Vec<ElementRef<'a>> = root.children().filter_map(ElementRef::wrap).collect();
-    stack.reverse();
+    let mut stack: Vec<ElementRef<'a>> =
+        root.children().rev().filter_map(ElementRef::wrap).collect();
     while let Some(elem) = stack.pop() {
         let tag = elem.value().name();
         if tag == TAG_SCRIPT || should_skip_element(tag, elem.value()) {
@@ -872,10 +847,7 @@ fn find_in_visible_descendants<'a, T>(
             DescendantMatch::SkipSubtree => continue,
             DescendantMatch::Descend => {}
         }
-        let mut children: Vec<ElementRef<'a>> =
-            elem.children().filter_map(ElementRef::wrap).collect();
-        children.reverse();
-        stack.extend(children);
+        stack.extend(elem.children().rev().filter_map(ElementRef::wrap));
     }
     None
 }
@@ -934,10 +906,7 @@ fn collect_direct_tr_elements(table: ElementRef<'_>) -> Vec<ElementRef<'_>> {
             result.push(current);
             continue;
         }
-        let mut children: Vec<ElementRef<'_>> =
-            current.children().filter_map(ElementRef::wrap).collect();
-        children.reverse();
-        for child in children {
+        for child in current.children().rev().filter_map(ElementRef::wrap) {
             if matches!(child.value().name(), TAG_TR | "thead" | "tbody" | "tfoot") {
                 stack.push(child);
             }
@@ -1076,20 +1045,16 @@ struct ListContext {
 }
 
 fn push_children_reversed<'a>(elem: ElementRef<'a>, stack: &mut Vec<WalkStep<'a>>) {
-    let mut children: Vec<WalkStep<'a>> = Vec::new();
-    for child in elem.children() {
+    for child in elem.children().rev() {
         match child.value() {
-            Node::Text(chunk) => children.push(WalkStep::Text(chunk.text.as_ref())),
+            Node::Text(chunk) => stack.push(WalkStep::Text(chunk.text.as_ref())),
             Node::Element(_) => {
                 if let Some(child_elem) = ElementRef::wrap(child) {
-                    children.push(WalkStep::EnterElement(child_elem));
+                    stack.push(WalkStep::EnterElement(child_elem));
                 }
             }
             _ => {}
         }
-    }
-    while let Some(step) = children.pop() {
-        stack.push(step);
     }
 }
 
@@ -1102,7 +1067,7 @@ fn collapse_inline_whitespace(input: &str) -> String {
                 output.push(' ');
                 prev_space = true;
             }
-        } else {
+        } else if !character.is_control() {
             prev_space = false;
             output.push(character);
         }

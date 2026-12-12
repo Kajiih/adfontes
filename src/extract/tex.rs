@@ -36,6 +36,7 @@ const FLAG_NO_CLOSE_BRACKET_MATH: u8 = 1 << 0;
 const FLAG_NO_CLOSE_PAREN_MATH: u8 = 1 << 1;
 const FLAG_NO_CLOSE_DOUBLE_DOLLAR: u8 = 1 << 2;
 const FLAG_NO_CLOSE_SINGLE_DOLLAR: u8 = 1 << 3;
+const BEGIN_ENV_PREFIX: &str = "\\begin{";
 const PREFERRED_ROOT_NAMES: &[&str] = &[DEFAULT_MAIN_TEX, "paper.tex", "ms.tex", "manuscript.tex"];
 
 /// Unpacks an `arXiv` `/src/<id>` archive (`.tar.gz`, `.tar`, single `.tex.gz`, or plain `.tex`)
@@ -117,7 +118,7 @@ pub fn extract_arxiv_source_archive(raw_bytes: &[u8]) -> Result<ExtractedText, A
 /// Returns [`AdfontesError::SafetyBlock`] if expanded TeX output exceeds `10 MiB`, scanned TeX
 /// input exceeds `20 MiB`, or inclusions exceed `2,000`, or [`AdfontesError::Extraction`] if
 /// `entry_path` is missing from `files`.
-pub fn flatten_and_convert_tex(
+fn flatten_and_convert_tex(
     files: &BTreeMap<String, String>,
     entry_path: &str,
 ) -> Result<ExtractedText, AdfontesError> {
@@ -283,20 +284,10 @@ fn append_bounded_tex(
 /// Strips TeX `%` comments using exact preceding-backslash parity (`\%` kept, `\\%` stripped).
 fn strip_tex_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
-    let mut index: usize = 0;
-    while let Some(&byte) = bytes.get(index) {
-        if byte == b'%' {
-            let mut backslashes: usize = 0;
-            let mut back = index;
-            while back > 0 && bytes.get(back - 1) == Some(&b'\\') {
-                backslashes += 1;
-                back -= 1;
-            }
-            if backslashes.is_multiple_of(2) {
-                return line.get(..index).unwrap_or(line);
-            }
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == b'%' && count_preceding_backslashes(bytes, index).is_multiple_of(2) {
+            return line.get(..index).unwrap_or(line);
         }
-        index += 1;
     }
     line
 }
@@ -416,32 +407,38 @@ fn convert_tex_body_to_markdown(body: &str, title: Option<&str>) -> String {
         }
 
         // Preserve display and inline math spans verbatim before any command rewriting.
-        if let Some(math_len) =
-            consume_delimited_math(rest, &mut out, &mut scan_budget, &mut body_missing_flags)
-        {
+        if let Some(math_len) = consume_delimited_math(rest, &mut out, &mut body_missing_flags) {
             cursor += math_len;
             continue;
         }
 
-        if let Some(env_match) = try_consume_math_environment(rest, &mut scan_budget) {
-            out.push_str("\n\n$$\n");
-            if env_match.keep_wrapper {
-                out.push_str(env_match.full.trim());
-            } else {
-                out.push_str(env_match.inner.trim());
+        if rest.starts_with(BEGIN_ENV_PREFIX) {
+            if let Some(env_match) = try_consume_math_environment(rest, &mut scan_budget) {
+                out.push_str("\n\n$$\n");
+                if env_match.keep_wrapper {
+                    out.push_str(env_match.full.trim());
+                } else {
+                    out.push_str(env_match.inner.trim());
+                }
+                out.push_str("\n$$\n\n");
+                cursor += env_match.consumed;
+                continue;
             }
-            out.push_str("\n$$\n\n");
-            cursor += env_match.consumed;
-            continue;
-        }
 
-        if let Some(env_match) = try_consume_named_environment(rest, "abstract", &mut scan_budget) {
-            let clean = clean_inline_tex_with_budget(env_match.inner, &mut scan_budget);
-            out.push_str("\n\n## Abstract\n\n");
-            out.push_str(&clean);
-            out.push_str("\n\n");
-            cursor += env_match.consumed;
-            continue;
+            if let Some(env_match) = try_consume_static_environment(
+                rest,
+                "abstract",
+                "\\begin{abstract}",
+                "\\end{abstract}",
+                &mut scan_budget,
+            ) {
+                let clean = clean_inline_tex_with_budget(env_match.inner, &mut scan_budget);
+                out.push_str("\n\n## Abstract\n\n");
+                out.push_str(&clean);
+                out.push_str("\n\n");
+                cursor += env_match.consumed;
+                continue;
+            }
         }
 
         if let Some(heading) = try_consume_heading_command(body, cursor, &mut scan_budget) {
@@ -588,17 +585,18 @@ fn try_consume_math_environment<'a>(
     rest: &'a str,
     scan_budget: &mut TexScanBudget,
 ) -> Option<MathEnvSpan<'a>> {
-    for &(env, keep_wrapper) in &[
-        ("equation", false),
-        ("equation*", false),
-        ("align", true),
-        ("align*", true),
-        ("gather", true),
-        ("gather*", true),
-        ("multline", true),
-        ("multline*", true),
-    ] {
-        if let Some(span) = try_consume_named_environment(rest, env, scan_budget) {
+    const MATH_ENVS: &[(&str, &str, &str, bool)] = &[
+        ("equation", "\\begin{equation}", "\\end{equation}", false),
+        ("equation*", "\\begin{equation*}", "\\end{equation*}", false),
+        ("align", "\\begin{align}", "\\end{align}", true),
+        ("align*", "\\begin{align*}", "\\end{align*}", true),
+        ("gather", "\\begin{gather}", "\\end{gather}", true),
+        ("gather*", "\\begin{gather*}", "\\end{gather*}", true),
+        ("multline", "\\begin{multline}", "\\end{multline}", true),
+        ("multline*", "\\begin{multline*}", "\\end{multline*}", true),
+    ];
+    for &(env, open, close, keep_wrapper) in MATH_ENVS {
+        if let Some(span) = try_consume_static_environment(rest, env, open, close, scan_budget) {
             let full = rest.get(..span.consumed)?;
             return Some(MathEnvSpan {
                 full,
@@ -616,18 +614,18 @@ struct EnvSpan<'a> {
     consumed: usize,
 }
 
-fn try_consume_named_environment<'a>(
+fn try_consume_static_environment<'a>(
     rest: &'a str,
     env: &'static str,
+    open: &str,
+    close: &str,
     scan_budget: &mut TexScanBudget,
 ) -> Option<EnvSpan<'a>> {
     if scan_budget.unclosed_envs.contains(env) {
         return None;
     }
-    let open = format!("\\begin{{{env}}}");
-    let after_open = rest.strip_prefix(&open)?;
-    let close = format!("\\end{{{env}}}");
-    let Some(close_pos) = after_open.find(&close) else {
+    let after_open = rest.strip_prefix(open)?;
+    let Some(close_pos) = after_open.find(close) else {
         scan_budget.unclosed_envs.insert(env);
         return None;
     };
@@ -708,15 +706,19 @@ fn clean_inline_tex_into(root_input: &str, out: &mut String, scan_budget: &mut T
     let mut stack: Vec<TexInlineFrame<'_>> = vec![TexInlineFrame::Slice {
         text: root_input,
         depth: 0,
+        missing_flags: 0,
     }];
 
     while let Some(frame) = stack.pop() {
         match frame {
             TexInlineFrame::Emit(text) => out.push_str(text),
-            TexInlineFrame::Slice { text: slice, depth } => {
+            TexInlineFrame::Slice {
+                text: slice,
+                depth,
+                mut missing_flags,
+            } => {
                 let mut cursor: usize = 0;
                 let bytes = slice.as_bytes();
-                let mut slice_missing_flags: u8 = 0;
                 while cursor < bytes.len() {
                     let rest = slice.get(cursor..).unwrap_or_default();
                     if rest.starts_with("\\\\") {
@@ -729,9 +731,7 @@ fn clean_inline_tex_into(root_input: &str, out: &mut String, scan_budget: &mut T
                         cursor += 2;
                         continue;
                     }
-                    if let Some(math_len) =
-                        consume_delimited_math(rest, out, scan_budget, &mut slice_missing_flags)
-                    {
+                    if let Some(math_len) = consume_delimited_math(rest, out, &mut missing_flags) {
                         cursor += math_len;
                         continue;
                     }
@@ -747,7 +747,11 @@ fn clean_inline_tex_into(root_input: &str, out: &mut String, scan_budget: &mut T
                                 if let Some(tail) = rest.get(consumed..)
                                     && !tail.is_empty()
                                 {
-                                    stack.push(TexInlineFrame::Slice { text: tail, depth });
+                                    stack.push(TexInlineFrame::Slice {
+                                        text: tail,
+                                        depth,
+                                        missing_flags,
+                                    });
                                 }
                                 if !wrapper.is_empty() {
                                     stack.push(TexInlineFrame::Emit(wrapper));
@@ -755,6 +759,7 @@ fn clean_inline_tex_into(root_input: &str, out: &mut String, scan_budget: &mut T
                                 stack.push(TexInlineFrame::Slice {
                                     text: inner,
                                     depth: depth + 1,
+                                    missing_flags: 0,
                                 });
                                 out.push_str(wrapper);
                                 break;
@@ -775,87 +780,49 @@ fn clean_inline_tex_into(root_input: &str, out: &mut String, scan_budget: &mut T
 }
 
 enum TexInlineFrame<'a> {
-    Slice { text: &'a str, depth: usize },
+    Slice {
+        text: &'a str,
+        depth: usize,
+        missing_flags: u8,
+    },
     Emit(&'static str),
 }
 
-fn consume_delimited_math(
-    rest: &str,
-    out: &mut String,
-    scan_budget: &mut TexScanBudget,
-    missing_flags: &mut u8,
-) -> Option<usize> {
-    if rest.starts_with("\\[") {
-        if (*missing_flags & FLAG_NO_CLOSE_BRACKET_MATH) != 0 || !scan_budget.has_lookahead_budget()
-        {
+fn consume_delimited_math(rest: &str, out: &mut String, missing_flags: &mut u8) -> Option<usize> {
+    const DELIMITERS: &[(&str, &str, u8, bool, bool)] = &[
+        ("\\[", "\\]", FLAG_NO_CLOSE_BRACKET_MATH, true, false),
+        ("\\(", "\\)", FLAG_NO_CLOSE_PAREN_MATH, false, false),
+        ("$$", "$$", FLAG_NO_CLOSE_DOUBLE_DOLLAR, true, false),
+        ("$", "$", FLAG_NO_CLOSE_SINGLE_DOLLAR, false, true),
+    ];
+    for &(open, close, flag, is_display, verbatim_single_dollar) in DELIMITERS {
+        let Some(after) = rest.strip_prefix(open) else {
+            continue;
+        };
+        if (*missing_flags & flag) != 0 {
             return None;
         }
-        let after = rest.get(2..)?;
-        if let Some(end_rel) = find_unescaped_sequence(after, "\\]") {
-            let math = rest.get(2..2 + end_rel)?.trim();
-            out.push_str("\n\n$$\n");
-            out.push_str(math);
-            out.push_str("\n$$\n\n");
-            return Some(2 + end_rel + 2);
-        }
-        *missing_flags |= FLAG_NO_CLOSE_BRACKET_MATH;
-        scan_budget.charge_failed_scan(after.len());
-        return None;
-    }
-
-    if rest.starts_with("\\(") {
-        if (*missing_flags & FLAG_NO_CLOSE_PAREN_MATH) != 0 || !scan_budget.has_lookahead_budget() {
+        let Some(end_rel) = find_unescaped_sequence(after, close) else {
+            *missing_flags |= flag;
             return None;
+        };
+        let total_len = open.len() + end_rel + close.len();
+        if verbatim_single_dollar {
+            out.push_str(rest.get(..total_len)?);
+        } else {
+            let math = after.get(..end_rel)?.trim();
+            if is_display {
+                out.push_str("\n\n$$\n");
+                out.push_str(math);
+                out.push_str("\n$$\n\n");
+            } else {
+                out.push('$');
+                out.push_str(math);
+                out.push('$');
+            }
         }
-        let after = rest.get(2..)?;
-        if let Some(end_rel) = find_unescaped_sequence(after, "\\)") {
-            let math = rest.get(2..2 + end_rel)?.trim();
-            out.push('$');
-            out.push_str(math);
-            out.push('$');
-            return Some(2 + end_rel + 2);
-        }
-        *missing_flags |= FLAG_NO_CLOSE_PAREN_MATH;
-        scan_budget.charge_failed_scan(after.len());
-        return None;
+        return Some(total_len);
     }
-
-    if rest.starts_with("$$") {
-        if (*missing_flags & FLAG_NO_CLOSE_DOUBLE_DOLLAR) != 0
-            || !scan_budget.has_lookahead_budget()
-        {
-            return None;
-        }
-        let after = rest.get(2..)?;
-        if let Some(end_rel) = find_unescaped_sequence(after, "$$") {
-            let math = rest.get(2..2 + end_rel)?.trim();
-            out.push_str("\n\n$$\n");
-            out.push_str(math);
-            out.push_str("\n$$\n\n");
-            return Some(2 + end_rel + 2);
-        }
-        *missing_flags |= FLAG_NO_CLOSE_DOUBLE_DOLLAR;
-        scan_budget.charge_failed_scan(after.len());
-        return None;
-    }
-
-    if rest.starts_with('$') {
-        if (*missing_flags & FLAG_NO_CLOSE_SINGLE_DOLLAR) != 0
-            || !scan_budget.has_lookahead_budget()
-        {
-            return None;
-        }
-        let after = rest.get(1..)?;
-        if let Some(end_rel) = find_unescaped_single_dollar(after) {
-            let full = rest.get(..1 + end_rel + 1)?;
-            out.push_str(full);
-            return Some(1 + end_rel + 1);
-        }
-        *missing_flags |= FLAG_NO_CLOSE_SINGLE_DOLLAR;
-        scan_budget.charge_failed_scan(after.len());
-        return None;
-    }
-
     None
 }
 
@@ -879,26 +846,6 @@ fn count_preceding_backslashes(bytes: &[u8], pos: usize) -> usize {
         back -= 1;
     }
     count
-}
-
-fn find_unescaped_single_dollar(slice: &str) -> Option<usize> {
-    let bytes = slice.as_bytes();
-    let mut index: usize = 0;
-    while let Some(&byte) = bytes.get(index) {
-        if byte == b'\\' {
-            let step = slice
-                .get(index + 1..)
-                .and_then(|rest_slice| rest_slice.chars().next())
-                .map_or(0, char::len_utf8);
-            index += 1 + step;
-            continue;
-        }
-        if byte == b'$' {
-            return Some(index);
-        }
-        index += 1;
-    }
-    None
 }
 
 enum InlineMatch<'a> {
@@ -1044,36 +991,12 @@ fn read_braced_argument_bounded<'a>(
 }
 
 fn read_braced_argument(text: &str, open_brace_index: usize) -> Option<BracedArg<'_>> {
-    let bytes = text.as_bytes();
-    if bytes.get(open_brace_index) != Some(&b'{') {
-        return None;
-    }
-    let mut depth: usize = 0;
-    let mut cursor = open_brace_index;
-    while let Some(&byte) = bytes.get(cursor) {
-        if byte == b'\\' {
-            let escaped_len = text
-                .get(cursor + 1..)
-                .and_then(|slice| slice.chars().next())
-                .map_or(0, char::len_utf8);
-            cursor += 1 + escaped_len;
-            continue;
-        }
-        if byte == b'{' {
-            depth += 1;
-        } else if byte == b'}' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                let inner = text.get(open_brace_index + 1..cursor)?;
-                return Some(BracedArg {
-                    content: inner,
-                    next_index: cursor + 1,
-                });
-            }
-        }
-        cursor += 1;
-    }
-    None
+    let close_index = scan_balanced_delim(text, open_brace_index, b'{', b'}')?;
+    let inner = text.get(open_brace_index + 1..close_index)?;
+    Some(BracedArg {
+        content: inner,
+        next_index: close_index + 1,
+    })
 }
 
 fn skip_optional_star_and_brackets_bounded(
@@ -1094,34 +1017,11 @@ fn skip_optional_star_and_brackets_bounded(
     let mut scanned_bytes: usize = 0;
     if bytes.get(cursor) == Some(&b'[') && scan_budget.has_lookahead_budget() {
         let bracket_start = cursor;
-        let mut depth: usize = 0;
-        let mut closed = false;
-        while let Some(&byte) = bytes.get(cursor) {
-            if byte == b'\\' {
-                let escaped_len = source
-                    .get(cursor + 1..)
-                    .and_then(|slice| slice.chars().next())
-                    .map_or(0, char::len_utf8);
-                cursor += 1 + escaped_len;
-                continue;
-            }
-            if byte == b'[' {
-                depth += 1;
-            } else if byte == b']' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    cursor += 1;
-                    closed = true;
-                    break;
-                }
-            }
-            cursor += 1;
-        }
-        if closed {
+        if let Some(close_index) = scan_balanced_delim(source, bracket_start, b'[', b']') {
+            cursor = close_index + 1;
             scanned_bytes = cursor.saturating_sub(bracket_start);
         } else {
             scan_budget.charge_failed_scan(source.len().saturating_sub(bracket_start));
-            cursor = bracket_start;
         }
     }
     while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
@@ -1131,6 +1031,35 @@ fn skip_optional_star_and_brackets_bounded(
         next_cursor: cursor,
         scanned_bytes,
     }
+}
+
+fn scan_balanced_delim(text: &str, open_index: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_index) != Some(&open) {
+        return None;
+    }
+    let mut depth: usize = 0;
+    let mut cursor = open_index;
+    while let Some(&byte) = bytes.get(cursor) {
+        if byte == b'\\' {
+            let escaped_len = text
+                .get(cursor + 1..)
+                .and_then(|slice| slice.chars().next())
+                .map_or(0, char::len_utf8);
+            cursor += 1 + escaped_len;
+            continue;
+        }
+        if byte == open {
+            depth += 1;
+        } else if byte == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(cursor);
+            }
+        }
+        cursor += 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1333,14 +1262,15 @@ mod tests {
     }
 
     #[test]
-    fn subslice_unclosed_dollar_and_non_braced_command_do_not_corrupt_subsequent_tex() {
+    fn body_and_subslice_unclosed_dollars_do_not_corrupt_subsequent_tex() {
         let padding = "x".repeat(MAX_FAILED_LOOKAHEAD_BYTES + 1024);
         let tex = format!(
-            r"\documentclass{{article}}\begin{{document}}\section{{Cost is $5}}\vspace 1em {padding} \section{{Methods}} Formula $\textbf{{W}}\textbf{{x}}$.\end{{document}}"
+            r"\documentclass{{article}}\begin{{document}}Price $5 and \section{{Cost is $5}}\vspace 1em {padding} \section{{Methods}} Formula \[E = mc^2\] and \textbf{{bold}}.\end{{document}}"
         );
         let extracted = extract_arxiv_source_archive(tex.as_bytes()).unwrap();
         assert!(extracted.markdown.contains("## Methods"));
-        assert!(extracted.markdown.contains(r"$\textbf{W}\textbf{x}$"));
+        assert!(extracted.markdown.contains("E = mc^2"));
+        assert!(extracted.markdown.contains("**bold**"));
     }
 
     #[test]

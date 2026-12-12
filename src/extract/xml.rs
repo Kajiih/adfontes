@@ -20,8 +20,6 @@ const XML_FORMAT_LABEL: &str = "XML";
 const XML_MAX_NODES: u32 = 250_000;
 const COMMENT_OPEN: &str = "<!--";
 const COMMENT_CLOSE: &str = "-->";
-const CDATA_OPEN: &str = "<![CDATA[";
-const CDATA_CLOSE: &str = "]]>";
 const PI_OPEN: &str = "<?";
 const PI_CLOSE: &str = "?>";
 const DOCTYPE_DECL_PREFIX: &str = "<!doctype";
@@ -105,68 +103,6 @@ pub enum XmlDocumentExtraction {
     Rfc(ExtractedText),
     /// Valid XML document whose root element is neither `<article>` nor `<rfc>`.
     UnsupportedRoot,
-}
-
-/// Rejects forbidden XML DTD markup declarations and internal DTD subsets.
-///
-/// Scans `xml` outside `<!-- ... -->` comments, `<? ... ?>` processing instructions, and
-/// `<![CDATA[ ... ]]>` sections to block `<!ENTITY`, `<!ELEMENT`, `<!ATTLIST`, `<!NOTATION`, and
-/// internal DTD subsets (`<!DOCTYPE ... [`).
-///
-/// External NISO JATS prologs such as `<!DOCTYPE article PUBLIC "-//NLM//DTD JATS ..." "...">`
-/// without an internal `[` subset are allowed because `roxmltree` performs zero external I/O.
-///
-/// # Errors
-///
-/// Returns [`AdfontesError::SafetyBlock`] if a forbidden DTD/entity declaration or unterminated
-/// `<!DOCTYPE` appears, or [`AdfontesError::Extraction`] on unterminated comments, PIs, or CDATA.
-pub fn reject_unsafe_xml_dtd(xml: &str) -> Result<(), AdfontesError> {
-    let trimmed_bom = xml.strip_prefix('\u{FEFF}').unwrap_or(xml);
-    let bytes = trimmed_bom.as_bytes();
-    let mut index: usize = 0;
-
-    while let Some(rel_lt) = bytes
-        .get(index..)
-        .and_then(|slice| slice.iter().position(|&byte| byte == b'<'))
-    {
-        index += rel_lt;
-        let rest = trimmed_bom.get(index..).unwrap_or_default();
-        if rest.starts_with(COMMENT_OPEN) {
-            index =
-                advance_past_delimiter(rest, index, COMMENT_OPEN, COMMENT_CLOSE, "XML comment")?;
-            continue;
-        }
-        if rest.starts_with(CDATA_OPEN) {
-            index = advance_past_delimiter(rest, index, CDATA_OPEN, CDATA_CLOSE, "CDATA section")?;
-            continue;
-        }
-        if rest.starts_with(PI_OPEN) {
-            index = advance_past_delimiter(
-                rest,
-                index,
-                PI_OPEN,
-                PI_CLOSE,
-                "XML processing instruction",
-            )?;
-            continue;
-        }
-        if FORBIDDEN_DTD_DECLS
-            .iter()
-            .any(|prefix| starts_with_ascii_ignore_case(rest, prefix))
-        {
-            return Err(AdfontesError::SafetyBlock {
-                reason: "XML DTD markup/entity declarations are forbidden".to_owned(),
-            });
-        }
-        if starts_with_ascii_ignore_case(rest, DOCTYPE_DECL_PREFIX) {
-            index = validate_external_doctype(bytes, index)?;
-            continue;
-        }
-
-        index += 1;
-    }
-
-    Ok(())
 }
 
 /// Parses XML once under DTD/node safety limits and dispatches `<article>` (`JATS`) or `<rfc>`.
@@ -298,6 +234,83 @@ pub fn parse_arxiv_atom_feed(xml: &str) -> Result<ArxivAtomEntry, AdfontesError>
     })
 }
 
+fn parse_safe_xml(xml: &str) -> Result<Document<'_>, AdfontesError> {
+    reject_unsafe_xml_dtd(xml)?;
+    let options = ParsingOptions {
+        allow_dtd: true,
+        nodes_limit: XML_MAX_NODES,
+        entity_resolver: None,
+    };
+    Document::parse_with_options(xml, options).map_err(|parse_error| match parse_error {
+        roxmltree::Error::NodesLimitReached => AdfontesError::SafetyBlock {
+            reason: format!("XML document exceeded safety limit of {XML_MAX_NODES} nodes"),
+        },
+        roxmltree::Error::EntityReferenceLoop(_) => AdfontesError::SafetyBlock {
+            reason: "XML entity reference expansion loop detected".to_owned(),
+        },
+        other => AdfontesError::Extraction {
+            format: XML_FORMAT_LABEL,
+            detail: format!("XML parse error: {other}"),
+        },
+    })
+}
+
+/// Rejects forbidden XML DTD markup declarations and internal DTD subsets in the XML prolog.
+///
+/// Scans `xml` up to the first root element start tag, skipping `<!-- ... -->` comments and
+/// `<? ... ?>` processing instructions to block `<!ENTITY`, `<!ELEMENT`, `<!ATTLIST`, `<!NOTATION`,
+/// and internal DTD subsets (`<!DOCTYPE ... [`). External NISO JATS prologs without an internal `[`
+/// subset are allowed because `roxmltree` performs zero external I/O and rejects DTD declarations
+/// anywhere outside the prolog.
+fn reject_unsafe_xml_dtd(xml: &str) -> Result<(), AdfontesError> {
+    let trimmed_bom = xml.strip_prefix('\u{FEFF}').unwrap_or(xml);
+    let bytes = trimmed_bom.as_bytes();
+    let mut index: usize = 0;
+
+    while let Some(rel_lt) = bytes
+        .get(index..)
+        .and_then(|slice| slice.iter().position(|&byte| byte == b'<'))
+    {
+        index += rel_lt;
+        let rest = trimmed_bom.get(index..).unwrap_or_default();
+        if rest.starts_with(COMMENT_OPEN) {
+            index =
+                advance_past_delimiter(rest, index, COMMENT_OPEN, COMMENT_CLOSE, "XML comment")?;
+            continue;
+        }
+        if rest.starts_with(PI_OPEN) {
+            index = advance_past_delimiter(
+                rest,
+                index,
+                PI_OPEN,
+                PI_CLOSE,
+                "XML processing instruction",
+            )?;
+            continue;
+        }
+        if FORBIDDEN_DTD_DECLS
+            .iter()
+            .any(|prefix| starts_with_ascii_ignore_case(rest, prefix))
+        {
+            return Err(AdfontesError::SafetyBlock {
+                reason: "XML DTD markup/entity declarations are forbidden".to_owned(),
+            });
+        }
+        if starts_with_ascii_ignore_case(rest, DOCTYPE_DECL_PREFIX) {
+            index = validate_external_doctype(bytes, index)?;
+            continue;
+        }
+        if !matches!(bytes.get(index + 1), Some(b'!' | b'?')) {
+            // Reached the root element start tag; the XML prolog is complete.
+            break;
+        }
+
+        index += 1;
+    }
+
+    Ok(())
+}
+
 fn advance_past_delimiter(
     rest: &str,
     index: usize,
@@ -346,27 +359,6 @@ fn validate_external_doctype(bytes: &[u8], start: usize) -> Result<usize, Adfont
 }
 
 const MAX_RFC_BLOCKQUOTE_DEPTH: usize = 8;
-
-fn parse_safe_xml(xml: &str) -> Result<Document<'_>, AdfontesError> {
-    reject_unsafe_xml_dtd(xml)?;
-    let options = ParsingOptions {
-        allow_dtd: true,
-        nodes_limit: XML_MAX_NODES,
-        entity_resolver: None,
-    };
-    Document::parse_with_options(xml, options).map_err(|parse_error| match parse_error {
-        roxmltree::Error::NodesLimitReached => AdfontesError::SafetyBlock {
-            reason: format!("XML document exceeded safety limit of {XML_MAX_NODES} nodes"),
-        },
-        roxmltree::Error::EntityReferenceLoop(_) => AdfontesError::SafetyBlock {
-            reason: "XML entity reference expansion loop detected".to_owned(),
-        },
-        other => AdfontesError::Extraction {
-            format: XML_FORMAT_LABEL,
-            detail: format!("XML parse error: {other}"),
-        },
-    })
-}
 
 fn extract_jats_from_document(document: &Document<'_>) -> JatsExtraction {
     let root = document.root_element();
@@ -674,9 +666,7 @@ fn push_jats_children_reversed<'a, 'input>(
     heading_level: usize,
     stack: &mut Vec<JatsStep<'a, 'input>>,
 ) {
-    let mut children: Vec<Node<'a, 'input>> = parent.children().filter(Node::is_element).collect();
-    children.reverse();
-    for child in children {
+    for child in parent.children().rev().filter(Node::is_element) {
         stack.push(JatsStep {
             node: child,
             heading_level,
@@ -708,21 +698,7 @@ fn render_jats_list(list: Node<'_, '_>, out: &mut String) {
     let ordered = list
         .attribute("list-type")
         .is_some_and(|kind| kind.eq_ignore_ascii_case("order"));
-    for (idx, item) in list
-        .children()
-        .filter(|child| child.has_tag_name("list-item"))
-        .enumerate()
-    {
-        let text = collect_inline_xml_text(item);
-        if !text.is_empty() {
-            if ordered {
-                let _ = writeln!(out, "{}. {text}", idx + 1);
-            } else {
-                let _ = writeln!(out, "- {text}");
-            }
-        }
-    }
-    out.push('\n');
+    render_xml_list(list, "list-item", ordered, out);
 }
 
 fn render_jats_table_wrap(table_wrap: Node<'_, '_>, out: &mut String) {
@@ -860,7 +836,7 @@ fn drain_rfc_stack(stack: &mut Vec<RfcStep<'_, '_>>, buffers: &mut Vec<String>) 
                         let code = collect_raw_text(node);
                         push_fenced_code_block(out, lang, &code);
                     }
-                    "ul" | TAG_OL => render_rfc_list(node, out),
+                    "ul" | TAG_OL => render_xml_list(node, "li", node.has_tag_name(TAG_OL), out),
                     "dl" => render_rfc_definition_list(node, out),
                     TAG_TABLE => {
                         let rendered = render_xml_table(node);
@@ -888,9 +864,7 @@ fn push_rfc_children_reversed<'a, 'input>(
     heading_level: usize,
     stack: &mut Vec<RfcStep<'a, 'input>>,
 ) {
-    let mut children: Vec<Node<'a, 'input>> = parent.children().filter(Node::is_element).collect();
-    children.reverse();
-    for child in children {
+    for child in parent.children().rev().filter(Node::is_element) {
         stack.push(RfcStep::Node {
             node: child,
             heading_level,
@@ -898,15 +872,15 @@ fn push_rfc_children_reversed<'a, 'input>(
     }
 }
 
-fn render_rfc_list(list: Node<'_, '_>, out: &mut String) {
+fn render_xml_list(list: Node<'_, '_>, item_tag: &str, ordered: bool, out: &mut String) {
     for (item_idx, item) in list
         .children()
-        .filter(|node| node.has_tag_name("li"))
+        .filter(|node| node.has_tag_name(item_tag))
         .enumerate()
     {
         let text = collect_inline_xml_text(item);
         if !text.is_empty() {
-            if list.has_tag_name(TAG_OL) {
+            if ordered {
                 let _ = writeln!(out, "{}. {text}", item_idx + 1);
             } else {
                 let _ = writeln!(out, "- {text}");
@@ -952,9 +926,7 @@ fn render_xml_table(table: Node<'_, '_>) -> String {
             }
             continue;
         }
-        let mut children: Vec<Node<'_, '_>> = current.children().filter(Node::is_element).collect();
-        children.reverse();
-        for child in children {
+        for child in current.children().rev().filter(Node::is_element) {
             let name = child.tag_name().name();
             if matches!(name, TAG_TR | "thead" | "tbody" | "tfoot") {
                 stack.push(child);
@@ -1085,9 +1057,7 @@ fn push_inline_children_reversed<'a, 'input>(
     parent: Node<'a, 'input>,
     stack: &mut Vec<InlineStep<'a, 'input>>,
 ) {
-    let mut children: Vec<Node<'a, 'input>> = parent.children().collect();
-    children.reverse();
-    for child in children {
+    for child in parent.children().rev() {
         if child.is_text() {
             if let Some(text) = child.text() {
                 stack.push(InlineStep::Text(text));
