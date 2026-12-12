@@ -88,7 +88,7 @@ Configure staging confinement, outbound host rules, and polite-pool metadata acc
 
 | Variable | Purpose |
 | :--- | :--- |
-| `ADFONTES_STAGING_DIR` | Default staging directory (defaults to `$TMPDIR/adfontes-<uid>`). |
+| `ADFONTES_STAGING_DIR` | Default staging directory (absolute path; defaults to `$TMPDIR/adfontes-<uid>`). |
 | `ADFONTES_EXTRA_ALLOWED_ROOTS` | Additional allowed staging roots (colon-separated absolute paths; `-o` is confined to temp and configured roots). |
 | `ADFONTES_FORBIDDEN_PATH_PREFIXES` | Additional path prefixes blocked from staging (colon-separated absolute paths). |
 | `ADFONTES_BLOCKED_HOST_SUFFIXES` | Comma-separated domain suffixes blocked from outbound HTTP(S). |

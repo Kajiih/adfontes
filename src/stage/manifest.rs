@@ -250,22 +250,12 @@ pub(super) fn prepare_pdf_text_document(
     }
 
     if let PdfTextScope::FullDocument { total_pages } = scope
-        && indexed_pages < total_pages
+        && let Some(unindexed_note) = format_unindexed_pages_note(total_pages, page_texts)
     {
-        let tail_start = indexed_pages.saturating_add(1);
         builder.push_line("");
         builder.push_line("---");
         builder.push_line("");
-        let tail_note = if tail_start == total_pages {
-            format!(
-                "_[Page {tail_start} was not pre-extracted; call slice_pdf on STAGED_PDF to extract text and visual slices for that page.]_"
-            )
-        } else {
-            format!(
-                "_[Pages {tail_start}-{total_pages} were not pre-extracted; call slice_pdf on STAGED_PDF to extract text and visual slices for those pages.]_"
-            )
-        };
-        builder.push_line(&tail_note);
+        builder.push_line(&unindexed_note);
     }
 
     let content = builder.content;
@@ -751,6 +741,76 @@ fn format_pdf_text_heading(title: Option<&str>, scope: PdfTextScope) -> String {
         || format!("# Extracted PDF Text ({scope_label})"),
         |value| format!("# {value} — Extracted PDF Text ({scope_label})"),
     )
+}
+
+fn format_unindexed_pages_note(
+    total_pages: u32,
+    page_texts: &[ExtractedPdfPage],
+) -> Option<String> {
+    let ranges = collect_unindexed_page_ranges(total_pages, page_texts);
+    if ranges.is_empty() {
+        return None;
+    }
+    if let [single] = ranges.as_slice()
+        && single.start() == single.end()
+    {
+        return Some(format!(
+            "_[Page {} was not pre-extracted; call slice_pdf on STAGED_PDF to extract text and visual slices for that page.]_",
+            single.start()
+        ));
+    }
+    let formatted = format_unindexed_page_ranges(&ranges);
+    Some(format!(
+        "_[Pages {formatted} were not pre-extracted; call slice_pdf on STAGED_PDF to extract text and visual slices for those pages.]_"
+    ))
+}
+
+fn collect_unindexed_page_ranges(
+    total_pages: u32,
+    page_texts: &[ExtractedPdfPage],
+) -> Vec<std::ops::RangeInclusive<u32>> {
+    if total_pages == 0 {
+        return Vec::new();
+    }
+    let mut indexed_pages: Vec<u32> = page_texts
+        .iter()
+        .map(|page| page.page_number().get())
+        .filter(|page_number| *page_number <= total_pages)
+        .collect();
+    indexed_pages.sort_unstable();
+    indexed_pages.dedup();
+
+    let mut ranges = Vec::new();
+    let mut expected_page = Some(1_u32);
+    for page_number in indexed_pages {
+        let Some(next_expected) = expected_page else {
+            break;
+        };
+        if page_number > next_expected {
+            ranges.push(next_expected..=(page_number - 1));
+        }
+        expected_page = page_number.checked_add(1);
+    }
+    if let Some(next_expected) = expected_page
+        && next_expected <= total_pages
+    {
+        ranges.push(next_expected..=total_pages);
+    }
+    ranges
+}
+
+fn format_unindexed_page_ranges(ranges: &[std::ops::RangeInclusive<u32>]) -> String {
+    ranges
+        .iter()
+        .map(|range| {
+            if range.start() == range.end() {
+                range.start().to_string()
+            } else {
+                format!("{}-{}", range.start(), range.end())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn format_text_layer_line(summary: &PdfTextSummary) -> String {
@@ -1881,5 +1941,64 @@ mod tests {
               - 1.1 Priors (p. 3)
                 - 1.1.1 Conjugate
         "}));
+    }
+
+    #[test]
+    fn prepare_pdf_text_document_reports_exact_interior_and_disjoint_unindexed_pages() {
+        let interior_pages = vec![
+            ExtractedPdfPage::new(
+                NonZeroU32::new(1).unwrap(),
+                "Intro prose on page 1".to_owned(),
+            ),
+            ExtractedPdfPage::new(
+                NonZeroU32::new(3).unwrap(),
+                "Method prose on page 3".to_owned(),
+            ),
+            ExtractedPdfPage::new(
+                NonZeroU32::new(4).unwrap(),
+                "Conclusion prose on page 4".to_owned(),
+            ),
+        ];
+        let PreparedPdfText::Extracted(interior_doc) = prepare_pdf_text_document(
+            Some("Dense Vector Paper"),
+            PdfTextScope::FullDocument { total_pages: 4 },
+            &interior_pages,
+        ) else {
+            panic!("expected extracted document");
+        };
+
+        let disjoint_pages = vec![
+            ExtractedPdfPage::new(
+                NonZeroU32::new(1).unwrap(),
+                "Intro prose on page 1".to_owned(),
+            ),
+            ExtractedPdfPage::new(
+                NonZeroU32::new(3).unwrap(),
+                "Middle prose on page 3".to_owned(),
+            ),
+        ];
+        let PreparedPdfText::Extracted(disjoint_doc) = prepare_pdf_text_document(
+            Some("Dense Vector Paper"),
+            PdfTextScope::FullDocument { total_pages: 6 },
+            &disjoint_pages,
+        ) else {
+            panic!("expected extracted document");
+        };
+
+        assert!(
+            interior_doc
+                .markdown()
+                .contains("_[Page 2 was not pre-extracted;")
+        );
+        assert!(
+            !interior_doc
+                .markdown()
+                .contains("Page 4 was not pre-extracted")
+        );
+        assert!(
+            disjoint_doc
+                .markdown()
+                .contains("_[Pages 2, 4-6 were not pre-extracted;")
+        );
     }
 }

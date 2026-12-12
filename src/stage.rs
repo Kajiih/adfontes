@@ -16,8 +16,8 @@ use self::manifest::{
 pub use self::manifest::{build_document_slug, format_compact_index};
 #[cfg(test)]
 pub use self::sandbox::TestSandbox;
-pub use self::sandbox::{StagingPolicy, resolve_confined_staging_dir, validate_staging_dir_policy};
-use self::sandbox::{read_bounded_confined_pdf, remove_file_if_present, write_file_atomic};
+use self::sandbox::{ConfinedDir, read_bounded_confined_pdf, resolve_confined_staging_dir};
+pub use self::sandbox::{StagingPolicy, ValidatedStagingPlan, validate_staging_dir_policy};
 use crate::model::{
     AdfontesError, ExtractedDocument, ExtractedPayload, PageSpan, ParsedTarget, PdfTextSummary,
     StagedOutcome, StagedResult,
@@ -47,8 +47,9 @@ pub struct StagedPdfSlice {
 /// a confined staging directory and builds its bounded (`<= 3,600 B`) navigation manifest.
 ///
 /// For PDF payloads, validates, indexes, and prepares any companion `<slug>.extracted.md` text
-/// file in memory before creating directories or writing files, and removes any stale companion
-/// `<slug>.extracted.md` when re-staging a scanned PDF over an earlier readable copy.
+/// file in memory before creating directories or writing files, removes any stale companion
+/// `<slug>.extracted.md` when re-staging a scanned PDF over an earlier readable copy, and removes
+/// any stale `<slug>.pages.md` when `include_pdf_index` is `false`.
 ///
 /// # Errors
 ///
@@ -63,15 +64,34 @@ pub fn stage_document(
     include_pdf_index: bool,
     policy: &StagingPolicy,
 ) -> Result<StagedResult, AdfontesError> {
-    validate_staging_dir_policy(output_dir, policy)?;
+    let plan = validate_staging_dir_policy(output_dir, policy)?;
+    stage_document_in_plan(target, doc, &plan, include_pdf_index)
+}
+
+/// Stages an already-resolved [`ExtractedDocument`] into a pre-validated [`ValidatedStagingPlan`]
+/// without re-evaluating staging root confinement policy.
+///
+/// # Errors
+///
+/// Returns [`AdfontesError::SafetyBlock`] if directory materialization detects a symlink/UID
+/// violation or if a PDF exceeds decompression or `CMap` bounds, [`AdfontesError::Extraction`] if
+/// PDF indexing fails, or [`AdfontesError::Io`] on local filesystem write or cleanup failures.
+pub fn stage_document_in_plan(
+    target: &ParsedTarget,
+    doc: ExtractedDocument,
+    plan: &ValidatedStagingPlan,
+    include_pdf_index: bool,
+) -> Result<StagedResult, AdfontesError> {
     let slug = build_document_slug(target, &doc.metadata);
 
     let outcome = match doc.payload {
         ExtractedPayload::FullText { format, markdown } => {
             let prepared = prepare_full_text(format, markdown);
-            let staging_dir = resolve_confined_staging_dir(output_dir, policy)?;
-            let staged_path = staging_dir.join(format!("{slug}.{}", prepared.extension));
-            write_file_atomic(&staged_path, prepared.content.as_bytes())?;
+            let staging_dir = plan.materialize()?;
+            let staged_path = staging_dir.write_file_atomic(
+                &format!("{slug}.{}", prepared.extension),
+                prepared.content.as_bytes(),
+            )?;
             StagedOutcome::FullText {
                 staged_path,
                 format,
@@ -96,21 +116,21 @@ pub fn stage_document(
             );
             drop(indexed.page_texts);
 
-            let staging_dir = resolve_confined_staging_dir(output_dir, policy)?;
-            let staged_pdf_path = staging_dir.join(format!("{slug}.pdf"));
+            let staging_dir = plan.materialize()?;
             let byte_count = bytes.len();
-            write_file_atomic(&staged_pdf_path, &bytes)?;
+            let staged_pdf_path = staging_dir.write_file_atomic(&format!("{slug}.pdf"), &bytes)?;
             drop(bytes);
 
-            let extracted_path = staging_dir.join(build_extracted_text_filename(&slug));
-            let text_summary = stage_optional_pdf_text(prepared_text, &extracted_path)?;
+            let extracted_filename = build_extracted_text_filename(&slug);
+            let text_summary =
+                stage_optional_pdf_text(prepared_text, &staging_dir, &extracted_filename)?;
+            let page_index_filename = format!("{slug}.pages.md");
             let page_index_path = if include_pdf_index {
-                let index_path = staging_dir.join(format!("{slug}.pages.md"));
                 let page_doc =
                     format_pdf_page_index_document(&doc.metadata, &indexed.index, &text_summary);
-                write_file_atomic(&index_path, page_doc.as_bytes())?;
-                Some(index_path)
+                Some(staging_dir.write_file_atomic(&page_index_filename, page_doc.as_bytes())?)
             } else {
+                staging_dir.remove_file_if_present(&page_index_filename)?;
                 None
             };
             StagedOutcome::Pdf {
@@ -124,9 +144,9 @@ pub fn stage_document(
         }
         ExtractedPayload::MetadataOnly { reason } => {
             let note_text = format_metadata_only_note(&doc.metadata, &reason);
-            let staging_dir = resolve_confined_staging_dir(output_dir, policy)?;
-            let staged_note_path = staging_dir.join(format!("{slug}.metadata.md"));
-            write_file_atomic(&staged_note_path, note_text.as_bytes())?;
+            let staging_dir = plan.materialize()?;
+            let staged_note_path = staging_dir
+                .write_file_atomic(&format!("{slug}.metadata.md"), note_text.as_bytes())?;
             StagedOutcome::MetadataOnly {
                 staged_note_path,
                 reason,
@@ -168,9 +188,9 @@ pub fn slice_staged_pdf(
             reason: "PDF slicing is disabled by ADFONTES_DISABLE_PDF_SLICE".to_owned(),
         });
     }
-    if let Some(explicit) = output_dir {
-        validate_staging_dir_policy(Some(explicit), policy)?;
-    }
+    let explicit_plan = output_dir
+        .map(|explicit| validate_staging_dir_policy(Some(explicit), policy))
+        .transpose()?;
 
     let confined_pdf = read_bounded_confined_pdf(pdf_path, policy)?;
     let canonical_pdf_path = confined_pdf.canonical_path;
@@ -186,8 +206,8 @@ pub fn slice_staged_pdf(
     );
     drop(sliced.page_texts);
 
-    let target_dir = if let Some(explicit) = output_dir {
-        resolve_confined_staging_dir(Some(explicit), policy)?
+    let target_dir = if let Some(plan) = explicit_plan {
+        plan.materialize()?
     } else {
         let parent = canonical_pdf_path
             .parent()
@@ -201,13 +221,12 @@ pub fn slice_staged_pdf(
     };
 
     let filenames = build_slice_filenames(&canonical_pdf_path, sliced.effective_span);
-    let slice_pdf_path = target_dir.join(&filenames.pdf);
     let byte_count = sliced.bytes.len();
-    write_file_atomic(&slice_pdf_path, &sliced.bytes)?;
+    let slice_pdf_path = target_dir.write_file_atomic(&filenames.pdf, &sliced.bytes)?;
     drop(sliced.bytes);
 
     let text_summary =
-        stage_optional_pdf_text(prepared_text, &target_dir.join(&filenames.extracted_text))?;
+        stage_optional_pdf_text(prepared_text, &target_dir, &filenames.extracted_text)?;
     let summary = format_slice_summary(
         &canonical_pdf_path,
         &slice_pdf_path,
@@ -230,16 +249,18 @@ pub fn slice_staged_pdf(
 
 fn stage_optional_pdf_text(
     prepared_text: PreparedPdfText,
-    dest_path: &Path,
+    staging_dir: &ConfinedDir,
+    file_name: &str,
 ) -> Result<PdfTextSummary, AdfontesError> {
     match prepared_text {
         PreparedPdfText::None(summary) => {
-            remove_file_if_present(dest_path)?;
+            staging_dir.remove_file_if_present(file_name)?;
             Ok(summary)
         }
         PreparedPdfText::Extracted(extracted) => {
-            write_file_atomic(dest_path, extracted.markdown().as_bytes())?;
-            Ok(extracted.into_summary(dest_path.to_path_buf()))
+            let dest_path =
+                staging_dir.write_file_atomic(file_name, extracted.markdown().as_bytes())?;
+            Ok(extracted.into_summary(dest_path))
         }
     }
 }
@@ -783,5 +804,64 @@ mod tests {
         assert!(!stale_slice_text.exists());
         assert!(!second_slice.summary.contains("SLICE_TEXT:"));
         assert!(second_slice.summary.contains("TEXT_LAYER: NONE"));
+    }
+
+    #[test]
+    fn restaging_pdf_without_index_removes_stale_pages_file() {
+        let sandbox = TestSandbox::new();
+        let out_dir = sandbox.path().join("restage-pages");
+        let policy = sandbox.policy();
+        let target = ParsedTarget::parse("2409.13740v1").unwrap();
+        let pdf_bytes = build_test_pdf(&["Page 1 prose", "Page 2 prose"]);
+
+        let first = stage_document(
+            &target,
+            ExtractedDocument {
+                metadata: WorkMetadata::default(),
+                payload: ExtractedPayload::Pdf {
+                    bytes: pdf_bytes.clone(),
+                    fallback_skips: Vec::new(),
+                },
+                raw_bytes_fetched: pdf_bytes.len(),
+            },
+            Some(&out_dir),
+            true,
+            &policy,
+        )
+        .unwrap();
+        let StagedOutcome::Pdf {
+            page_index_path: Some(stale_pages),
+            ..
+        } = first.outcome
+        else {
+            panic!("expected first staged PDF with page index");
+        };
+        let existed_after_first = stale_pages.is_file();
+
+        let second = stage_document(
+            &target,
+            ExtractedDocument {
+                metadata: WorkMetadata::default(),
+                payload: ExtractedPayload::Pdf {
+                    bytes: pdf_bytes.clone(),
+                    fallback_skips: Vec::new(),
+                },
+                raw_bytes_fetched: pdf_bytes.len(),
+            },
+            Some(&out_dir),
+            false,
+            &policy,
+        )
+        .unwrap();
+        let StagedOutcome::Pdf {
+            page_index_path, ..
+        } = second.outcome
+        else {
+            panic!("expected second staged PDF");
+        };
+
+        assert!(existed_after_first);
+        assert_eq!(page_index_path, None);
+        assert!(!stale_pages.exists());
     }
 }
