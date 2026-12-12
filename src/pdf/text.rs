@@ -9,10 +9,13 @@
 use std::collections::BTreeMap;
 
 use lopdf::content::Content;
-use lopdf::{DecompressError, Document, Error as LopdfError, Object, ObjectId, Stream};
+use lopdf::{Document, Object, ObjectId, Stream};
 
-use super::font::{CollectStep, FontCache, PageFont, StringDecodeState};
-use super::object::object_as_f64;
+use super::font::{Budgeted, CollectStep, FontCache, PageFont, StringDecodeState};
+use super::object::{
+    BoundedStreamDecode, DecompressionBudget, GLYPH_UNITS_PER_EM, decode_stream_bounded,
+    object_as_f64,
+};
 use crate::model::{AdfontesError, truncate_utf8_bytes};
 
 pub(super) const MAX_PDF_PAGE_TEXT_BYTES: usize = 512 * 1024;
@@ -33,7 +36,6 @@ const MAX_PDF_TEXT_ARRAY_DEPTH: usize = 8;
 const MAX_CTM_STACK_DEPTH: usize = 64;
 
 const DEFAULT_FONT_SIZE: f64 = 12.0;
-const GLYPH_UNITS_PER_EM: f64 = 1000.0;
 const PERCENT_DIVISOR: f64 = 100.0;
 const MIN_SCALE_EPSILON: f64 = 1e-6;
 const LINE_BREAK_PERP_RATIO: f64 = 0.55;
@@ -60,7 +62,7 @@ pub(super) enum PageExtractionOutcome {
 
 /// Reusable per-document PDF decompression budget and parsed font caches.
 pub(super) struct PdfExtractionBudget {
-    remaining_decompressed: usize,
+    doc_budget: DecompressionBudget,
     font_cache: FontCache,
 }
 
@@ -68,7 +70,7 @@ impl PdfExtractionBudget {
     /// Creates a fresh extraction budget with the default `32 MiB` cumulative ceiling.
     pub(super) const fn new() -> Self {
         Self {
-            remaining_decompressed: MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES,
+            doc_budget: DecompressionBudget::new(MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES),
             font_cache: FontCache::new(),
         }
     }
@@ -77,20 +79,20 @@ impl PdfExtractionBudget {
     #[cfg(test)]
     pub(super) const fn with_total_limit(total_decompressed_bytes: usize) -> Self {
         Self {
-            remaining_decompressed: total_decompressed_bytes,
+            doc_budget: DecompressionBudget::new(total_decompressed_bytes),
             font_cache: FontCache::new(),
         }
     }
 
     /// Extracts one page for full-document indexing.
     ///
-    /// Decompression bombs (`> 64x` amplification past `1 MiB`), per-`CMap` (`1 MiB`), and `CMap`
-    /// amplification (`8x`) violations remain fail-closed [`AdfontesError::SafetyBlock`] errors.
-    /// Legitimate dense-vector pages exceeding the per-page `8 MiB` cap return
-    /// [`PageExtractionOutcome::PageTooDense`] (skipping only that page), and exhausting the
-    /// cumulative `32 MiB` whole-document decompression budget returns
-    /// [`PageExtractionOutcome::BudgetExhausted`] so multi-hundred-page textbooks still stage
-    /// cleanly with trailing `Unindexed` pages.
+    /// Single-stream decompression bombs exceeding the page/document limit at `> 64x` ratio,
+    /// per-`CMap` (`1 MiB`), and `CMap` amplification (`8x`) violations remain fail-closed
+    /// [`AdfontesError::SafetyBlock`] errors. Legitimate dense-vector pages exceeding the per-page
+    /// `8 MiB` cap return [`PageExtractionOutcome::PageTooDense`], and exhausting the cumulative
+    /// `32 MiB` whole-document decompression budget returns
+    /// [`PageExtractionOutcome::BudgetExhausted`] so large textbooks still stage cleanly with
+    /// trailing `Unindexed` pages.
     pub(super) fn extract_page_for_index(
         &mut self,
         doc: &Document,
@@ -123,39 +125,35 @@ impl PdfExtractionBudget {
         page_number: u32,
         page_id: ObjectId,
     ) -> Result<PageExtractionOutcome, AdfontesError> {
-        if self.remaining_decompressed == 0 {
+        if self.doc_budget.is_exhausted() {
             return Ok(PageExtractionOutcome::BudgetExhausted);
         }
 
         let content_bytes = match load_page_content_bounded(
             doc,
             page_id,
-            page_number,
-            MAX_PDF_PAGE_DECOMPRESSED_BYTES,
+            &mut PageContentLoadState {
+                page_number,
+                page_limit: MAX_PDF_PAGE_DECOMPRESSED_BYTES,
+                doc_budget: &mut self.doc_budget,
+            },
         )? {
             PageContentLoad::Loaded(bytes) => bytes,
             PageContentLoad::TooDense => return Ok(PageExtractionOutcome::PageTooDense),
+            PageContentLoad::BudgetExhausted => return Ok(PageExtractionOutcome::BudgetExhausted),
         };
 
-        if content_bytes.len() > self.remaining_decompressed {
-            self.remaining_decompressed = 0;
-            return Ok(PageExtractionOutcome::BudgetExhausted);
-        }
-        self.remaining_decompressed = self
-            .remaining_decompressed
-            .saturating_sub(content_bytes.len());
-
-        let extracted = self.font_cache.with_page_fonts(
+        let fonts = match self.font_cache.resolve_page_fonts(
             doc,
             page_id,
             page_number,
-            &mut self.remaining_decompressed,
-            |fonts| decode_positioned_page_content(&content_bytes, fonts, page_number),
-        )?;
-        Ok(extracted.map_or(
-            PageExtractionOutcome::BudgetExhausted,
-            PageExtractionOutcome::Extracted,
-        ))
+            &mut self.doc_budget,
+        )? {
+            Budgeted::Ready(fonts) => fonts,
+            Budgeted::Exhausted => return Ok(PageExtractionOutcome::BudgetExhausted),
+        };
+        let extracted = decode_positioned_page_content(&content_bytes, &fonts, page_number)?;
+        Ok(PageExtractionOutcome::Extracted(extracted))
     }
 }
 
@@ -221,13 +219,19 @@ pub(super) fn normalize_pdf_page_text(raw: &str, max_bytes: usize) -> String {
 enum PageContentLoad {
     Loaded(Vec<u8>),
     TooDense,
+    BudgetExhausted,
+}
+
+struct PageContentLoadState<'a> {
+    page_number: u32,
+    page_limit: usize,
+    doc_budget: &'a mut DecompressionBudget,
 }
 
 fn load_page_content_bounded(
     doc: &Document,
     page_id: ObjectId,
-    page_number: u32,
-    page_limit: usize,
+    state: &mut PageContentLoadState<'_>,
 ) -> Result<PageContentLoad, AdfontesError> {
     let Ok(page) = doc.get_dictionary(page_id) else {
         return Ok(PageContentLoad::Loaded(Vec::new()));
@@ -239,34 +243,32 @@ fn load_page_content_bounded(
         return Ok(PageContentLoad::Loaded(Vec::new()));
     };
 
-    let mut combined = Vec::new();
+    let mut streams: Vec<&Stream> = Vec::new();
     match contents_obj {
-        Object::Stream(stream) => {
-            if append_content_stream_bounded(stream, page_number, page_limit, &mut combined)?
-                == StreamAppendOutcome::TooDense
-            {
-                return Ok(PageContentLoad::TooDense);
-            }
-        }
+        Object::Stream(stream) => streams.push(stream),
         Object::Array(items) => {
             if items.len() > MAX_PAGE_CONTENT_STREAMS {
                 return Ok(PageContentLoad::TooDense);
             }
             for item in items {
-                let Ok((_, Object::Stream(stream))) = doc.dereference(item) else {
-                    continue;
-                };
-                if !combined.is_empty() && combined.len() < page_limit {
-                    combined.push(b'\n');
-                }
-                if append_content_stream_bounded(stream, page_number, page_limit, &mut combined)?
-                    == StreamAppendOutcome::TooDense
-                {
-                    return Ok(PageContentLoad::TooDense);
+                if let Ok((_, Object::Stream(stream))) = doc.dereference(item) {
+                    streams.push(stream);
                 }
             }
         }
         _ => {}
+    }
+
+    let mut combined = Vec::new();
+    for stream in streams {
+        if !combined.is_empty() && combined.len() < state.page_limit {
+            combined.push(b'\n');
+        }
+        match append_content_stream_bounded(stream, state, &mut combined)? {
+            StreamAppendOutcome::Appended => {}
+            StreamAppendOutcome::TooDense => return Ok(PageContentLoad::TooDense),
+            StreamAppendOutcome::BudgetExhausted => return Ok(PageContentLoad::BudgetExhausted),
+        }
     }
     Ok(PageContentLoad::Loaded(combined))
 }
@@ -275,70 +277,88 @@ fn load_page_content_bounded(
 enum StreamAppendOutcome {
     Appended,
     TooDense,
+    BudgetExhausted,
 }
 
 fn append_content_stream_bounded(
     stream: &Stream,
-    page_number: u32,
-    page_limit: usize,
+    state: &mut PageContentLoadState<'_>,
     combined: &mut Vec<u8>,
 ) -> Result<StreamAppendOutcome, AdfontesError> {
-    let remaining = page_limit.saturating_sub(combined.len());
-    if remaining == 0 {
+    let page_remaining = state.page_limit.saturating_sub(combined.len());
+    if page_remaining == 0 {
         return Ok(StreamAppendOutcome::TooDense);
     }
-
-    if !stream.is_compressed() {
-        if stream.content.len() > remaining {
-            return Ok(StreamAppendOutcome::TooDense);
-        }
-        combined.extend_from_slice(&stream.content);
-        return Ok(StreamAppendOutcome::Appended);
+    if state.doc_budget.is_exhausted() {
+        return Ok(StreamAppendOutcome::BudgetExhausted);
     }
 
-    let compressed_len = stream.content.len();
-    let probe_limit = remaining.max(BOMB_RATIO_MIN_DECOMPRESSED_BYTES);
-    match stream.get_plain_content_with_limit(probe_limit) {
-        Ok(decoded) => {
-            if decoded.len() >= BOMB_RATIO_MIN_DECOMPRESSED_BYTES
-                && decoded.len() > compressed_len.saturating_mul(MAX_PAGE_DECOMPRESSION_RATIO)
+    let stream_limit = page_remaining.min(state.doc_budget.remaining());
+
+    match decode_stream_bounded(stream, stream_limit) {
+        BoundedStreamDecode::Decoded {
+            bytes,
+            bytes_charged,
+        } => {
+            if !state.doc_budget.charge(bytes_charged) {
+                return Ok(StreamAppendOutcome::BudgetExhausted);
+            }
+            combined.extend_from_slice(&bytes);
+            Ok(StreamAppendOutcome::Appended)
+        }
+        BoundedStreamDecode::DecompressionLimitExceeded { probed_bytes } => {
+            if probed_bytes >= BOMB_RATIO_MIN_DECOMPRESSED_BYTES
+                && probed_bytes
+                    > stream
+                        .content
+                        .len()
+                        .saturating_mul(MAX_PAGE_DECOMPRESSION_RATIO)
             {
                 return Err(AdfontesError::SafetyBlock {
                     reason: format!(
-                        "PDF page {page_number} decompressed content exceeded {MAX_PAGE_DECOMPRESSION_RATIO}x decompression ratio safety ceiling"
+                        "PDF page {} decompressed content exceeded {stream_limit}-byte safety ceiling ({MAX_PAGE_DECOMPRESSION_RATIO}x ratio limit)",
+                        state.page_number
                     ),
                 });
             }
-            if decoded.len() > remaining {
-                return Ok(StreamAppendOutcome::TooDense);
-            }
-            combined.extend_from_slice(&decoded);
-            Ok(StreamAppendOutcome::Appended)
-        }
-        Err(LopdfError::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
-            if probe_limit > compressed_len.saturating_mul(MAX_PAGE_DECOMPRESSION_RATIO) {
-                return Err(AdfontesError::SafetyBlock {
-                    reason: format!(
-                        "PDF page {page_number} decompressed content exceeded {probe_limit}-byte safety ceiling ({MAX_PAGE_DECOMPRESSION_RATIO}x ratio limit)"
-                    ),
-                });
+            if !state.doc_budget.charge(probed_bytes) {
+                return Ok(StreamAppendOutcome::BudgetExhausted);
             }
             Ok(StreamAppendOutcome::TooDense)
         }
-        Err(_) => Ok(StreamAppendOutcome::Appended),
+        BoundedStreamDecode::RawLimitExceeded { raw_bytes } => {
+            if raw_bytes > page_remaining {
+                return Ok(StreamAppendOutcome::TooDense);
+            }
+            let _ = state.doc_budget.charge(raw_bytes);
+            Ok(StreamAppendOutcome::BudgetExhausted)
+        }
+        BoundedStreamDecode::DisallowedFilterChain => Err(AdfontesError::SafetyBlock {
+            reason: format!(
+                "PDF page {} content stream uses a disallowed multi-filter decompression chain",
+                state.page_number
+            ),
+        }),
+        BoundedStreamDecode::UnsupportedFilter => Ok(StreamAppendOutcome::Appended),
+        BoundedStreamDecode::DecodeError { bytes_charged } => {
+            if !state.doc_budget.charge_error(bytes_charged) {
+                return Ok(StreamAppendOutcome::BudgetExhausted);
+            }
+            Ok(StreamAppendOutcome::Appended)
+        }
     }
 }
 
 fn decode_positioned_page_content(
     content_bytes: &[u8],
-    fonts: &BTreeMap<Vec<u8>, PageFont<'_>>,
+    fonts: &BTreeMap<&[u8], PageFont<'_>>,
     page_number: u32,
 ) -> Result<String, AdfontesError> {
     PageTextInterpreter::new(fonts, page_number).execute_content(content_bytes)
 }
 
 struct PageTextInterpreter<'a> {
-    fonts: &'a BTreeMap<Vec<u8>, PageFont<'a>>,
+    fonts: &'a BTreeMap<&'a [u8], PageFont<'a>>,
     page_number: u32,
     out: String,
     decoded_input_bytes: usize,
@@ -357,7 +377,7 @@ struct PageTextInterpreter<'a> {
 }
 
 impl<'a> PageTextInterpreter<'a> {
-    const fn new(fonts: &'a BTreeMap<Vec<u8>, PageFont<'a>>, page_number: u32) -> Self {
+    const fn new(fonts: &'a BTreeMap<&'a [u8], PageFont<'a>>, page_number: u32) -> Self {
         Self {
             fonts,
             page_number,

@@ -11,19 +11,20 @@ architecture_component!(Pdf);
 
 mod cmap;
 mod font;
+mod load;
 mod object;
 mod text;
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
-use lopdf::{
-    DecompressError, Dictionary, Document, Error as LopdfError, LoadOptions, Object, ObjectId,
-    decode_text_string,
-};
+use lopdf::{Dictionary, Document, Object, ObjectId, decode_text_string};
 
-use self::object::{resolve_array, resolve_dictionary};
+pub use self::load::is_pdf_magic;
+use self::load::load_decrypted_pdf;
+use self::object::{
+    MAX_PARENT_TREE_DEPTH, PDF_FORMAT_LABEL, object_as_bytes, resolve_array, resolve_dictionary,
+};
 use self::text::{
     MAX_PDF_PAGE_TEXT_BYTES, PageExtractionOutcome, PdfExtractionBudget, normalize_pdf_page_text,
 };
@@ -31,16 +32,16 @@ use crate::model::{
     AdfontesError, PageSpan, PdfIndex, PdfOutlineEntry, PdfPageSummary, PdfPageText, truncate_chars,
 };
 
-const PDF_FORMAT_LABEL: &str = "PDF";
 const KEY_FIRST: &[u8] = b"First";
 const KEY_DESTS: &[u8] = b"Dests";
 const KEY_NAMES: &[u8] = b"Names";
-const PDF_MAGIC: &[u8] = b"%PDF-";
-const PDF_MAGIC_SCAN_WINDOW: usize = 1024;
-const MAX_PDF_LOAD_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const KEY_PAGE: &[u8] = b"Page";
+const KEY_PAGES: &[u8] = b"Pages";
+const KEY_KIDS: &[u8] = b"Kids";
 const MAX_PDF_DOCUMENT_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INDEXED_PDF_PAGES: usize = 250;
-const MAX_PARENT_TREE_DEPTH: usize = 64;
+const MAX_PDF_PAGES: usize = 50_000;
+const MAX_PAGE_TREE_NODES: usize = 100_000;
 const MAX_OUTLINE_ITEMS: usize = 200;
 const MAX_OUTLINE_DEPTH: usize = 8;
 const MAX_NAME_TREE_NODES: usize = 64;
@@ -75,11 +76,6 @@ const STRIPPED_TRAILER_KEYS: &[&[u8]] = &[
     b"Type",
     b"Length",
 ];
-
-thread_local! {
-    static PDF_LOAD_BUDGET_REMAINING: Cell<usize> = const { Cell::new(MAX_PDF_LOAD_DECOMPRESSED_BYTES) };
-    static PDF_LOAD_SAFETY_TRIPPED: Cell<bool> = const { Cell::new(false) };
-}
 
 /// Normalized extracted text for a single PDF page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,16 +138,6 @@ pub struct SlicedPdf {
     pub page_texts: Vec<ExtractedPdfPage>,
 }
 
-/// Returns `true` if `bytes` contains the `%PDF-` signature within its first 1,024 bytes.
-#[must_use]
-pub fn is_pdf_magic(bytes: &[u8]) -> bool {
-    let window_len = bytes.len().min(PDF_MAGIC_SCAN_WINDOW);
-    let prefix = bytes.get(..window_len).unwrap_or_default();
-    prefix
-        .windows(PDF_MAGIC.len())
-        .any(|window| window == PDF_MAGIC)
-}
-
 /// Indexes a PDF's page count, nested outline bookmarks, bounded per-page summaries, and
 /// normalized extracted page text.
 ///
@@ -183,7 +169,7 @@ pub fn index_pdf_bytes(bytes: &[u8]) -> Result<IndexedPdf, AdfontesError> {
 /// [`AdfontesError::Extraction`] if the PDF is malformed or user-password-encrypted.
 pub fn slice_pdf_bytes(raw_bytes: &[u8], span: PageSpan) -> Result<SlicedPdf, AdfontesError> {
     let mut doc = load_decrypted_pdf(raw_bytes)?;
-    let page_ids = doc.get_pages();
+    let page_ids = collect_document_pages(&doc)?;
     let total_pages = u32::try_from(page_ids.len()).unwrap_or(u32::MAX);
     let effective_span = span.clamp_to_total(total_pages)?;
 
@@ -195,13 +181,16 @@ pub fn slice_pdf_bytes(raw_bytes: &[u8], span: PageSpan) -> Result<SlicedPdf, Ad
             let Some(page_nz) = NonZeroU32::new(page_number) else {
                 continue;
             };
-            materialize_inherited_page_attributes(&mut doc, page_id);
             let raw_text = extraction_budget.extract_page_for_slice(&doc, page_number, page_id)?;
             let normalized = normalize_pdf_page_text(&raw_text, MAX_PDF_PAGE_TEXT_BYTES);
             page_texts.push(ExtractedPdfPage::new(page_nz, normalized));
-            strip_cross_page_page_keys(&mut doc, page_id);
             retained_ids.push(page_id);
         }
+    }
+
+    for &page_id in &retained_ids {
+        materialize_inherited_page_attributes(&mut doc, page_id);
+        strip_cross_page_page_keys(&mut doc, page_id);
     }
 
     let retained_count = i64::try_from(retained_ids.len()).unwrap_or(i64::MAX);
@@ -211,7 +200,7 @@ pub fn slice_pdf_bytes(raw_bytes: &[u8], span: PageSpan) -> Result<SlicedPdf, Ad
         .map(Object::Reference)
         .collect();
     let new_pages_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Pages".to_vec())),
+        ("Type", Object::Name(KEY_PAGES.to_vec())),
         ("Kids", Object::Array(kids)),
         ("Count", Object::Integer(retained_count)),
     ]));
@@ -274,8 +263,8 @@ fn index_pdf_bytes_with_budgets(
     max_document_text_bytes: usize,
     mut extraction_budget: PdfExtractionBudget,
 ) -> Result<IndexedPdf, AdfontesError> {
-    let mut doc = load_decrypted_pdf(bytes)?;
-    let page_ids = doc.get_pages();
+    let doc = load_decrypted_pdf(bytes)?;
+    let page_ids = collect_document_pages(&doc)?;
     let page_count = u32::try_from(page_ids.len()).unwrap_or(u32::MAX);
     let outlines = extract_outlines(&doc, &page_ids);
 
@@ -292,7 +281,6 @@ fn index_pdf_bytes_with_budgets(
             pages.push(unindexed_page_summary(page_nz));
             continue;
         }
-        materialize_inherited_page_attributes(&mut doc, page_id);
         let raw_text = match extraction_budget.extract_page_for_index(&doc, page_number, page_id)? {
             PageExtractionOutcome::Extracted(text) => text,
             PageExtractionOutcome::PageTooDense => {
@@ -331,109 +319,110 @@ fn index_pdf_bytes_with_budgets(
     })
 }
 
-fn load_decrypted_pdf(bytes: &[u8]) -> Result<Document, AdfontesError> {
-    if !is_pdf_magic(bytes) {
-        return Err(AdfontesError::Extraction {
-            format: PDF_FORMAT_LABEL,
-            detail: "input bytes do not begin with `%PDF-` signature".to_owned(),
-        });
-    }
-
-    let _budget_guard = PdfLoadBudgetGuard::new(MAX_PDF_LOAD_DECOMPRESSED_BYTES);
-    let options = LoadOptions {
-        max_decompressed_size: Some(MAX_PDF_LOAD_DECOMPRESSED_BYTES),
-        filter: Some(filter_pdf_load_object),
-        ..Default::default()
+fn collect_document_pages(doc: &Document) -> Result<BTreeMap<u32, ObjectId>, AdfontesError> {
+    let Ok(catalog) = doc.catalog() else {
+        return Ok(BTreeMap::new());
     };
-    let load_result = Document::load_mem_with_options(bytes, options);
-    if PDF_LOAD_SAFETY_TRIPPED.with(Cell::get) {
-        return Err(AdfontesError::SafetyBlock {
-            reason: format!(
-                "PDF object stream decompression exceeded {MAX_PDF_LOAD_DECOMPRESSED_BYTES}-byte ceiling"
-            ),
-        });
+    let Ok(root_pages_id) = catalog.get(KEY_PAGES).and_then(Object::as_reference) else {
+        return Ok(BTreeMap::new());
+    };
+    let Ok(root_node) = doc.get_dictionary(root_pages_id) else {
+        return Ok(BTreeMap::new());
+    };
+    if !is_pages_tree_node(root_node) {
+        return Ok(BTreeMap::new());
     }
 
-    let doc = load_result.map_err(|pdf_error| match pdf_error {
-        LopdfError::Decompress(DecompressError::MemoryLimitExceeded { limit }) => {
-            AdfontesError::SafetyBlock {
-                reason: format!("PDF stream decompression exceeded {limit}-byte ceiling"),
+    let mut pages = BTreeMap::new();
+    let mut visited_nodes = BTreeSet::new();
+    let mut visited_steps: usize = 0;
+    let mut stack = vec![PageTreeStep {
+        object_id: root_pages_id,
+        depth: 0,
+    }];
+
+    while let Some(step) = stack.pop() {
+        visited_steps = visited_steps.saturating_add(1);
+        if visited_steps > MAX_PAGE_TREE_NODES {
+            return Err(page_tree_limit_error());
+        }
+        if !visited_nodes.insert(step.object_id) {
+            continue;
+        }
+
+        match doc.get_dictionary(step.object_id) {
+            Ok(node) if is_pages_tree_node(node) => {
+                if step.depth > MAX_PARENT_TREE_DEPTH {
+                    continue;
+                }
+                let Ok(kids_obj) = node.get(KEY_KIDS) else {
+                    continue;
+                };
+                let kids = resolve_array(doc, kids_obj);
+                let pending = visited_steps.saturating_add(stack.len());
+                if kids.len() > MAX_PAGE_TREE_NODES.saturating_sub(pending) {
+                    return Err(page_tree_limit_error());
+                }
+                for kid in kids.iter().rev() {
+                    if let Ok(kid_id) = kid.as_reference() {
+                        stack.push(PageTreeStep {
+                            object_id: kid_id,
+                            depth: step.depth.saturating_add(1),
+                        });
+                    }
+                }
+            }
+            Ok(node) if node.get_type().is_ok_and(|kind| kind != KEY_PAGE) => {}
+            Ok(_) | Err(_) => {
+                if pages.len() >= MAX_PDF_PAGES {
+                    return Err(AdfontesError::SafetyBlock {
+                        reason: format!(
+                            "PDF page count exceeded {MAX_PDF_PAGES}-page safety ceiling"
+                        ),
+                    });
+                }
+                let page_number = u32::try_from(pages.len().saturating_add(1)).unwrap_or(u32::MAX);
+                pages.insert(page_number, step.object_id);
             }
         }
-        other => AdfontesError::Extraction {
-            format: PDF_FORMAT_LABEL,
-            detail: format!("failed to parse PDF: {other}"),
-        },
-    })?;
-
-    if (doc.is_encrypted() || doc.trailer.has(b"Encrypt")) && doc.encryption_state.is_none() {
-        return Err(AdfontesError::Extraction {
-            format: PDF_FORMAT_LABEL,
-            detail: "PDF is password-encrypted and cannot be opened".to_owned(),
-        });
     }
-    Ok(doc)
+
+    Ok(pages)
 }
 
-// omni:ignore [positional-tuple-return] -- signature mandated by lopdf::FilterFunc
-fn filter_pdf_load_object(object_id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object)> {
-    if PDF_LOAD_SAFETY_TRIPPED.with(Cell::get) {
-        return None;
-    }
-    if let Object::Stream(stream) = object
-        && stream.dict.has_type(b"ObjStm")
-    {
-        let remaining = PDF_LOAD_BUDGET_REMAINING.with(Cell::get);
-        match stream.decompressed_content_with_limit(remaining) {
-            Ok(data) => {
-                PDF_LOAD_BUDGET_REMAINING.with(|cell| {
-                    cell.set(remaining.saturating_sub(data.len()));
-                });
-            }
-            Err(LopdfError::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
-                PDF_LOAD_SAFETY_TRIPPED.with(|cell| cell.set(true));
-                return None;
-            }
-            Err(_) => {}
-        }
-    }
-    if matches!(object, Object::Stream(_)) {
-        // Streams are always top-level indirect objects (ISO 32000-1 §7.5.7 forbids streams inside
-        // ObjStm), and `lopdf` discards the returned `Object` for top-level objects while keeping
-        // `object` intact; returning `Object::Null` avoids deep-cloning multi-MiB image streams.
-        return Some((object_id, Object::Null));
-    }
-    Some((object_id, object.clone()))
+fn is_pages_tree_node(node: &Dictionary) -> bool {
+    node.get_type().ok() == Some(KEY_PAGES)
+        || (node.get_type().ok() != Some(KEY_PAGE) && node.has(KEY_KIDS))
 }
 
-struct PdfLoadBudgetGuard;
-
-impl PdfLoadBudgetGuard {
-    fn new(limit: usize) -> Self {
-        PDF_LOAD_BUDGET_REMAINING.with(|cell| cell.set(limit));
-        PDF_LOAD_SAFETY_TRIPPED.with(|cell| cell.set(false));
-        Self
+fn page_tree_limit_error() -> AdfontesError {
+    AdfontesError::SafetyBlock {
+        reason: format!(
+            "PDF page tree traversal exceeded {MAX_PAGE_TREE_NODES}-node safety ceiling"
+        ),
     }
 }
 
-impl Drop for PdfLoadBudgetGuard {
-    fn drop(&mut self) {
-        PDF_LOAD_BUDGET_REMAINING.with(|cell| cell.set(MAX_PDF_LOAD_DECOMPRESSED_BYTES));
-        PDF_LOAD_SAFETY_TRIPPED.with(|cell| cell.set(false));
-    }
+struct PageTreeStep {
+    object_id: ObjectId,
+    depth: usize,
 }
 
 fn materialize_inherited_page_attributes(doc: &mut Document, page_id: ObjectId) {
-    let mut inherited: Vec<(&[u8], Object)> = Vec::new();
-    let Ok(page) = doc.get_dictionary(page_id) else {
-        return;
+    let mut inherited: Vec<(&'static [u8], Object)> = Vec::new();
+    let missing_keys: Vec<&'static [u8]> = {
+        let Ok(page) = doc.get_dictionary(page_id) else {
+            return;
+        };
+        INHERITABLE_PAGE_KEYS
+            .iter()
+            .copied()
+            .filter(|&key| !page.has(key))
+            .collect()
     };
 
-    for &key in INHERITABLE_PAGE_KEYS {
-        if page.has(key) {
-            continue;
-        }
-        if let Some(found) = lookup_inherited_key(doc, page_id, key) {
+    for key in missing_keys {
+        if let Some(found) = lookup_or_hoist_inherited_key(doc, page_id, key) {
             inherited.push((key, found));
         }
     }
@@ -445,23 +434,43 @@ fn materialize_inherited_page_attributes(doc: &mut Document, page_id: ObjectId) 
     }
 }
 
-fn lookup_inherited_key(doc: &Document, start_id: ObjectId, key: &[u8]) -> Option<Object> {
+fn lookup_or_hoist_inherited_key(
+    doc: &mut Document,
+    start_id: ObjectId,
+    key: &'static [u8],
+) -> Option<Object> {
     let mut visited = BTreeSet::new();
     let mut current_id = start_id;
     for _ in 0..MAX_PARENT_TREE_DEPTH {
         if !visited.insert(current_id) {
             break;
         }
-        let current_node = doc.get_dictionary(current_id).ok()?;
-        let parent_ref = current_node.get(b"Parent").ok()?;
-        let Object::Reference(parent_id) = *parent_ref else {
-            break;
+        let parent_id = {
+            let current_node = doc.get_dictionary(current_id).ok()?;
+            match *current_node.get(b"Parent").ok()? {
+                Object::Reference(parent_id) => parent_id,
+                _ => break,
+            }
         };
-        let parent = doc.get_dictionary(parent_id).ok()?;
-        if let Ok(value) = parent.get(key) {
-            return Some(value.clone());
+        match doc.get_dictionary(parent_id).ok()?.get(key) {
+            Ok(Object::Dictionary(_) | Object::Array(_)) => {}
+            Ok(scalar_or_ref) => return Some(scalar_or_ref.clone()),
+            Err(_) => {
+                current_id = parent_id;
+                continue;
+            }
         }
-        current_id = parent_id;
+        let extracted = match doc.get_object_mut(parent_id).ok()? {
+            Object::Dictionary(parent_mut) => parent_mut.remove(key)?,
+            _ => return None,
+        };
+        let shared = Object::Reference(doc.add_object(extracted));
+        // Replace the direct ancestor attribute in place so sibling retained pages reuse the same
+        // hoisted indirect object without an external lookup map.
+        if let Ok(Object::Dictionary(parent_mut)) = doc.get_object_mut(parent_id) {
+            parent_mut.set(key, shared.clone());
+        }
+        return Some(shared);
     }
     None
 }
@@ -653,7 +662,7 @@ fn search_name_tree<'a>(
         }
     }
 
-    if let Ok(kids_obj) = node.get(b"Kids") {
+    if let Ok(kids_obj) = node.get(KEY_KIDS) {
         let kids = resolve_array(doc, kids_obj);
         for kid in kids {
             if let Some(kid_node) = resolve_dictionary(doc, kid)
@@ -665,14 +674,6 @@ fn search_name_tree<'a>(
         }
     }
     None
-}
-
-// Distinguishes non-string/name PDF objects (`None`) from empty string/name keys (`Some(&[])`).
-const fn object_as_bytes(object: &Object) -> Option<&[u8]> {
-    match object {
-        Object::String(bytes, _) | Object::Name(bytes) => Some(bytes.as_slice()),
-        _ => None,
-    }
 }
 
 const fn unindexed_page_summary(page_number: NonZeroU32) -> PdfPageSummary {
@@ -1103,19 +1104,19 @@ mod tests {
     fn blocks_compressed_pdf_page_content_bomb() {
         let oversized_bomb =
             build_compressed_space_bomb_pdf(MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES + 4096);
-        let mid_sized_ratio_bomb = build_compressed_space_bomb_pdf(2 * 1024 * 1024);
 
         let oversized_index_error = index_pdf_bytes(&oversized_bomb).unwrap_err();
-        let mid_index_error = index_pdf_bytes(&mid_sized_ratio_bomb).unwrap_err();
-        let mid_slice_error =
-            slice_pdf_bytes(&mid_sized_ratio_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
+        let oversized_slice_error =
+            slice_pdf_bytes(&oversized_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
 
         assert!(matches!(
             oversized_index_error,
             AdfontesError::SafetyBlock { .. }
         ));
-        assert!(matches!(mid_index_error, AdfontesError::SafetyBlock { .. }));
-        assert!(matches!(mid_slice_error, AdfontesError::SafetyBlock { .. }));
+        assert!(matches!(
+            oversized_slice_error,
+            AdfontesError::SafetyBlock { .. }
+        ));
     }
 
     fn build_compressed_space_bomb_pdf(payload_len: usize) -> Vec<u8> {
@@ -2222,42 +2223,6 @@ mod tests {
     }
 
     #[test]
-    fn blocks_multi_stream_page_content_bomb_after_large_legitimate_stream() {
-        let mut doc = Document::with_version("1.5");
-        let font_id = doc.add_object(Dictionary::from_iter([
-            ("Type", Object::Name(b"Font".to_vec())),
-            ("Subtype", Object::Name(b"Type1".to_vec())),
-            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
-        ]));
-        let resources_id = doc.add_object(Dictionary::from_iter([(
-            "Font",
-            Object::Dictionary(Dictionary::from_iter([("F1", Object::Reference(font_id))])),
-        )]));
-
-        // First stream leaves 512 KiB (< 1 MiB) of per-page headroom; second stream is a small
-        // compressed bomb whose expansion ratio far exceeds 64x and must fail closed.
-        let large_legitimate = vec![b' '; text::MAX_PDF_PAGE_DECOMPRESSED_BYTES - 512 * 1024];
-        let stream_first = doc.add_object(Stream::new(Dictionary::new(), large_legitimate));
-        let mut bomb_stream = Stream::new(Dictionary::new(), vec![b' '; 1024 * 1024]);
-        bomb_stream.compress().unwrap();
-        let stream_bomb = doc.add_object(bomb_stream);
-
-        let bytes = finish_single_page_pdf(
-            doc,
-            resources_id,
-            Object::Array(vec![
-                Object::Reference(stream_first),
-                Object::Reference(stream_bomb),
-            ]),
-        );
-
-        let index_error = index_pdf_bytes(&bytes).unwrap_err();
-        let slice_error = slice_pdf_bytes(&bytes, PageSpan::new(1, 1).unwrap()).unwrap_err();
-        assert!(matches!(index_error, AdfontesError::SafetyBlock { .. }));
-        assert!(matches!(slice_error, AdfontesError::SafetyBlock { .. }));
-    }
-
-    #[test]
     fn marks_dense_multi_stream_page_with_small_trailing_compressed_stream_too_dense() {
         let mut doc = Document::with_version("1.5");
         let font_id = doc.add_object(Dictionary::from_iter([
@@ -2655,5 +2620,649 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn build_helvetica_doc() -> (Document, ObjectId) {
+        let mut doc = Document::with_version("1.5");
+        let font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ]));
+        let resources_id = doc.add_object(Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter([("F1", Object::Reference(font_id))])),
+        )]));
+        (doc, resources_id)
+    }
+
+    fn build_multi_page_pdf(
+        mut doc: Document,
+        resources_id: ObjectId,
+        stream_ids: &[ObjectId],
+    ) -> Vec<u8> {
+        let pages_root = doc.new_object_id();
+        let page_ids: Vec<ObjectId> = stream_ids
+            .iter()
+            .copied()
+            .map(|stream_ref| {
+                doc.add_object(Dictionary::from_iter([
+                    ("Type", Object::Name(b"Page".to_vec())),
+                    ("Parent", Object::Reference(pages_root)),
+                    ("Resources", Object::Reference(resources_id)),
+                    ("Contents", Object::Reference(stream_ref)),
+                ]))
+            })
+            .collect();
+        let page_count = i64::try_from(page_ids.len()).unwrap();
+        doc.objects.insert(
+            pages_root,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                (
+                    "Kids",
+                    Object::Array(page_ids.into_iter().map(Object::Reference).collect()),
+                ),
+                ("Count", Object::Integer(page_count)),
+            ])),
+        );
+        let catalog = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_root)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn build_repeated_font_resources(
+        doc: &mut Document,
+        font_id: ObjectId,
+        count: usize,
+    ) -> ObjectId {
+        let mut font_table = Dictionary::new();
+        for index in 0..count {
+            font_table.set(format!("F{index}"), Object::Reference(font_id));
+        }
+        doc.add_object(Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(font_table),
+        )]))
+    }
+
+    fn build_binary_dag_pages_pdf(depth: usize, leaf_text: &str) -> Vec<u8> {
+        let (mut doc, resources_id) = build_helvetica_doc();
+        let stream_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            format!("BT /F1 12 Tf 72 720 Td ({leaf_text}) Tj ET").into_bytes(),
+        ));
+        let leaf_page = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Page".to_vec())),
+            ("Resources", Object::Reference(resources_id)),
+            ("Contents", Object::Reference(stream_id)),
+        ]));
+        let node_ids: Vec<ObjectId> = (0..depth).map(|_| doc.new_object_id()).collect();
+        for index in 0..depth {
+            let kids = if index + 1 == depth {
+                vec![Object::Reference(leaf_page), Object::Reference(node_ids[0])]
+            } else {
+                vec![
+                    Object::Reference(node_ids[index + 1]),
+                    Object::Reference(node_ids[index + 1]),
+                ]
+            };
+            doc.objects.insert(
+                node_ids[index],
+                Object::Dictionary(Dictionary::from_iter([
+                    ("Type", Object::Name(b"Pages".to_vec())),
+                    ("Kids", Object::Array(kids)),
+                    ("Count", Object::Integer(1)),
+                ])),
+            );
+        }
+        let catalog = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(node_ids[0])),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn deducts_partial_too_dense_bytes_without_charging_skipped_raw_streams() {
+        let (mut doc, resources_id) = build_helvetica_doc();
+        // Two 5 MiB uncompressed streams on one page: stream 1 copies 5 MiB, stream 2 exceeds the
+        // 8 MiB page cap in O(1) without copying, leaving 5 MiB charged against the document budget.
+        let half_dense_id =
+            doc.add_object(Stream::new(Dictionary::new(), vec![b' '; 5 * 1024 * 1024]));
+        let clean_stream_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (ReachableTail) Tj ET".to_vec(),
+        ));
+        let pages_root = doc.new_object_id();
+        let make_page = |doc: &mut Document, contents: Object| {
+            doc.add_object(Dictionary::from_iter([
+                ("Type", Object::Name(b"Page".to_vec())),
+                ("Parent", Object::Reference(pages_root)),
+                ("Resources", Object::Reference(resources_id)),
+                ("Contents", contents),
+            ]))
+        };
+        let split_dense_p1 = make_page(
+            &mut doc,
+            Object::Array(vec![
+                Object::Reference(half_dense_id),
+                Object::Reference(half_dense_id),
+            ]),
+        );
+        let split_dense_p2 = make_page(
+            &mut doc,
+            Object::Array(vec![
+                Object::Reference(half_dense_id),
+                Object::Reference(half_dense_id),
+            ]),
+        );
+        let clean_page = make_page(&mut doc, Object::Reference(clean_stream_id));
+        doc.objects.insert(
+            pages_root,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                (
+                    "Kids",
+                    Object::Array(vec![
+                        Object::Reference(split_dense_p1),
+                        Object::Reference(split_dense_p2),
+                        Object::Reference(clean_page),
+                    ]),
+                ),
+                ("Count", Object::Integer(3)),
+            ])),
+        );
+        let catalog = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_root)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog));
+        let mut split_bytes = Vec::new();
+        doc.save_to(&mut split_bytes).unwrap();
+
+        let (raw_doc, raw_resources) = build_helvetica_doc();
+        let mut raw_doc = raw_doc;
+        let raw_huge = raw_doc.add_object(Stream::new(
+            Dictionary::new(),
+            vec![b' '; text::MAX_PDF_PAGE_DECOMPRESSED_BYTES + 1024],
+        ));
+        let raw_clean = raw_doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (AfterHugeRaw) Tj ET".to_vec(),
+        ));
+        let raw_bytes = build_multi_page_pdf(raw_doc, raw_resources, &[raw_huge, raw_clean]);
+
+        // 8 MiB budget: page 1 charges 5 MiB; page 2 needs 5 MiB > 3 MiB remaining -> exhausted.
+        let tight = index_pdf_bytes_with_budgets(
+            &split_bytes,
+            MAX_INDEXED_PDF_PAGES,
+            MAX_PDF_DOCUMENT_TEXT_BYTES,
+            PdfExtractionBudget::with_total_limit(text::MAX_PDF_PAGE_DECOMPRESSED_BYTES),
+        )
+        .unwrap();
+        // Tight 1 MiB budget on a single > 8 MiB uncompressed stream: skipped in O(1), zero charge!
+        let skipped_raw = index_pdf_bytes_with_budgets(
+            &raw_bytes,
+            MAX_INDEXED_PDF_PAGES,
+            MAX_PDF_DOCUMENT_TEXT_BYTES,
+            PdfExtractionBudget::with_total_limit(1024 * 1024),
+        )
+        .unwrap();
+
+        assert_eq!(tight.index.pages[2].text, PdfPageText::Unindexed);
+        assert_eq!(tight.page_texts.len(), 0);
+        assert_eq!(skipped_raw.index.pages[0].text, PdfPageText::Unindexed);
+        assert_eq!(skipped_raw.page_texts[0].text(), "AfterHugeRaw");
+    }
+
+    #[test]
+    fn caps_uni_glyph_name_length_and_page_font_count_and_preserves_base_encoding() {
+        let mut doc = Document::with_version("1.5");
+        let huge_uni = format!("uni{}", "0041".repeat(250));
+        let encoding_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Encoding".to_vec())),
+            ("BaseEncoding", Object::Name(b"WinAnsiEncoding".to_vec())),
+            (
+                "Differences",
+                Object::Array(vec![
+                    Object::Integer(65),
+                    Object::Name(huge_uni.into_bytes()),
+                    Object::Name(b"nonexistent_custom_glyph".to_vec()),
+                    Object::Name(b"fi".to_vec()),
+                ]),
+            ),
+        ]));
+        let font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+            ("Encoding", Object::Reference(encoding_id)),
+        ]));
+        let resources_id = build_repeated_font_resources(&mut doc, font_id, 300);
+        // Under `/F0`, `A` rejects the 1,000-hex-digit `/uni...` glyph, `B` keeps `WinAnsi`, and
+        // `C` maps to `"fi"`; `/F299` is excluded past `MAX_PAGE_FONTS = 256` so its text is omitted.
+        let stream_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F0 12 Tf 72 720 Td (ABC) Tj /F299 12 Tf 0 -16 Td (C) Tj ET".to_vec(),
+        ));
+        let bytes = finish_single_page_pdf(doc, resources_id, Object::Reference(stream_id));
+
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        assert_eq!(indexed.page_texts[0].text(), "ABfi");
+    }
+
+    #[test]
+    fn bounds_cyclic_and_dag_pages_tree_without_exponential_explosion() {
+        // 20-level binary DAG + back-edge cycle (2^20 paths across 21 interior nodes).
+        let bytes = build_binary_dag_pages_pdf(20, "DagLeaf");
+
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        let sliced = slice_pdf_bytes(&bytes, PageSpan::new(1, 1).unwrap()).unwrap();
+        assert_eq!(indexed.index.page_count, 1);
+        assert_eq!(indexed.page_texts[0].text(), "DagLeaf");
+        assert_eq!(sliced.total_pages, 1);
+        assert_eq!(sliced.page_texts[0].text(), "DagLeaf");
+    }
+
+    fn build_low_ratio_compressible_bytes(random_len: usize, total_len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(total_len);
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..random_len {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            out.push((seed >> 56) as u8);
+        }
+        out.resize(total_len, b' ');
+        out
+    }
+
+    fn build_noisy_font_resources(
+        doc: &mut Document,
+        valid_font_id: ObjectId,
+        null_slot_count: usize,
+    ) -> ObjectId {
+        let mut font_table = Dictionary::from_iter([("F1", Object::Reference(valid_font_id))]);
+        for index in 0..null_slot_count {
+            font_table.set(format!("Z{index}"), Object::Null);
+        }
+        doc.add_object(Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(font_table),
+        )]))
+    }
+
+    fn build_direct_inherited_resources_pdf(page_texts: &[&str]) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_root = doc.new_object_id();
+        let font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ]));
+        let mut kids = Vec::with_capacity(page_texts.len());
+        for text in page_texts {
+            let content_id = doc.add_object(Stream::new(
+                Dictionary::new(),
+                format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET").into_bytes(),
+            ));
+            let page_id = doc.add_object(Dictionary::from_iter([
+                ("Type", Object::Name(b"Page".to_vec())),
+                ("Parent", Object::Reference(pages_root)),
+                ("Contents", Object::Reference(content_id)),
+            ]));
+            kids.push(Object::Reference(page_id));
+        }
+        let count = i64::try_from(kids.len()).unwrap();
+        doc.objects.insert(
+            pages_root,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Kids", Object::Array(kids)),
+                ("Count", Object::Integer(count)),
+                (
+                    "Resources",
+                    Object::Dictionary(Dictionary::from_iter([(
+                        "Font",
+                        Object::Dictionary(Dictionary::from_iter([(
+                            "F1",
+                            Object::Reference(font_id),
+                        )])),
+                    )])),
+                ),
+                (
+                    "MediaBox",
+                    Object::Array(vec![
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Integer(612),
+                        Object::Integer(792),
+                    ]),
+                ),
+            ])),
+        );
+        let catalog = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_root)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn blocks_disallowed_multi_filter_content_streams() {
+        let (mut doc_eod, resources_eod) = build_helvetica_doc();
+        let mut eod_payload = vec![b' '; 2 * 1024 * 1024];
+        eod_payload[0] = 0x80; // RunLengthDecode EOD sentinel after Flate inflation.
+        let mut eod_stream = Stream::new(Dictionary::new(), eod_payload);
+        eod_stream.compress().unwrap();
+        eod_stream.dict.set(
+            "Filter",
+            Object::Array(vec![
+                Object::Name(b"FlateDecode".to_vec()),
+                Object::Name(b"RunLengthDecode".to_vec()),
+            ]),
+        );
+        let eod_id = doc_eod.add_object(eod_stream);
+        let eod_pdf = finish_single_page_pdf(doc_eod, resources_eod, Object::Reference(eod_id));
+
+        let (mut doc_unknown, resources_unknown) = build_helvetica_doc();
+        let mut unknown_stream = Stream::new(Dictionary::new(), vec![b' '; 2 * 1024 * 1024]);
+        unknown_stream.compress().unwrap();
+        unknown_stream.dict.set(
+            "Filter",
+            Object::Array(vec![
+                Object::Name(b"FlateDecode".to_vec()),
+                Object::Name(b"UnknownFilter".to_vec()),
+            ]),
+        );
+        let unknown_id = doc_unknown.add_object(unknown_stream);
+        let unknown_pdf = finish_single_page_pdf(
+            doc_unknown,
+            resources_unknown,
+            Object::Reference(unknown_id),
+        );
+
+        assert!(matches!(
+            index_pdf_bytes(&eod_pdf).unwrap_err(),
+            AdfontesError::SafetyBlock { .. }
+        ));
+        assert!(matches!(
+            index_pdf_bytes(&unknown_pdf).unwrap_err(),
+            AdfontesError::SafetyBlock { .. }
+        ));
+    }
+
+    #[test]
+    fn deducts_compressed_too_dense_streams_from_document_budget() {
+        let (mut doc_dense, resources_dense) = build_helvetica_doc();
+        // ~8x compressed payload (> 8 MiB decompressed, well below 64x bomb ratio) hits TooDense.
+        let dense_bytes = build_low_ratio_compressible_bytes(
+            1024 * 1024,
+            text::MAX_PDF_PAGE_DECOMPRESSED_BYTES + 4096,
+        );
+        let mut compressed_dense = Stream::new(Dictionary::new(), dense_bytes);
+        compressed_dense.compress().unwrap();
+        let dense_id = doc_dense.add_object(compressed_dense);
+        let clean_id = doc_dense.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (AfterDense) Tj ET".to_vec(),
+        ));
+        let dense_pdf =
+            build_multi_page_pdf(doc_dense, resources_dense, &[dense_id, dense_id, clean_id]);
+
+        let tight_dense = index_pdf_bytes_with_budgets(
+            &dense_pdf,
+            MAX_INDEXED_PDF_PAGES,
+            MAX_PDF_DOCUMENT_TEXT_BYTES,
+            PdfExtractionBudget::with_total_limit(text::MAX_PDF_PAGE_DECOMPRESSED_BYTES + 8192),
+        )
+        .unwrap();
+
+        assert_eq!(tight_dense.index.pages[2].text, PdfPageText::Unindexed);
+        assert_eq!(tight_dense.page_texts.len(), 0);
+    }
+
+    #[test]
+    fn decodes_differences_over_type1_and_omitted_base_encoding_fallback() {
+        let mut doc = Document::with_version("1.5");
+        let font_file_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            TYPE1_CMR_TEST_HEADER.as_bytes().to_vec(),
+        ));
+        let descriptor_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"FontDescriptor".to_vec())),
+            ("FontFile", Object::Reference(font_file_id)),
+        ]));
+        let diff_encoding_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Encoding".to_vec())),
+            (
+                "Differences",
+                Object::Array(vec![Object::Integer(65), Object::Name(b"fi".to_vec())]),
+            ),
+        ]));
+        let empty_encoding_id = doc.add_object(Dictionary::from_iter([(
+            "Type",
+            Object::Name(b"Encoding".to_vec()),
+        )]));
+        let font_diff = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("FontDescriptor", Object::Reference(descriptor_id)),
+            ("Encoding", Object::Reference(diff_encoding_id)),
+        ]));
+        let font_empty_enc = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("FontDescriptor", Object::Reference(descriptor_id)),
+            ("Encoding", Object::Reference(empty_encoding_id)),
+        ]));
+        let resources_id = doc.add_object(Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter([
+                ("F1", Object::Reference(font_diff)),
+                ("F2", Object::Reference(font_empty_enc)),
+            ])),
+        )]));
+        let stream_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (A\x0b\x19) Tj /F2 12 Tf 0 -16 Td (\x0c\x19) Tj ET".to_vec(),
+        ));
+        let bytes = finish_single_page_pdf(doc, resources_id, Object::Reference(stream_id));
+
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        assert_eq!(indexed.page_texts[0].text(), "fiff\u{03C0}\nfi\u{03C0}");
+    }
+
+    #[test]
+    fn handles_malformed_root_pages_and_deduplicates_duplicate_page_leaves() {
+        let mut bad_root_doc = Document::with_version("1.5");
+        let empty_root = bad_root_doc.add_object(Dictionary::new());
+        let bad_catalog = bad_root_doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(empty_root)),
+        ]));
+        bad_root_doc
+            .trailer
+            .set("Root", Object::Reference(bad_catalog));
+        let mut bad_root_bytes = Vec::new();
+        bad_root_doc.save_to(&mut bad_root_bytes).unwrap();
+
+        let (mut dup_doc, resources_id) = build_helvetica_doc();
+        let pages_root = dup_doc.new_object_id();
+        let make_page = |doc: &mut Document, label: &str| {
+            let content = doc.add_object(Stream::new(
+                Dictionary::new(),
+                format!("BT /F1 12 Tf 72 720 Td ({label}) Tj ET").into_bytes(),
+            ));
+            doc.add_object(Dictionary::from_iter([
+                ("Type", Object::Name(b"Page".to_vec())),
+                ("Parent", Object::Reference(pages_root)),
+                ("Resources", Object::Reference(resources_id)),
+                ("Contents", Object::Reference(content)),
+            ]))
+        };
+        let p1 = make_page(&mut dup_doc, "AlphaPage");
+        let p2 = make_page(&mut dup_doc, "BetaPage");
+        let p3 = make_page(&mut dup_doc, "GammaPage");
+        // Duplicate `p1` after out-of-order `[p1, p3, p2, p1]` previously destroyed `p1` on renumber.
+        dup_doc.objects.insert(
+            pages_root,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                (
+                    "Kids",
+                    Object::Array(vec![
+                        Object::Reference(p1),
+                        Object::Reference(p3),
+                        Object::Reference(p2),
+                        Object::Reference(p1),
+                    ]),
+                ),
+                ("Count", Object::Integer(4)),
+            ])),
+        );
+        let dup_catalog = dup_doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_root)),
+        ]));
+        dup_doc.trailer.set("Root", Object::Reference(dup_catalog));
+        let mut dup_bytes = Vec::new();
+        dup_doc.save_to(&mut dup_bytes).unwrap();
+
+        let bad_indexed = index_pdf_bytes(&bad_root_bytes).unwrap();
+        let dup_sliced = slice_pdf_bytes(&dup_bytes, PageSpan::new(1, 3).unwrap()).unwrap();
+        let resliced_indexed = index_pdf_bytes(&dup_sliced.bytes).unwrap();
+        let resliced_texts: Vec<&str> = resliced_indexed
+            .page_texts
+            .iter()
+            .map(ExtractedPdfPage::text)
+            .collect();
+
+        assert_eq!(bad_indexed.index.page_count, 0);
+        assert_eq!(dup_sliced.total_pages, 3);
+        assert_eq!(resliced_texts, vec!["AlphaPage", "GammaPage", "BetaPage"]);
+    }
+
+    #[test]
+    fn bounds_malformed_cid_w_and_font_slots_and_hoists_direct_inherited_resources() {
+        let mut doc = Document::with_version("1.5");
+        let cid_font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"CIDFontType2".to_vec())),
+            ("W", Object::Array(vec![Object::Null; 25_000])),
+        ]));
+        let type0_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type0".to_vec())),
+            ("Encoding", Object::Name(b"Identity-H".to_vec())),
+            (
+                "DescendantFonts",
+                Object::Array(vec![Object::Reference(cid_font_id)]),
+            ),
+        ]));
+        let resources_id = build_noisy_font_resources(&mut doc, type0_id, 1_500);
+        let stream_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (Bounded) Tj ET".to_vec(),
+        ));
+        let noisy_pdf = finish_single_page_pdf(doc, resources_id, Object::Reference(stream_id));
+
+        let direct_pdf = build_direct_inherited_resources_pdf(&["One", "Two", "Three"]);
+        let direct_indexed = index_pdf_bytes(&direct_pdf).unwrap();
+        let direct_sliced = slice_pdf_bytes(&direct_pdf, PageSpan::new(1, 3).unwrap()).unwrap();
+        let reloaded = Document::load_mem(&direct_sliced.bytes).unwrap();
+        let retained_pages = collect_document_pages(&reloaded).unwrap();
+        let first_resources = reloaded
+            .get_dictionary(retained_pages[&1])
+            .unwrap()
+            .get(b"Resources")
+            .and_then(Object::as_reference)
+            .unwrap();
+        let third_resources = reloaded
+            .get_dictionary(retained_pages[&3])
+            .unwrap()
+            .get(b"Resources")
+            .and_then(Object::as_reference)
+            .unwrap();
+
+        assert_eq!(
+            index_pdf_bytes(&noisy_pdf).unwrap().page_texts[0].text(),
+            "Bounded"
+        );
+        assert_eq!(direct_indexed.page_texts[2].text(), "Three");
+        assert_eq!(first_resources, third_resources);
+    }
+
+    #[test]
+    fn collects_and_slices_pages_under_untyped_intermediate_pages_node() {
+        let (mut doc, resources_id) = build_helvetica_doc();
+        let root_pages = doc.new_object_id();
+        let untyped_branch = doc.new_object_id();
+        let make_page = |doc: &mut Document, label: &str| {
+            let content = doc.add_object(Stream::new(
+                Dictionary::new(),
+                format!("BT /F1 12 Tf 72 720 Td ({label}) Tj ET").into_bytes(),
+            ));
+            doc.add_object(Dictionary::from_iter([
+                ("Type", Object::Name(b"Page".to_vec())),
+                ("Parent", Object::Reference(untyped_branch)),
+                ("Resources", Object::Reference(resources_id)),
+                ("Contents", Object::Reference(content)),
+            ]))
+        };
+        let p1 = make_page(&mut doc, "NestedAlpha");
+        let p2 = make_page(&mut doc, "NestedBeta");
+        // Intermediate node omits `/Type /Pages` while holding `/Kids`.
+        doc.objects.insert(
+            untyped_branch,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Parent", Object::Reference(root_pages)),
+                (
+                    "Kids",
+                    Object::Array(vec![Object::Reference(p1), Object::Reference(p2)]),
+                ),
+            ])),
+        );
+        doc.objects.insert(
+            root_pages,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                (
+                    "Kids",
+                    Object::Array(vec![Object::Reference(untyped_branch)]),
+                ),
+                ("Count", Object::Integer(2)),
+            ])),
+        );
+        let catalog = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(root_pages)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        let sliced = slice_pdf_bytes(&bytes, PageSpan::new(2, 2).unwrap()).unwrap();
+        let texts: Vec<&str> = indexed
+            .page_texts
+            .iter()
+            .map(ExtractedPdfPage::text)
+            .collect();
+
+        assert_eq!(indexed.index.page_count, 2);
+        assert_eq!(texts, vec!["NestedAlpha", "NestedBeta"]);
+        assert_eq!(sliced.total_pages, 2);
+        assert_eq!(sliced.page_texts[0].text(), "NestedBeta");
     }
 }

@@ -1,15 +1,17 @@
 //! PDF font metrics, encoding resolution (`/ToUnicode`, `/Differences`, embedded Type 1
 //! `/FontFile`, and `lopdf` fallbacks), Adobe Glyph List (AGL) lookup, and bounded string decoding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::LazyLock;
 
-use lopdf::{
-    DecompressError, Dictionary, Document, Encoding, Error as LopdfError, Object, ObjectId,
-};
+use lopdf::{Dictionary, Document, Encoding, Object, ObjectId};
 
 use super::cmap::ForwardToUnicodeCMap;
-use super::object::{object_as_f64, resolve_array, resolve_dictionary};
+use super::object::{
+    BoundedStreamDecode, DecompressionBudget, GLYPH_UNITS_PER_EM, MAX_PARENT_TREE_DEPTH,
+    decode_stream_bounded, object_as_f64, resolve_array, resolve_dictionary,
+};
 use crate::model::AdfontesError;
 
 #[cfg(test)]
@@ -19,6 +21,7 @@ const MAX_PDF_CMAP_BYTES: usize = 1024 * 1024;
 
 const KEY_TO_UNICODE: &[u8] = b"ToUnicode";
 const KEY_ENCODING: &[u8] = b"Encoding";
+const KEY_FONT: &[u8] = b"Font";
 const KEY_SUBTYPE: &[u8] = b"Subtype";
 const KEY_FONT_DESCRIPTOR: &[u8] = b"FontDescriptor";
 const TYPE1_EEXEC_MARKER: &[u8] = b"eexec";
@@ -28,10 +31,17 @@ const MAX_TYPE1_FONTFILE_BYTES: usize = 256 * 1024;
 const MAX_TYPE1_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CACHED_CMAPS: usize = 256;
 const MAX_CACHED_TYPE1_ENCODINGS: usize = 256;
+const MAX_CACHED_DIFFERENCES: usize = 256;
+const MAX_CACHED_METRICS: usize = 256;
+const MAX_PAGE_FONTS: usize = 256;
+const MAX_PAGE_FONT_SLOTS: usize = 1024;
 const MAX_PDF_PAGE_RAW_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CMAP_AMPLIFICATION_RATIO: usize = 8;
+const MAX_SIMPLE_FONT_WIDTHS: usize = 256;
 const MAX_FONT_WIDTH_ENTRIES: usize = 16_384;
+const MAX_DOC_FONT_WIDTH_WORK: usize = 256 * 1024;
 const MAX_DIFFERENCES_ITEMS: usize = 512;
+const MAX_DOC_DIFFERENCES_PARSES: usize = 1024;
 const SIMPLE_DECODE_CHUNK_BYTES: usize = 16 * 1024;
 
 const DEFAULT_GLYPH_WIDTH: f64 = 500.0;
@@ -39,10 +49,10 @@ const DEFAULT_CID_WIDTH: f64 = 1000.0;
 const DEFAULT_SPACE_WIDTH: f64 = 278.0;
 const MIN_REASONABLE_SPACE_WIDTH: f64 = 100.0;
 const MAX_REASONABLE_SPACE_WIDTH: f64 = 1000.0;
-const GLYPH_UNITS_PER_EM: f64 = 1000.0;
 const ASCII_SPACE_CODE: u32 = 0x20;
 const HEX_RADIX: u32 = 16;
 const UTF16_HEX_DIGITS: usize = 4;
+const MAX_UNI_HEX_DIGITS: usize = 64;
 const MAX_U_HEX_DIGITS: usize = 6;
 
 const LIGATURE_FF: &str = "ff";
@@ -51,94 +61,106 @@ const LIGATURE_FL: &str = "fl";
 const LIGATURE_FFI: &str = "ffi";
 const LIGATURE_FFL: &str = "ffl";
 
-/// Reusable per-document caches for parsed `/ToUnicode` `CMap`s and Type 1 encoding headers.
+/// Reusable per-document caches for parsed `/ToUnicode` `CMap`s, Type 1 headers, `/Differences`
+/// tables, and font width metrics.
 pub(super) struct FontCache {
-    cached_cmaps: BTreeMap<ObjectId, Option<Rc<ForwardToUnicodeCMap>>>,
-    cached_type1_encodings: BTreeMap<ObjectId, Option<Rc<ByteGlyphTable>>>,
+    cmaps: BTreeMap<ObjectId, Option<Rc<ForwardToUnicodeCMap>>>,
+    type1_encodings: BTreeMap<ObjectId, Option<Rc<ByteGlyphTable>>>,
+    differences: BTreeMap<ObjectId, Option<Rc<ByteGlyphTable>>>,
+    metrics: BTreeMap<ObjectId, Rc<FontMetrics>>,
+    default_metrics: Option<Rc<FontMetrics>>,
+    remaining_width_work: usize,
+    remaining_differences_parses: usize,
 }
 
 impl FontCache {
-    /// Creates an empty font cache.
+    /// Creates an empty font cache with fresh per-document uncached parsing budgets.
     pub(super) const fn new() -> Self {
         Self {
-            cached_cmaps: BTreeMap::new(),
-            cached_type1_encodings: BTreeMap::new(),
+            cmaps: BTreeMap::new(),
+            type1_encodings: BTreeMap::new(),
+            differences: BTreeMap::new(),
+            metrics: BTreeMap::new(),
+            default_metrics: None,
+            remaining_width_work: MAX_DOC_FONT_WIDTH_WORK,
+            remaining_differences_parses: MAX_DOC_DIFFERENCES_PARSES,
         }
     }
 
-    /// Resolves all fonts referenced by `page_id` and invokes `render` with the resolved table.
+    /// Resolves up to [`MAX_PAGE_FONTS`] fonts referenced by `page_id`.
     ///
-    /// Returns `Ok(None)` when loading a page font `ToUnicode` `CMap` exhausts
-    /// `remaining_decompressed`, allowing the caller to cut off whole-document indexing cleanly.
-    /// Per-`CMap` (`1 MiB`) and encoding-stream decompression bombs fail closed as
+    /// Returns [`Budgeted::Exhausted`] when loading a page font `ToUnicode` `CMap` or Type 1
+    /// `/FontFile` exhausts `doc_budget`, allowing the caller to cut off whole-document indexing
+    /// cleanly. Per-`CMap` (`1 MiB`) and disallowed multi-filter stream violations fail closed as
     /// [`AdfontesError::SafetyBlock`].
-    pub(super) fn with_page_fonts<T, F>(
+    pub(super) fn resolve_page_fonts<'a>(
         &mut self,
-        doc: &Document,
+        doc: &'a Document,
         page_id: ObjectId,
         page_number: u32,
-        remaining_decompressed: &mut usize,
-        render: F,
-    ) -> Result<Option<T>, AdfontesError>
-    where
-        F: FnOnce(&BTreeMap<Vec<u8>, PageFont<'_>>) -> Result<T, AdfontesError>,
-    {
-        let mut fallback_fonts: Vec<(Vec<u8>, Dictionary, FontMetrics)> = Vec::new();
-        let mut fonts_by_name: BTreeMap<Vec<u8>, PageFont<'_>> = BTreeMap::new();
+        doc_budget: &mut DecompressionBudget,
+    ) -> Result<Budgeted<BTreeMap<&'a [u8], PageFont<'a>>>, AdfontesError> {
+        let mut fonts_by_name: BTreeMap<&'a [u8], PageFont<'a>> = BTreeMap::new();
 
-        if let Ok(page_fonts) = doc.get_page_fonts(page_id) {
-            for (font_name, font) in page_fonts {
-                let metrics = parse_font_metrics(doc, font);
-                if let Ok(to_unicode_raw) = font.get(KEY_TO_UNICODE) {
-                    match self.load_to_unicode_cmap(
-                        doc,
-                        to_unicode_raw,
-                        page_number,
-                        remaining_decompressed,
-                    )? {
-                        CmapLoadOutcome::Loaded(Some(cmap)) => {
-                            fonts_by_name.insert(
-                                font_name,
-                                PageFont {
-                                    encoding: PageFontEncoding::ToUnicode(cmap),
-                                    metrics,
-                                },
-                            );
-                            continue;
-                        }
-                        CmapLoadOutcome::Loaded(None) => {
-                            let mut stripped = font.clone();
-                            stripped.remove(KEY_TO_UNICODE);
-                            fallback_fonts.push((font_name, stripped, metrics));
-                            continue;
-                        }
-                        CmapLoadOutcome::BudgetExhausted => return Ok(None),
+        for entry in collect_page_fonts(doc, page_id) {
+            let metrics = self.load_font_metrics(doc, entry.object_id, entry.dict);
+            if let Ok(to_unicode_raw) = entry.dict.get(KEY_TO_UNICODE) {
+                match self.load_to_unicode_cmap(doc, to_unicode_raw, page_number, doc_budget)? {
+                    Budgeted::Ready(Some(cmap)) => {
+                        fonts_by_name.insert(
+                            entry.name,
+                            PageFont {
+                                encoding: PageFontEncoding::ToUnicode(cmap),
+                                metrics,
+                            },
+                        );
+                        continue;
                     }
+                    Budgeted::Ready(None) => {}
+                    Budgeted::Exhausted => return Ok(Budgeted::Exhausted),
                 }
+            }
 
-                if let Some(encoding) =
-                    self.resolve_non_cmap_encoding(doc, font, page_number, remaining_decompressed)?
-                {
-                    fonts_by_name.insert(font_name, PageFont { encoding, metrics });
+            match self.resolve_non_cmap_encoding(doc, entry.dict, page_number, doc_budget)? {
+                Budgeted::Ready(Some(encoding)) => {
+                    fonts_by_name.insert(entry.name, PageFont { encoding, metrics });
                 }
+                Budgeted::Ready(None) => {}
+                Budgeted::Exhausted => return Ok(Budgeted::Exhausted),
             }
         }
 
-        for (font_name, stripped, metrics) in &fallback_fonts {
-            if let Some(encoding) =
-                self.resolve_non_cmap_encoding(doc, stripped, page_number, remaining_decompressed)?
-            {
-                fonts_by_name.insert(
-                    font_name.clone(),
-                    PageFont {
-                        encoding,
-                        metrics: metrics.clone(),
-                    },
-                );
-            }
-        }
+        Ok(Budgeted::Ready(fonts_by_name))
+    }
 
-        render(&fonts_by_name).map(Some)
+    fn load_font_metrics(
+        &mut self,
+        doc: &Document,
+        font_id: Option<ObjectId>,
+        font: &Dictionary,
+    ) -> Rc<FontMetrics> {
+        if let Some(object_id) = font_id
+            && let Some(cached) = self.metrics.get(&object_id)
+        {
+            return Rc::clone(cached);
+        }
+        if self.remaining_width_work == 0 {
+            let fallback = self
+                .default_metrics
+                .get_or_insert_with(|| Rc::new(FontMetrics::default_fallback()));
+            return Rc::clone(fallback);
+        }
+        let metrics = Rc::new(parse_font_metrics(
+            doc,
+            font,
+            &mut self.remaining_width_work,
+        ));
+        if let Some(object_id) = font_id
+            && self.metrics.len() < MAX_CACHED_METRICS
+        {
+            self.metrics.insert(object_id, Rc::clone(&metrics));
+        }
+        metrics
     }
 
     fn load_to_unicode_cmap(
@@ -146,49 +168,63 @@ impl FontCache {
         doc: &Document,
         to_unicode_raw: &Object,
         page_number: u32,
-        remaining_decompressed: &mut usize,
-    ) -> Result<CmapLoadOutcome, AdfontesError> {
+        doc_budget: &mut DecompressionBudget,
+    ) -> Result<Budgeted<Option<Rc<ForwardToUnicodeCMap>>>, AdfontesError> {
         let Ok((resolved_id, resolved_object)) = doc.dereference(to_unicode_raw) else {
-            return Ok(CmapLoadOutcome::Loaded(None));
+            return Ok(Budgeted::Ready(None));
         };
         let Object::Stream(stream) = resolved_object else {
-            return Ok(CmapLoadOutcome::Loaded(None));
+            return Ok(Budgeted::Ready(None));
         };
         if let Some(cmap_id) = resolved_id
-            && let Some(cached) = self.cached_cmaps.get(&cmap_id)
+            && let Some(cached) = self.cmaps.get(&cmap_id)
         {
-            return Ok(CmapLoadOutcome::Loaded(cached.as_ref().map(Rc::clone)));
+            return Ok(Budgeted::Ready(cached.as_ref().map(Rc::clone)));
+        }
+        if doc_budget.is_exhausted() {
+            return Ok(Budgeted::Exhausted);
         }
 
-        let (byte_len, decompressed) = match stream.get_plain_content_with_limit(MAX_PDF_CMAP_BYTES)
-        {
-            Ok(data) => (data.len(), Some(data)),
-            Err(LopdfError::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
+        let parsed = match decode_stream_bounded(stream, MAX_PDF_CMAP_BYTES) {
+            BoundedStreamDecode::Decoded {
+                bytes,
+                bytes_charged,
+            } => {
+                if !doc_budget.charge(bytes_charged) {
+                    return Ok(Budgeted::Exhausted);
+                }
+                ForwardToUnicodeCMap::parse(&bytes, page_number)?.map(Rc::new)
+            }
+            BoundedStreamDecode::DecompressionLimitExceeded { .. }
+            | BoundedStreamDecode::RawLimitExceeded { .. } => {
                 return Err(AdfontesError::SafetyBlock {
                     reason: format!(
                         "PDF page {page_number} font ToUnicode CMap exceeded {MAX_PDF_CMAP_BYTES}-byte safety ceiling"
                     ),
                 });
             }
-            Err(_) => (stream.content.len(), None),
+            BoundedStreamDecode::DisallowedFilterChain => {
+                return Err(AdfontesError::SafetyBlock {
+                    reason: format!(
+                        "PDF page {page_number} font ToUnicode CMap uses a disallowed multi-filter decompression chain"
+                    ),
+                });
+            }
+            BoundedStreamDecode::UnsupportedFilter => None,
+            BoundedStreamDecode::DecodeError { bytes_charged } => {
+                if !doc_budget.charge_error(bytes_charged) {
+                    return Ok(Budgeted::Exhausted);
+                }
+                None
+            }
         };
-        if byte_len > *remaining_decompressed {
-            *remaining_decompressed = 0;
-            return Ok(CmapLoadOutcome::BudgetExhausted);
-        }
-        *remaining_decompressed = remaining_decompressed.saturating_sub(byte_len);
 
-        let parsed = match decompressed {
-            Some(data) => ForwardToUnicodeCMap::parse(&data, page_number)?.map(Rc::new),
-            None => None,
-        };
         if let Some(cmap_id) = resolved_id
-            && self.cached_cmaps.len() < MAX_CACHED_CMAPS
+            && self.cmaps.len() < MAX_CACHED_CMAPS
         {
-            self.cached_cmaps
-                .insert(cmap_id, parsed.as_ref().map(Rc::clone));
+            self.cmaps.insert(cmap_id, parsed.as_ref().map(Rc::clone));
         }
-        Ok(CmapLoadOutcome::Loaded(parsed))
+        Ok(Budgeted::Ready(parsed))
     }
 
     fn resolve_non_cmap_encoding<'a>(
@@ -196,96 +232,208 @@ impl FontCache {
         doc: &'a Document,
         font: &'a Dictionary,
         page_number: u32,
-        remaining_decompressed: &mut usize,
-    ) -> Result<Option<PageFontEncoding<'a>>, AdfontesError> {
-        let has_encoding = font.has(KEY_ENCODING);
-        if !has_encoding
-            && let Some(type1_table) =
-                self.load_type1_builtin_encoding(doc, font, remaining_decompressed)
+        doc_budget: &mut DecompressionBudget,
+    ) -> Result<Budgeted<Option<PageFontEncoding<'a>>>, AdfontesError> {
+        if let Ok(kind) = font.get_type()
+            && kind != KEY_FONT
         {
-            return Ok(Some(PageFontEncoding::Type1Builtin(type1_table)));
+            return Ok(Budgeted::Ready(None));
         }
+        let Ok(encoding_raw) = font.get(KEY_ENCODING) else {
+            return match self.load_type1_builtin_encoding(doc, font, page_number, doc_budget)? {
+                Budgeted::Ready(Some(type1_table)) => Ok(Budgeted::Ready(Some(
+                    PageFontEncoding::Type1Builtin(type1_table),
+                ))),
+                Budgeted::Ready(None) => Ok(Budgeted::Ready(
+                    standard_one_byte_encoding().map(PageFontEncoding::Lopdf),
+                )),
+                Budgeted::Exhausted => Ok(Budgeted::Exhausted),
+            };
+        };
 
-        let diffs = parse_encoding_differences(doc, font);
-        if let Some(overrides) = diffs {
-            let has_base_encoding = font
-                .get(KEY_ENCODING)
-                .ok()
-                .and_then(|obj| resolve_dictionary(doc, obj))
-                .is_some_and(|encoding_table| encoding_table.has(b"BaseEncoding"));
-            if !has_base_encoding
-                && let Some(type1_table) =
-                    self.load_type1_builtin_encoding(doc, font, remaining_decompressed)
-            {
-                let mut merged = (*type1_table).clone();
-                for (code, text) in overrides.entries {
-                    merged.entries.insert(code, text);
+        let Ok((encoding_id, encoding_object)) = doc.dereference(encoding_raw) else {
+            return Ok(Budgeted::Ready(
+                standard_one_byte_encoding().map(PageFontEncoding::Lopdf),
+            ));
+        };
+
+        match encoding_object {
+            Object::Name(name) => Ok(Budgeted::Ready(
+                resolve_named_encoding(name).map(PageFontEncoding::Lopdf),
+            )),
+            Object::Dictionary(encoding_table) => {
+                if let Ok(kind) = encoding_table.get_type()
+                    && kind != KEY_ENCODING
+                {
+                    return Ok(Budgeted::Ready(
+                        standard_one_byte_encoding().map(PageFontEncoding::Lopdf),
+                    ));
                 }
-                return Ok(Some(PageFontEncoding::Type1Builtin(Rc::new(merged))));
+                let base_encoding = encoding_table
+                    .get(b"BaseEncoding")
+                    .ok()
+                    .and_then(|obj| obj.as_name().ok())
+                    .and_then(resolve_named_encoding);
+                let overrides = self.load_encoding_differences(doc, encoding_id, encoding_table);
+                let resolved = if let Some(base) = base_encoding {
+                    match overrides {
+                        Some(overrides) => Some(PageFontEncoding::Differences { overrides, base }),
+                        None => Some(PageFontEncoding::Lopdf(base)),
+                    }
+                } else {
+                    let Budgeted::Ready(type1_base) =
+                        self.load_type1_builtin_encoding(doc, font, page_number, doc_budget)?
+                    else {
+                        return Ok(Budgeted::Exhausted);
+                    };
+                    match (overrides, type1_base) {
+                        (Some(overrides), Some(base)) => {
+                            Some(PageFontEncoding::DifferencesOverType1 { overrides, base })
+                        }
+                        (Some(overrides), None) => match standard_one_byte_encoding() {
+                            Some(base) => Some(PageFontEncoding::Differences { overrides, base }),
+                            None => Some(PageFontEncoding::Type1Builtin(overrides)),
+                        },
+                        (None, Some(base)) => Some(PageFontEncoding::Type1Builtin(base)),
+                        (None, None) => standard_one_byte_encoding().map(PageFontEncoding::Lopdf),
+                    }
+                };
+                Ok(Budgeted::Ready(resolved))
             }
-            if let Some(base) = parse_lopdf_font_encoding(doc, font, page_number)? {
-                return Ok(Some(PageFontEncoding::Differences { overrides, base }));
-            }
-            return Ok(Some(PageFontEncoding::Type1Builtin(Rc::new(overrides))));
+            _ => Ok(Budgeted::Ready(
+                standard_one_byte_encoding().map(PageFontEncoding::Lopdf),
+            )),
         }
+    }
 
-        Ok(parse_lopdf_font_encoding(doc, font, page_number)?.map(PageFontEncoding::Lopdf))
+    fn load_encoding_differences(
+        &mut self,
+        doc: &Document,
+        encoding_id: Option<ObjectId>,
+        encoding_table: &Dictionary,
+    ) -> Option<Rc<ByteGlyphTable>> {
+        if let Some(object_id) = encoding_id
+            && let Some(cached) = self.differences.get(&object_id)
+        {
+            return cached.as_ref().map(Rc::clone);
+        }
+        if self.remaining_differences_parses == 0 {
+            return None;
+        }
+        self.remaining_differences_parses -= 1;
+        let parsed = parse_encoding_differences(doc, encoding_table).map(Rc::new);
+        if let Some(object_id) = encoding_id
+            && self.differences.len() < MAX_CACHED_DIFFERENCES
+        {
+            self.differences
+                .insert(object_id, parsed.as_ref().map(Rc::clone));
+        }
+        parsed
     }
 
     fn load_type1_builtin_encoding(
         &mut self,
         doc: &Document,
         font: &Dictionary,
-        remaining_decompressed: &mut usize,
-    ) -> Option<Rc<ByteGlyphTable>> {
-        let subtype = font
+        page_number: u32,
+        doc_budget: &mut DecompressionBudget,
+    ) -> Result<Budgeted<Option<Rc<ByteGlyphTable>>>, AdfontesError> {
+        let Some(subtype) = font
             .get(KEY_SUBTYPE)
             .ok()
-            .and_then(|obj| obj.as_name().ok())?;
+            .and_then(|obj| obj.as_name().ok())
+        else {
+            return Ok(Budgeted::Ready(None));
+        };
         if subtype != b"Type1" && subtype != b"MMType1" {
-            return None;
+            return Ok(Budgeted::Ready(None));
         }
-        let descriptor = font
+        let Some(descriptor) = font
             .get(KEY_FONT_DESCRIPTOR)
             .ok()
-            .and_then(|obj| resolve_dictionary(doc, obj))?;
-        let font_file_ref = descriptor.get(b"FontFile").ok()?;
-        let (resolved_id, resolved_obj) = doc.dereference(font_file_ref).ok()?;
-        let Object::Stream(stream) = resolved_obj else {
-            return None;
+            .and_then(|obj| resolve_dictionary(doc, obj))
+        else {
+            return Ok(Budgeted::Ready(None));
+        };
+        let Ok(font_file_ref) = descriptor.get(b"FontFile") else {
+            return Ok(Budgeted::Ready(None));
+        };
+        let Ok((resolved_id, Object::Stream(stream))) = doc.dereference(font_file_ref) else {
+            return Ok(Budgeted::Ready(None));
         };
         if let Some(file_id) = resolved_id
-            && let Some(cached) = self.cached_type1_encodings.get(&file_id)
+            && let Some(cached) = self.type1_encodings.get(&file_id)
         {
-            return cached.as_ref().map(Rc::clone);
+            return Ok(Budgeted::Ready(cached.as_ref().map(Rc::clone)));
         }
 
-        let limit = (*remaining_decompressed).min(MAX_TYPE1_FONTFILE_BYTES);
+        let limit = doc_budget.remaining().min(MAX_TYPE1_FONTFILE_BYTES);
         if limit == 0 {
-            return None;
+            return Ok(Budgeted::Exhausted);
         }
-        let bytes = stream.get_plain_content_with_limit(limit).ok()?;
-        *remaining_decompressed = remaining_decompressed.saturating_sub(bytes.len());
-        let parsed = parse_type1_encoding_header(&bytes).map(Rc::new);
+        let parsed = match decode_stream_bounded(stream, limit) {
+            BoundedStreamDecode::Decoded {
+                bytes,
+                bytes_charged,
+            } => {
+                let _ = doc_budget.charge(bytes_charged);
+                parse_type1_encoding_header(&bytes).map(Rc::new)
+            }
+            BoundedStreamDecode::DecompressionLimitExceeded { probed_bytes } => {
+                if !doc_budget.charge_error(probed_bytes) {
+                    return Ok(Budgeted::Exhausted);
+                }
+                None
+            }
+            BoundedStreamDecode::RawLimitExceeded { raw_bytes } => {
+                if raw_bytes <= MAX_TYPE1_FONTFILE_BYTES {
+                    let _ = doc_budget.charge(raw_bytes);
+                    return Ok(Budgeted::Exhausted);
+                }
+                None
+            }
+            BoundedStreamDecode::DisallowedFilterChain => {
+                return Err(AdfontesError::SafetyBlock {
+                    reason: format!(
+                        "PDF page {page_number} Type 1 FontFile uses a disallowed multi-filter decompression chain"
+                    ),
+                });
+            }
+            BoundedStreamDecode::UnsupportedFilter => None,
+            BoundedStreamDecode::DecodeError { bytes_charged } => {
+                if !doc_budget.charge_error(bytes_charged) {
+                    return Ok(Budgeted::Exhausted);
+                }
+                None
+            }
+        };
         if let Some(file_id) = resolved_id
-            && self.cached_type1_encodings.len() < MAX_CACHED_TYPE1_ENCODINGS
+            && self.type1_encodings.len() < MAX_CACHED_TYPE1_ENCODINGS
         {
-            self.cached_type1_encodings
+            self.type1_encodings
                 .insert(file_id, parsed.as_ref().map(Rc::clone));
         }
-        parsed
+        Ok(Budgeted::Ready(parsed))
     }
+}
+
+/// Outcome of a PDF font/encoding load bounded by a whole-document [`DecompressionBudget`].
+pub(super) enum Budgeted<T> {
+    /// Load completed cleanly within the remaining decompression budget.
+    Ready(T),
+    /// Load exhausted the remaining whole-document decompression budget.
+    Exhausted,
 }
 
 /// Resolved PDF font combining its active character encoding and glyph advance width table.
 pub(super) struct PageFont<'a> {
     encoding: PageFontEncoding<'a>,
-    metrics: FontMetrics,
+    metrics: Rc<FontMetrics>,
 }
 
 impl PageFont<'_> {
     /// Returns the font's nominal ASCII space width in 1/1000 em glyph units.
-    pub(super) const fn space_width(&self) -> f64 {
+    pub(super) fn space_width(&self) -> f64 {
         self.metrics.space_width
     }
 
@@ -312,6 +460,23 @@ impl PageFont<'_> {
                     }
                 },
             )),
+            PageFontEncoding::DifferencesOverType1 { overrides, base } => {
+                Ok(decode_single_byte_string(
+                    &self.metrics,
+                    bytes,
+                    state,
+                    remaining_budget,
+                    |byte, out| {
+                        if let Some(mapped) = overrides
+                            .entries
+                            .get(&byte)
+                            .or_else(|| base.entries.get(&byte))
+                        {
+                            out.push_str(mapped);
+                        }
+                    },
+                ))
+            }
             PageFontEncoding::Differences { overrides, base } => Ok(decode_single_byte_string(
                 &self.metrics,
                 bytes,
@@ -389,19 +554,116 @@ pub(super) enum CollectStep {
     Truncated,
 }
 
-enum CmapLoadOutcome {
-    Loaded(Option<Rc<ForwardToUnicodeCMap>>),
-    BudgetExhausted,
-}
-
 enum PageFontEncoding<'a> {
     ToUnicode(Rc<ForwardToUnicodeCMap>),
     Type1Builtin(Rc<ByteGlyphTable>),
+    DifferencesOverType1 {
+        overrides: Rc<ByteGlyphTable>,
+        base: Rc<ByteGlyphTable>,
+    },
     Differences {
-        overrides: ByteGlyphTable,
+        overrides: Rc<ByteGlyphTable>,
         base: Encoding<'a>,
     },
     Lopdf(Encoding<'a>),
+}
+
+struct PageFontEntry<'a> {
+    name: &'a [u8],
+    object_id: Option<ObjectId>,
+    dict: &'a Dictionary,
+}
+
+fn collect_page_fonts<'a>(doc: &'a Document, page_id: ObjectId) -> Vec<PageFontEntry<'a>> {
+    let mut entries = Vec::new();
+    let mut seen_names: BTreeSet<&'a [u8]> = BTreeSet::new();
+    let mut visited_nodes: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut inspected_slots: usize = 0;
+    let mut current_id = page_id;
+
+    for _ in 0..MAX_PARENT_TREE_DEPTH {
+        if entries.len() >= MAX_PAGE_FONTS
+            || inspected_slots >= MAX_PAGE_FONT_SLOTS
+            || !visited_nodes.insert(current_id)
+        {
+            break;
+        }
+        let Ok(node) = doc.get_dictionary(current_id) else {
+            break;
+        };
+        if let Ok(resources_obj) = node.get(b"Resources")
+            && let Some(resources) = resolve_dictionary(doc, resources_obj)
+            && let Ok(fonts_obj) = resources.get(KEY_FONT)
+            && let Some(font_table) = resolve_dictionary(doc, fonts_obj)
+        {
+            for (name, value) in font_table {
+                if entries.len() >= MAX_PAGE_FONTS || inspected_slots >= MAX_PAGE_FONT_SLOTS {
+                    break;
+                }
+                inspected_slots = inspected_slots.saturating_add(1);
+                if seen_names.contains(name.as_slice()) {
+                    continue;
+                }
+                if let Ok((resolved_id, Object::Dictionary(font))) = doc.dereference(value) {
+                    seen_names.insert(name.as_slice());
+                    entries.push(PageFontEntry {
+                        name: name.as_slice(),
+                        object_id: resolved_id,
+                        dict: font,
+                    });
+                }
+            }
+        }
+        let Ok(Object::Reference(parent_id)) = node.get(b"Parent") else {
+            break;
+        };
+        current_id = *parent_id;
+    }
+
+    entries
+}
+
+const BUILTIN_ENCODING_NAMES: [&[u8]; 5] = [
+    b"StandardEncoding",
+    b"MacRomanEncoding",
+    b"MacExpertEncoding",
+    b"WinAnsiEncoding",
+    b"PDFDocEncoding",
+];
+
+fn resolve_named_encoding(name: &[u8]) -> Option<Encoding<'_>> {
+    match name {
+        b"Identity-H" | b"Identity-V" => standard_one_byte_encoding(),
+        other => BUILTIN_ENCODING_NAMES
+            .iter()
+            .position(|&entry| entry == other)
+            .map_or(
+                Some(Encoding::SimpleEncoding(other)),
+                builtin_one_byte_encoding,
+            ),
+    }
+}
+
+fn standard_one_byte_encoding<'a>() -> Option<Encoding<'a>> {
+    builtin_one_byte_encoding(0)
+}
+
+fn builtin_one_byte_encoding<'a>(slot: usize) -> Option<Encoding<'a>> {
+    static BUILTIN_FONTS: LazyLock<(Document, [Dictionary; 5])> = LazyLock::new(|| {
+        let dicts = BUILTIN_ENCODING_NAMES.map(|encoding_name| {
+            Dictionary::from_iter([
+                ("Type", Object::Name(KEY_FONT.to_vec())),
+                ("Encoding", Object::Name(encoding_name.to_vec())),
+            ])
+        });
+        (Document::new(), dicts)
+    });
+
+    let (empty_doc, dicts) = &*BUILTIN_FONTS;
+    dicts
+        .get(slot)?
+        .get_font_encoding_with_limit(empty_doc, 0)
+        .ok()
 }
 
 #[derive(Debug, Clone)]
@@ -416,6 +678,13 @@ struct FontMetrics {
 }
 
 impl FontMetrics {
+    const fn default_fallback() -> Self {
+        Self {
+            widths: FontWidths::Default,
+            space_width: DEFAULT_SPACE_WIDTH,
+        }
+    }
+
     fn glyph_width(&self, code: u32) -> f64 {
         let width = match &self.widths {
             FontWidths::Simple {
@@ -525,6 +794,12 @@ where
 {
     let mut metrics = StringMetrics::default();
     for &byte in bytes {
+        if state.segment_out.len() >= remaining_budget {
+            return DecodedString {
+                metrics,
+                step: CollectStep::Truncated,
+            };
+        }
         metrics.record_code(font_metrics, u32::from(byte), 1);
         let before_len = state.segment_out.len();
         write_glyph(byte, state.segment_out);
@@ -554,6 +829,12 @@ fn decode_lopdf_chunked_string(
 ) -> DecodedString {
     let mut metrics = StringMetrics::default();
     for chunk in bytes.chunks(SIMPLE_DECODE_CHUNK_BYTES) {
+        if state.segment_out.len() >= remaining_budget {
+            return DecodedString {
+                metrics,
+                step: CollectStep::Truncated,
+            };
+        }
         for &byte in chunk {
             metrics.record_code(font_metrics, u32::from(byte), 1);
         }
@@ -583,31 +864,17 @@ fn insert_tc_space_at_glyph_boundary(segment_out: &mut String, before_len: usize
     }
 }
 
-fn parse_lopdf_font_encoding<'a>(
-    doc: &'a Document,
-    font: &'a Dictionary,
-    page_number: u32,
-) -> Result<Option<Encoding<'a>>, AdfontesError> {
-    match font.get_font_encoding_with_limit(doc, MAX_PDF_CMAP_BYTES) {
-        Ok(encoding) => Ok(Some(encoding)),
-        Err(LopdfError::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
-            Err(AdfontesError::SafetyBlock {
-                reason: format!(
-                    "PDF page {page_number} font encoding stream exceeded {MAX_PDF_CMAP_BYTES}-byte safety ceiling"
-                ),
-            })
-        }
-        Err(_) => Ok(None),
-    }
-}
-
-fn parse_font_metrics(doc: &Document, font: &Dictionary) -> FontMetrics {
+fn parse_font_metrics(
+    doc: &Document,
+    font: &Dictionary,
+    remaining_width_work: &mut usize,
+) -> FontMetrics {
     let subtype = font
         .get(KEY_SUBTYPE)
         .ok()
         .and_then(|obj| obj.as_name().ok());
     if subtype == Some(b"Type0") {
-        return parse_composite_font_metrics(doc, font);
+        return parse_composite_font_metrics(doc, font, remaining_width_work);
     }
 
     let scale = if subtype == Some(b"Type3") {
@@ -644,21 +911,21 @@ fn parse_font_metrics(doc: &Document, font: &Dictionary) -> FontMetrics {
         .filter(|items| !items.is_empty());
 
     let Some((first, width_objs)) = first_char.zip(raw_widths) else {
-        return FontMetrics {
-            widths: FontWidths::Default,
-            space_width: DEFAULT_SPACE_WIDTH,
-        };
+        *remaining_width_work = remaining_width_work.saturating_sub(1);
+        return FontMetrics::default_fallback();
     };
 
+    let item_limit = MAX_SIMPLE_FONT_WIDTHS.min(*remaining_width_work);
     let widths: Vec<f64> = width_objs
         .iter()
-        .take(MAX_FONT_WIDTH_ENTRIES)
+        .take(item_limit)
         .map(|obj| {
             object_as_f64(obj)
                 .filter(|width| width.is_finite() && *width >= 0.0)
                 .map_or(0.0, |width| width * scale)
         })
         .collect();
+    *remaining_width_work = remaining_width_work.saturating_sub(widths.len().max(1));
 
     let metrics = FontMetrics {
         widths: FontWidths::Simple {
@@ -684,7 +951,11 @@ fn parse_font_metrics(doc: &Document, font: &Dictionary) -> FontMetrics {
     }
 }
 
-fn parse_composite_font_metrics(doc: &Document, font: &Dictionary) -> FontMetrics {
+fn parse_composite_font_metrics(
+    doc: &Document,
+    font: &Dictionary,
+    remaining_width_work: &mut usize,
+) -> FontMetrics {
     let descendants = font
         .get(b"DescendantFonts")
         .ok()
@@ -693,10 +964,8 @@ fn parse_composite_font_metrics(doc: &Document, font: &Dictionary) -> FontMetric
         .first()
         .and_then(|obj| resolve_dictionary(doc, obj))
     else {
-        return FontMetrics {
-            widths: FontWidths::Default,
-            space_width: DEFAULT_SPACE_WIDTH,
-        };
+        *remaining_width_work = remaining_width_work.saturating_sub(1);
+        return FontMetrics::default_fallback();
     };
 
     let default_width = cid_font
@@ -709,8 +978,10 @@ fn parse_composite_font_metrics(doc: &Document, font: &Dictionary) -> FontMetric
     let mut ranges = Vec::new();
     if let Ok(raw_widths) = cid_font.get(b"W") {
         let width_items = resolve_array(doc, raw_widths);
-        parse_cid_w_array(doc, width_items, &mut ranges);
+        parse_cid_w_array(doc, width_items, &mut ranges, remaining_width_work);
         ranges = normalize_cid_width_ranges(ranges);
+    } else {
+        *remaining_width_work = remaining_width_work.saturating_sub(1);
     }
 
     let space_width = lookup_cid_width(&ranges, ASCII_SPACE_CODE)
@@ -726,9 +997,17 @@ fn parse_composite_font_metrics(doc: &Document, font: &Dictionary) -> FontMetric
     }
 }
 
-fn parse_cid_w_array(doc: &Document, w_array: &[Object], ranges: &mut Vec<CidWidthRange>) {
+fn parse_cid_w_array(
+    doc: &Document,
+    w_array: &[Object],
+    ranges: &mut Vec<CidWidthRange>,
+    remaining_width_work: &mut usize,
+) {
+    let max_items = MAX_FONT_WIDTH_ENTRIES.min(*remaining_width_work);
     let mut index = 0usize;
-    while index < w_array.len() && ranges.len() < MAX_FONT_WIDTH_ENTRIES {
+    let mut inspected_items = 0usize;
+    while index < w_array.len() && inspected_items < max_items {
+        inspected_items = inspected_items.saturating_add(1);
         let Some(first) = w_array
             .get(index)
             .and_then(|obj| obj.as_i64().ok())
@@ -741,12 +1020,14 @@ fn parse_cid_w_array(doc: &Document, w_array: &[Object], ranges: &mut Vec<CidWid
         let Some(second) = w_array.get(index) else {
             break;
         };
+        inspected_items = inspected_items.saturating_add(1);
         let nested_widths = resolve_array(doc, second);
         if !nested_widths.is_empty() {
             for (offset, item) in nested_widths.iter().enumerate() {
-                if ranges.len() >= MAX_FONT_WIDTH_ENTRIES {
+                if inspected_items >= max_items {
                     break;
                 }
+                inspected_items = inspected_items.saturating_add(1);
                 if let Some(width) = object_as_f64(item)
                     && width.is_finite()
                     && width > 0.0
@@ -764,6 +1045,7 @@ fn parse_cid_w_array(doc: &Document, w_array: &[Object], ranges: &mut Vec<CidWid
         } else if let Some(last) = second.as_i64().ok().and_then(|val| u32::try_from(val).ok())
             && let Some(width) = w_array.get(index + 1).and_then(object_as_f64)
         {
+            inspected_items = inspected_items.saturating_add(1);
             if last >= first && width.is_finite() && width > 0.0 {
                 ranges.push(CidWidthRange {
                     start: first,
@@ -776,6 +1058,7 @@ fn parse_cid_w_array(doc: &Document, w_array: &[Object], ranges: &mut Vec<CidWid
             index += 1;
         }
     }
+    *remaining_width_work = remaining_width_work.saturating_sub(inspected_items.max(1));
 }
 
 fn normalize_cid_width_ranges(mut ranges: Vec<CidWidthRange>) -> Vec<CidWidthRange> {
@@ -807,11 +1090,10 @@ fn lookup_cid_width(ranges: &[CidWidthRange], code: u32) -> Option<f64> {
     (code <= candidate.end).then_some(candidate.width)
 }
 
-fn parse_encoding_differences(doc: &Document, font: &Dictionary) -> Option<ByteGlyphTable> {
-    let encoding_table = font
-        .get(KEY_ENCODING)
-        .ok()
-        .and_then(|obj| resolve_dictionary(doc, obj))?;
+fn parse_encoding_differences(
+    doc: &Document,
+    encoding_table: &Dictionary,
+) -> Option<ByteGlyphTable> {
     let diffs = encoding_table
         .get(b"Differences")
         .ok()
@@ -931,7 +1213,7 @@ fn agl_glyph_to_string(raw_name: &str) -> Option<String> {
         return Some(mapped.to_owned());
     }
     if let Some(hex) = base.strip_prefix("uni")
-        && hex.len() >= UTF16_HEX_DIGITS
+        && (UTF16_HEX_DIGITS..=MAX_UNI_HEX_DIGITS).contains(&hex.len())
         && hex.len().is_multiple_of(UTF16_HEX_DIGITS)
         && hex.bytes().all(|octet| octet.is_ascii_hexdigit())
     {

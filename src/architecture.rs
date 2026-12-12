@@ -111,8 +111,9 @@ define_architecture! {
     Transport    => [Archive, Model] (owns_external: ["reqwest", "ipnet", "mime", "encoding_rs"]),
     /// Pure-Rust PDF page indexing and lossless vector page slicing (`pdf`).
     Pdf          => [Model] (owns_external: ["lopdf"]) (modules: {
-        cmap   => [],
         object => [],
+        load   => [object],
+        cmap   => [object],
         font   => [cmap, object],
         text   => [font, object],
     }),

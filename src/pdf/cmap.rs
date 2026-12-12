@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use super::object::{decode_hex_nibble, is_pdf_delimiter, is_pdf_whitespace};
 use crate::model::AdfontesError;
 
 const MAX_CMAP_CODESPACE_RANGES: usize = 256;
@@ -16,7 +17,6 @@ const MAX_CMAP_CODE_HEX_DIGITS: usize = 8;
 const HEX_DIGITS_PER_OCTET: usize = 2;
 const HEX_DIGITS_PER_UTF16_UNIT: usize = 4;
 const BITS_PER_HEX_NIBBLE: u32 = 4;
-const HEX_ALPHA_OFFSET: u8 = 10;
 
 /// Streaming outcome returned by [`ForwardToUnicodeCMap::decode_bounded_with_codes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -636,7 +636,7 @@ fn scan_cmap_hex_token(
         if byte == b'>' {
             break;
         }
-        if let Some(nibble) = hex_nibble(byte) {
+        if let Some(nibble) = decode_hex_nibble(byte) {
             if digit_count < MAX_CMAP_CODE_HEX_DIGITS {
                 raw_code = (raw_code << BITS_PER_HEX_NIBBLE) | u32::from(nibble);
             }
@@ -694,25 +694,6 @@ fn skip_cmap_comment(data: &[u8], cursor: &mut usize) {
             break;
         }
     }
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' | b'A'..=b'F' => Some(byte.to_ascii_lowercase() - b'a' + HEX_ALPHA_OFFSET),
-        _ => None,
-    }
-}
-
-const fn is_pdf_whitespace(byte: u8) -> bool {
-    matches!(byte, b'\x00' | b'\t' | b'\n' | b'\x0C' | b'\r' | b' ')
-}
-
-const fn is_pdf_delimiter(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-    )
 }
 
 #[cfg(test)]
