@@ -9,10 +9,10 @@ use std::fmt::Write as _;
 
 use roxmltree::{Document, Node, ParsingOptions};
 
-use super::title::{
-    ExtractedText, MAX_GFM_TABLE_COLUMNS, normalize_markdown_spacing, push_fenced_code_block,
-    push_inline_code, push_markdown_blockquote, push_markdown_heading, render_gfm_table,
-    sanitize_inline_text,
+use super::markdown::{
+    ExtractedText, MAX_GFM_TABLE_COLUMNS, normalize_markdown_spacing, push_display_math,
+    push_fenced_code_block, push_inline_code, push_inline_math, push_markdown_blockquote,
+    push_markdown_heading, render_gfm_table, sanitize_inline_text,
 };
 use crate::model::AdfontesError;
 
@@ -396,7 +396,9 @@ fn extract_jats_from_document(document: &Document<'_>) -> JatsExtraction {
 
     let mut sections = Vec::new();
     if let Some(ref heading) = title {
-        sections.push(format!("# {heading}"));
+        let mut title_block = String::new();
+        push_markdown_heading(&mut title_block, 1, heading);
+        sections.push(title_block);
     }
     if let Some(ref abstract_body) = abstract_text {
         let mut block = String::from(ABSTRACT_HEADING_MARKDOWN);
@@ -634,9 +636,7 @@ fn render_jats_container(container: Node<'_, '_>, base_heading_level: usize) -> 
             TAG_DISP_FORMULA => {
                 let math = extract_jats_formula(node);
                 if !math.is_empty() {
-                    out.push_str("$$\n");
-                    out.push_str(&math);
-                    out.push_str("\n$$\n\n");
+                    push_display_math(&mut out, &math);
                 }
             }
             "preformat" | TAG_CODE => {
@@ -976,9 +976,7 @@ fn append_inline_xml(root: Node<'_, '_>, out: &mut String) {
                     "inline-formula" => {
                         let formula = extract_jats_formula(child);
                         if !formula.is_empty() {
-                            out.push('$');
-                            out.push_str(&formula);
-                            out.push('$');
+                            push_inline_math(out, &formula);
                             non_ws_emitted = non_ws_emitted.saturating_add(1);
                         }
                     }
@@ -994,9 +992,7 @@ fn append_inline_xml(root: Node<'_, '_>, out: &mut String) {
                     TAG_TEX_MATH => {
                         let formula = sanitize_inline_text(&collect_raw_text(child));
                         if !formula.is_empty() {
-                            out.push('$');
-                            out.push_str(&formula);
-                            out.push('$');
+                            push_inline_math(out, &formula);
                             non_ws_emitted = non_ws_emitted.saturating_add(1);
                         }
                     }

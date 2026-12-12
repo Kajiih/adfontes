@@ -8,8 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::title::{
-    ExtractedText, normalize_markdown_spacing, push_markdown_heading, sanitize_inline_text,
+use super::markdown::{
+    ExtractedText, normalize_markdown_spacing, push_display_math, push_inline_math,
+    push_markdown_heading, sanitize_inline_text,
 };
 use crate::archive::{
     DEFAULT_MAX_ARCHIVE_BYTES, DEFAULT_MAX_TAR_FILES, is_gzip_magic, rejected_archive_format,
@@ -414,13 +415,13 @@ fn convert_tex_body_to_markdown(body: &str, title: Option<&str>) -> String {
 
         if rest.starts_with(BEGIN_ENV_PREFIX) {
             if let Some(env_match) = try_consume_math_environment(rest, &mut scan_budget) {
-                out.push_str("\n\n$$\n");
-                if env_match.keep_wrapper {
-                    out.push_str(env_match.full.trim());
+                out.push_str("\n\n");
+                let math = if env_match.keep_wrapper {
+                    env_match.full.trim()
                 } else {
-                    out.push_str(env_match.inner.trim());
-                }
-                out.push_str("\n$$\n\n");
+                    env_match.inner.trim()
+                };
+                push_display_math(&mut out, math);
                 cursor += env_match.consumed;
                 continue;
             }
@@ -812,13 +813,10 @@ fn consume_delimited_math(rest: &str, out: &mut String, missing_flags: &mut u8) 
         } else {
             let math = after.get(..end_rel)?.trim();
             if is_display {
-                out.push_str("\n\n$$\n");
-                out.push_str(math);
-                out.push_str("\n$$\n\n");
+                out.push_str("\n\n");
+                push_display_math(out, math);
             } else {
-                out.push('$');
-                out.push_str(math);
-                out.push('$');
+                push_inline_math(out, math);
             }
         }
         return Some(total_len);

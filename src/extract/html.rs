@@ -12,9 +12,10 @@ use scraper::node::{Element, Node};
 use scraper::{ElementRef, Html};
 
 use super::css::is_hidden_inline_style;
-use super::title::{
-    ExtractedText, MAX_GFM_TABLE_COLUMNS, normalize_markdown_spacing, push_fenced_code_block,
-    push_inline_code, push_markdown_blockquote, render_gfm_table, sanitize_inline_text,
+use super::markdown::{
+    ExtractedText, MAX_GFM_TABLE_COLUMNS, normalize_markdown_spacing, push_display_math,
+    push_fenced_code_block, push_inline_code, push_inline_math, push_markdown_blockquote,
+    render_gfm_table, sanitize_code_language, sanitize_inline_text,
 };
 
 const TAG_BR: &str = "br";
@@ -474,15 +475,9 @@ impl HtmlRenderState {
         }
         if is_display {
             self.ensure_blank_line();
-            let out = self.current_output();
-            out.push_str("$$\n");
-            out.push_str(trimmed);
-            out.push_str("\n$$\n\n");
+            push_display_math(self.current_output(), trimmed);
         } else {
-            let out = self.current_output();
-            out.push('$');
-            out.push_str(trimmed);
-            out.push('$');
+            push_inline_math(self.current_output(), trimmed);
         }
     }
 
@@ -863,7 +858,7 @@ fn detect_code_block_language(pre: ElementRef<'_>) -> Option<String> {
                     .strip_prefix("language-")
                     .or_else(|| cls.strip_prefix("lang-"))
                 {
-                    let clean = super::title::sanitize_code_language(lang);
+                    let clean = sanitize_code_language(lang);
                     if !clean.is_empty() {
                         return Some(clean);
                     }

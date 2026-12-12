@@ -1,6 +1,6 @@
 //! Plain-text IETF RFC pagination cleaner (`\x0c` form-feed headers and footers).
 
-use super::title::{ExtractedText, normalize_markdown_spacing, sanitize_inline_text};
+use super::markdown::{ExtractedText, normalize_markdown_spacing, sanitize_inline_text};
 
 const FORM_FEED: char = '\x0c';
 const MIN_HEADER_SCAN_LINES: usize = 45;

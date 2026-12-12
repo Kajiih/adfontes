@@ -116,14 +116,15 @@ define_architecture! {
         font   => [cmap, object],
         text   => [font, object],
     }),
-    /// Math-preserving HTML5, JATS/RFCXML/Atom XML, RFC, TeX, and title extractors (`extract`).
+    /// Math-preserving HTML5, JATS/RFCXML/Atom XML, RFC, TeX, Markdown, and title extractors (`extract`).
     Extract      => [Archive, Model] (owns_external: ["cssparser", "cssparser_color", "scraper", "roxmltree", "pulldown_cmark"]) (modules: {
-        css   => [],
-        title => [],
-        html  => [css, title],
-        xml   => [title],
-        rfc   => [title],
-        tex   => [title],
+        css      => [],
+        markdown => [],
+        title    => [markdown],
+        html     => [css, markdown],
+        xml      => [markdown],
+        rfc      => [markdown],
+        tex      => [markdown],
     }),
     /// Keyless scholarly retrieval waterfalls and format dispatch (`resolve`).
     Resolve      => [Extract, Pdf, Transport, Model] (modules: {
