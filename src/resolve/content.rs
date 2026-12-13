@@ -8,8 +8,8 @@ use crate::extract::{
     extract_text_title, extract_xml_document, normalize_markdown_spacing,
 };
 use crate::model::{
-    AdfontesError, ExtractedDocument, ExtractedPayload, HttpUrl, TextFormat, UnavailableReason,
-    WorkMetadata, has_pdf_magic, is_pdf_media_type, starts_with_pdf_magic,
+    AdfontesError, ExtractedDocument, ExtractedPayload, HttpUrl, RecoverableError, TextFormat,
+    UnavailableReason, WorkMetadata, has_pdf_magic, is_pdf_media_type, starts_with_pdf_magic,
 };
 use crate::transport::HttpResponse;
 
@@ -240,10 +240,12 @@ pub(super) fn extract_arxiv_html_response(
     let decoded = resp.decode_text();
     let extracted = match extract_html_to_markdown(&decoded) {
         Ok(extracted) => extracted,
-        Err(AdfontesError::Extraction { detail, .. }) => {
-            return Ok(ArxivHtmlOutcome::Skipped(detail));
-        }
-        Err(other) => return Err(other),
+        Err(error) => match error.into_recoverable()? {
+            RecoverableError::Extraction { detail, .. } => {
+                return Ok(ArxivHtmlOutcome::Skipped(detail));
+            }
+            other => return Err(other.into()),
+        },
     };
     if extracted.markdown.len() < MAX_ARXIV_STUB_CHECK_LEN
         && looks_like_arxiv_no_html_stub(&extracted.markdown)
@@ -360,8 +362,9 @@ fn try_dispatch_xml_response(
                 raw_bytes_fetched: raw_len,
             }))
         }
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => Err(safety),
-        Ok(XmlDocumentExtraction::Rfc(_) | XmlDocumentExtraction::UnsupportedRoot) | Err(_) => {
+        Ok(XmlDocumentExtraction::Rfc(_) | XmlDocumentExtraction::UnsupportedRoot) => Ok(None),
+        Err(error) => {
+            let _recoverable = error.into_recoverable()?;
             Ok(None)
         }
     }

@@ -32,8 +32,8 @@ use crate::extract::{
 };
 use crate::model::{
     AdfontesError, ArxivId, Doi, ExtractedDocument, HttpUrl, ParsedTarget, PayloadSizeLimit,
-    PdfByteLimit, PmcId, Pmid, RfcNumber, ScholarlyId, TextFormat, UrlHost, WorkMetadata,
-    classify_known_scholarly_url,
+    PdfByteLimit, PmcId, Pmid, RecoverableError, RfcNumber, ScholarlyId, TextFormat, UrlHost,
+    WorkMetadata, classify_known_scholarly_url,
 };
 use crate::transport::{HttpClient, HttpResponse};
 
@@ -266,8 +266,11 @@ async fn resolve_url(
     let response = if let Some(ref raw_github) = initial_raw_github {
         match budget.get(raw_github, Some(ACCEPT_WEB_PREFERRED)).await {
             Ok(resp) if resp.status == HTTP_OK => resp,
-            Err(error) if should_propagate_direct_url_error(&error) => return Err(error),
-            _ => budget.get(url, Some(ACCEPT_WEB_PREFERRED)).await?,
+            Err(error) => {
+                propagate_direct_url_fatal(error)?;
+                budget.get(url, Some(ACCEPT_WEB_PREFERRED)).await?
+            }
+            Ok(_) => budget.get(url, Some(ACCEPT_WEB_PREFERRED)).await?,
         }
     } else {
         budget.get(url, Some(ACCEPT_WEB_PREFERRED)).await?
@@ -287,8 +290,11 @@ async fn resolve_url(
     {
         match budget.get(&raw_github, Some(ACCEPT_WEB_PREFERRED)).await {
             Ok(raw_resp) if raw_resp.status == HTTP_OK => raw_resp,
-            Err(error) if should_propagate_direct_url_error(&error) => return Err(error),
-            Ok(_) | Err(_) => response,
+            Err(error) => {
+                propagate_direct_url_fatal(error)?;
+                response
+            }
+            Ok(_) => response,
         }
     } else {
         response
@@ -335,11 +341,11 @@ fn to_raw_github_url(url: &HttpUrl) -> Option<HttpUrl> {
     .ok()
 }
 
-const fn should_propagate_direct_url_error(error: &AdfontesError) -> bool {
-    matches!(
-        error,
-        AdfontesError::SafetyBlock { .. } | AdfontesError::PayloadTooLarge { .. }
-    )
+fn propagate_direct_url_fatal(error: AdfontesError) -> Result<(), AdfontesError> {
+    match error.into_recoverable()? {
+        payload @ RecoverableError::PayloadTooLarge { .. } => Err(payload.into()),
+        _ => Ok(()),
+    }
 }
 
 fn reclassify_redirect_hops(initial_url: &HttpUrl, response: &HttpResponse) -> Vec<ScholarlyId> {
@@ -533,10 +539,11 @@ async fn fetch_arxiv_atom_metadata(
                 session.enqueue_alias(alias, depth.saturating_add(1));
             }
         }
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-        Err(other) => {
+        Err(error) => {
+            let recoverable = error.into_recoverable()?;
             session.mark_upstream_error();
-            session.record_endpoint_failure(ENDPOINT_ARXIV_ATOM, concise_error_detail(&other));
+            session
+                .record_endpoint_failure(ENDPOINT_ARXIV_ATOM, concise_error_detail(&recoverable));
         }
     }
     Ok(())
@@ -615,10 +622,12 @@ async fn try_arxiv_source_endpoint(
                 }
                 Ok(_) => session
                     .record_structured_skip(ENDPOINT_ARXIV_SRC, "extracted TeX was too short"),
-                Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-                Err(other) => {
-                    session
-                        .record_structured_skip(ENDPOINT_ARXIV_SRC, concise_error_detail(&other));
+                Err(error) => {
+                    let recoverable = error.into_recoverable()?;
+                    session.record_structured_skip(
+                        ENDPOINT_ARXIV_SRC,
+                        concise_error_detail(&recoverable),
+                    );
                 }
             }
         }
@@ -719,10 +728,10 @@ async fn expand_pmcid(
             session.set_source_url_if_caller_depth(depth, resp.final_url);
             session.record_structured_skip(ENDPOINT_EPMC_XML, "body restricted");
         }
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
-        Err(other) => {
+        Err(error) => {
+            let recoverable = error.into_recoverable()?;
             session.mark_upstream_error();
-            session.record_structured_skip(ENDPOINT_EPMC_XML, concise_error_detail(&other));
+            session.record_structured_skip(ENDPOINT_EPMC_XML, concise_error_detail(&recoverable));
         }
     }
     Ok(None)
@@ -920,14 +929,14 @@ async fn try_rfc_xml_endpoint(
                 raw_bytes_fetched: resp.body.len(),
             }))
         }
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => Err(safety),
         Ok(_) => {
             session.record_structured_skip(ENDPOINT_RFC_XML, "empty RFCXML body");
             Ok(None)
         }
-        Err(other) => {
+        Err(error) => {
+            let recoverable = error.into_recoverable()?;
             session.mark_upstream_error();
-            session.record_structured_skip(ENDPOINT_RFC_XML, concise_error_detail(&other));
+            session.record_structured_skip(ENDPOINT_RFC_XML, concise_error_detail(&recoverable));
             Ok(None)
         }
     }
@@ -1026,9 +1035,10 @@ async fn try_oa_landing_pool(
                 }
             }
             Err(error) => {
+                let recoverable = error.into_recoverable()?;
                 let label = if matches!(
-                    error,
-                    AdfontesError::PayloadTooLarge {
+                    recoverable,
+                    RecoverableError::PayloadTooLarge {
                         limit: PayloadSizeLimit::Pdf(_),
                         ..
                     }
@@ -1038,7 +1048,7 @@ async fn try_oa_landing_pool(
                     ENDPOINT_OA_LANDING
                 };
                 Endpoint::pdf_capable(label, FailureChannel::Endpoint)
-                    .record_error(session, error)?;
+                    .record_recoverable_error(session, recoverable);
             }
         }
     }
@@ -1131,10 +1141,11 @@ fn extract_non_stub_landing(
             raw_bytes_fetched,
         }))),
         Ok(None) => Ok(None),
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => Err(safety),
-        Err(other) => {
+        Err(error) => {
+            let recoverable = error.into_recoverable()?;
             session.mark_upstream_error();
-            session.record_endpoint_failure(ENDPOINT_OA_LANDING, concise_error_detail(&other));
+            session
+                .record_endpoint_failure(ENDPOINT_OA_LANDING, concise_error_detail(&recoverable));
             Ok(None)
         }
     }
@@ -1162,11 +1173,13 @@ async fn fetch_provider_json(
             reason: format!("HTTP {}", resp.status),
             transient: is_transient_http_status(resp.status),
         }),
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => Err(safety),
-        Err(other) => Ok(JsonFetchOutcome::Unavailable {
-            reason: concise_error_detail(&other),
-            transient: is_transient_error(&other),
-        }),
+        Err(error) => {
+            let recoverable = error.into_recoverable()?;
+            Ok(JsonFetchOutcome::Unavailable {
+                reason: concise_error_detail(&recoverable),
+                transient: is_transient_error(&recoverable),
+            })
+        }
     }
 }
 
@@ -1219,34 +1232,28 @@ impl Endpoint {
                 Ok(None)
             }
             Err(error) => {
-                self.record_error(session, error)?;
+                let recoverable = error.into_recoverable()?;
+                self.record_recoverable_error(session, recoverable);
                 Ok(None)
             }
         }
     }
 
-    fn record_error(
-        self,
-        session: &mut WorkResolution,
-        error: AdfontesError,
-    ) -> Result<(), AdfontesError> {
+    fn record_recoverable_error(self, session: &mut WorkResolution, error: RecoverableError) {
         match error {
-            safety @ AdfontesError::SafetyBlock { .. } => Err(safety),
-            AdfontesError::PayloadTooLarge {
+            RecoverableError::PayloadTooLarge {
                 url,
                 declared_bytes,
                 limit: PayloadSizeLimit::Pdf(pdf_limit),
             } if self.tracks_oversized_pdf => {
                 self.record_failure(session, PayloadSizeLimit::Pdf(pdf_limit).concise_detail());
                 session.record_oversized_pdf(url, declared_bytes, pdf_limit);
-                Ok(())
             }
             other => {
                 if is_transient_error(&other) {
                     session.mark_upstream_error();
                 }
                 self.record_failure(session, concise_error_detail(&other));
-                Ok(())
             }
         }
     }
@@ -1281,8 +1288,8 @@ const fn is_transient_http_status(status: u16) -> bool {
     status == HTTP_TOO_MANY_REQUESTS || status >= HTTP_SERVER_ERROR_START
 }
 
-const fn is_transient_error(error: &AdfontesError) -> bool {
-    matches!(error, AdfontesError::Transport { .. })
+const fn is_transient_error(error: &RecoverableError) -> bool {
+    matches!(error, RecoverableError::Transport { .. })
 }
 
 fn initial_caller_source_url(caller_id: &ScholarlyId, config: &ResolverConfig) -> Option<HttpUrl> {
@@ -1400,16 +1407,15 @@ fn build_openalex_doi_url(
     Ok(url.with_query_pairs(contact_email.map(|email| ("mailto", email))))
 }
 
-fn concise_error_detail(error: &AdfontesError) -> String {
+fn concise_error_detail(error: &RecoverableError) -> String {
     match error {
-        AdfontesError::Transport { detail, .. } | AdfontesError::Extraction { detail, .. } => {
-            detail.clone()
+        RecoverableError::Transport { detail, .. }
+        | RecoverableError::Extraction { detail, .. } => detail.clone(),
+        RecoverableError::InvalidTarget { reason, .. } => reason.clone(),
+        RecoverableError::PayloadTooLarge { limit, .. } => limit.concise_detail(),
+        RecoverableError::Io { context, source } => {
+            format!("filesystem error while {context}: {source}")
         }
-        AdfontesError::InvalidTarget { reason, .. } | AdfontesError::SafetyBlock { reason } => {
-            reason.clone()
-        }
-        AdfontesError::PayloadTooLarge { limit, .. } => limit.concise_detail(),
-        AdfontesError::Io { .. } => error.to_string(),
     }
 }
 
@@ -3021,11 +3027,11 @@ mod tests {
 
     #[test]
     fn concise_error_detail_preserves_transport_and_extraction_causes() {
-        let transport = AdfontesError::Transport {
+        let transport = RecoverableError::Transport {
             url: "https://ar5iv.labs.arxiv.org/html/0710.5005".to_owned(),
             detail: "request timed out".to_owned(),
         };
-        let extraction = AdfontesError::Extraction {
+        let extraction = RecoverableError::Extraction {
             format: "TeX",
             detail: "archive contained no .tex files".to_owned(),
         };
@@ -3301,9 +3307,20 @@ mod tests {
             url: "https://raw.githubusercontent.com/org/repo/main/book.pdf".to_owned(),
             detail: "HTTP 404".to_owned(),
         };
-        assert!(should_propagate_direct_url_error(&safety));
-        assert!(should_propagate_direct_url_error(&oversized_pdf));
-        assert!(!should_propagate_direct_url_error(&transport));
+
+        let safety_outcome = propagate_direct_url_fatal(safety);
+        let oversized_outcome = propagate_direct_url_fatal(oversized_pdf);
+        let transport_outcome = propagate_direct_url_fatal(transport);
+
+        assert!(matches!(
+            safety_outcome,
+            Err(AdfontesError::SafetyBlock { .. })
+        ));
+        assert!(matches!(
+            oversized_outcome,
+            Err(AdfontesError::PayloadTooLarge { .. })
+        ));
+        assert!(transport_outcome.is_ok());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3934,6 +3951,206 @@ mod tests {
                 reason: UnavailableReason::UpstreamUnavailable { ref detail }
             } if detail.contains("oa-landing:") && detail.contains("nesting exceeded")
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn arxiv_atom_and_tex_safety_blocks_abort_without_fallback() {
+        let server = MockServer::start().await;
+        let dtd_feed = r#"<!DOCTYPE feed [<!ENTITY xxe "boom">]><feed><entry><title>Bad</title></entry></feed>"#;
+        let fallback_html = format!(
+            "<article><h1>Should Not Fall Back</h1><p>{}</p></article>",
+            "Fallback content that must never be returned on SafetyBlock. ".repeat(10)
+        );
+        let xz_magic: &[u8] = &[0xFD, b'7', b'z', b'X', b'Z', 0x00, 0x01];
+
+        // 1. Atom feed DTD attack must abort even when HTML mirror serves full text.
+        Mock::given(method("GET"))
+            .and(path("/api/query"))
+            .and(wiremock::matchers::query_param("id_list", "2409.13740"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(dtd_feed.as_bytes(), "application/xml"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/html/2409.13740"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(fallback_html.as_bytes(), "text/html"),
+            )
+            .mount(&server)
+            .await;
+
+        // 2. TeX archive `.xz` SafetyBlock must abort even when PDF mirror serves a valid PDF.
+        Mock::given(method("GET"))
+            .and(path("/api/query"))
+            .and(wiremock::matchers::query_param("id_list", "2409.13741"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/html/2409.13741"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ar5iv/html/2409.13741"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/src/2409.13741"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(xz_magic, "application/x-eprint-tar"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pdf/2409.13741.pdf"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(b"%PDF-1.7\n%fallback-pdf".as_slice(), "application/pdf"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let config = resolver_config_for(&server.uri(), None);
+
+        let atom_error = resolve_target(
+            &ParsedTarget::parse("2409.13740").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+        let tex_error = resolve_target(
+            &ParsedTarget::parse("2409.13741").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(atom_error, AdfontesError::SafetyBlock { .. }));
+        assert!(matches!(tex_error, AdfontesError::SafetyBlock { .. }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rfc_xml_and_direct_url_xml_dtd_safety_blocks_abort_fail_closed() {
+        let server = MockServer::start().await;
+        let dtd_rfc =
+            r#"<!DOCTYPE rfc [<!ENTITY xxe "boom">]><rfc><front><title>Bad</title></front></rfc>"#;
+        let dtd_article = r#"<!DOCTYPE article [<!ENTITY xxe "boom">]><article/>"#;
+
+        Mock::given(method("GET"))
+            .and(path("/datatracker/doc/rfc9110/doc.json"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rfceditor/rfc/rfc9110.xml"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(dtd_rfc.as_bytes(), "application/xml"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rfceditor/rfc/rfc9110.txt"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(b"RFC 9110 fallback plain text".as_slice(), "text/plain"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/direct-dtd.xml"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(dtd_article.as_bytes(), "application/xml"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let config = resolver_config_for(&server.uri(), None);
+
+        let rfc_error = resolve_target(
+            &ParsedTarget::parse("RFC 9110").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+        let direct_xml_error = resolve_target(
+            &ParsedTarget::parse(&format!("{}/direct-dtd.xml", server.uri())).unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(rfc_error, AdfontesError::SafetyBlock { .. }));
+        assert!(matches!(
+            direct_xml_error,
+            AdfontesError::SafetyBlock { .. }
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oa_landing_pool_propagates_ssrf_safety_block_without_falling_back() {
+        let server = MockServer::start().await;
+        let fallback_body =
+            "Full open-access empirical derivations, tables, and proofs across cohorts. "
+                .repeat(35);
+        let fallback_html = format!(
+            "<article><h1>Fallback Landing</h1><h2>Introduction</h2><p>{fallback_body}</p><h2>Methods</h2><p>{fallback_body}</p></article>"
+        );
+        mount_json_mocks(
+            &server,
+            &[(
+                "/openalex/works/https://doi.org/10.1000/ssrf-landing",
+                json!({
+                    "title": "SSRF Landing Test",
+                    "best_oa_location": {
+                        "is_oa": true,
+                        "landing_page_url": "http://169.254.169.254/latest/meta-data"
+                    },
+                    "locations": [
+                        {
+                            "is_oa": true,
+                            "landing_page_url": format!("{}/safe-landing", server.uri())
+                        }
+                    ]
+                }),
+            )],
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/doi/10.1000/ssrf-landing"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/safe-landing"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(fallback_html.as_bytes(), "text/html"),
+            )
+            .mount(&server)
+            .await;
+
+        let failure = resolve_target(
+            &ParsedTarget::parse("10.1000/ssrf-landing").unwrap(),
+            &http_client_for(&[*server.address()]),
+            &resolver_config_for(&server.uri(), None),
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(failure, AdfontesError::SafetyBlock { .. }));
     }
 
     async fn mount_json_mocks(server: &MockServer, entries: &[(&str, serde_json::Value)]) {

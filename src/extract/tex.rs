@@ -16,7 +16,7 @@ use crate::archive::{
     DEFAULT_MAX_ARCHIVE_BYTES, DEFAULT_MAX_TAR_FILES, is_gzip_magic, rejected_archive_format,
     safe_extract_tar_bytes, safe_gunzip_bytes,
 };
-use crate::model::AdfontesError;
+use crate::model::{AdfontesError, RecoverableError};
 
 const TEX_FORMAT_LABEL: &str = "TeX";
 const TEX_EXTENSION: &str = ".tex";
@@ -76,7 +76,6 @@ pub fn extract_arxiv_source_archive(raw_bytes: &[u8]) -> Result<ExtractedText, A
     }
 
     match safe_extract_tar_bytes(payload, DEFAULT_MAX_ARCHIVE_BYTES, DEFAULT_MAX_TAR_FILES) {
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => return Err(safety),
         Ok(entries) if !entries.is_empty() => {
             let mut tex_files = BTreeMap::new();
             for entry in entries {
@@ -95,8 +94,11 @@ pub fn extract_arxiv_source_archive(raw_bytes: &[u8]) -> Result<ExtractedText, A
             };
             return flatten_and_convert_tex(&tex_files, &entrypoint);
         }
-        Ok(_) | Err(AdfontesError::Extraction { .. }) => {}
-        Err(other) => return Err(other),
+        Ok(_) => {}
+        Err(error) => match error.into_recoverable()? {
+            RecoverableError::Extraction { .. } => {}
+            other => return Err(other.into()),
+        },
     }
 
     let single_tex = String::from_utf8_lossy(payload).into_owned();

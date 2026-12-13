@@ -79,8 +79,10 @@ pub fn safe_gunzip_bytes(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>,
 pub fn safe_inflate_bytes(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, AdfontesError> {
     match read_bounded(ZlibDecoder::new(compressed), max_bytes, "deflate") {
         Ok(bytes) => Ok(bytes),
-        Err(safety @ AdfontesError::SafetyBlock { .. }) => Err(safety),
-        Err(_) => read_bounded(DeflateDecoder::new(compressed), max_bytes, "raw deflate"),
+        Err(error) => {
+            let _recoverable = error.into_recoverable()?;
+            read_bounded(DeflateDecoder::new(compressed), max_bytes, "raw deflate")
+        }
     }
 }
 
@@ -392,8 +394,9 @@ mod tests {
     }
 
     #[test]
-    fn inflates_zlib_and_raw_deflate_and_blocks_raw_deflate_bomb() {
+    fn inflates_zlib_and_raw_deflate_and_blocks_zlib_and_raw_bombs() {
         let zlib_bytes = test_zlib_bytes(b"zlib-payload");
+        let zlib_bomb = test_zlib_bytes(&vec![b'Z'; 4096]);
 
         let mut raw_enc = DeflateEncoder::new(Vec::new(), Compression::default());
         raw_enc.write_all(b"raw-deflate-payload").unwrap();
@@ -401,7 +404,7 @@ mod tests {
 
         let mut raw_bomb = DeflateEncoder::new(Vec::new(), Compression::default());
         raw_bomb.write_all(&vec![b'Z'; 4096]).unwrap();
-        let bomb_bytes = raw_bomb.finish().unwrap();
+        let raw_bomb_bytes = raw_bomb.finish().unwrap();
 
         assert_eq!(
             safe_inflate_bytes(&zlib_bytes, 128).unwrap(),
@@ -412,7 +415,11 @@ mod tests {
             b"raw-deflate-payload"
         );
         assert!(matches!(
-            safe_inflate_bytes(&bomb_bytes, 256).unwrap_err(),
+            safe_inflate_bytes(&zlib_bomb, 256).unwrap_err(),
+            AdfontesError::SafetyBlock { .. }
+        ));
+        assert!(matches!(
+            safe_inflate_bytes(&raw_bomb_bytes, 256).unwrap_err(),
             AdfontesError::SafetyBlock { .. }
         ));
     }

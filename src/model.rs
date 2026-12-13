@@ -188,6 +188,110 @@ pub enum AdfontesError {
     },
 }
 
+impl AdfontesError {
+    /// Splits off non-security errors so fallback sites cannot swallow [`Self::SafetyBlock`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Self::SafetyBlock { .. })` unchanged when `self` represents a security or
+    /// resource-budget block.
+    pub fn into_recoverable(self) -> Result<RecoverableError, Self> {
+        match self {
+            safety @ Self::SafetyBlock { .. } => Err(safety),
+            Self::InvalidTarget { input, reason } => {
+                Ok(RecoverableError::InvalidTarget { input, reason })
+            }
+            Self::PayloadTooLarge {
+                url,
+                declared_bytes,
+                limit,
+            } => Ok(RecoverableError::PayloadTooLarge {
+                url,
+                declared_bytes,
+                limit,
+            }),
+            Self::Transport { url, detail } => Ok(RecoverableError::Transport { url, detail }),
+            Self::Extraction { format, detail } => {
+                Ok(RecoverableError::Extraction { format, detail })
+            }
+            Self::Io { context, source } => Ok(RecoverableError::Io { context, source }),
+        }
+    }
+}
+
+/// Non-security [`AdfontesError`] variants eligible for fallback or endpoint failure recording.
+///
+/// Constructed through [`AdfontesError::into_recoverable`], which propagates
+/// [`AdfontesError::SafetyBlock`] as `Err(...)` so fallback paths fail closed structurally.
+/// Convert back via `AdfontesError::from` whenever an error must be formatted or returned across
+/// a public boundary.
+#[derive(Debug)]
+pub enum RecoverableError {
+    /// Input target, URL, or page span violated boundary validation rules.
+    InvalidTarget {
+        /// Raw caller-supplied value.
+        input: String,
+        /// Human-readable validation failure reason.
+        reason: String,
+    },
+
+    /// Upstream HTTP response body exceeded the active size ceiling.
+    PayloadTooLarge {
+        /// Target URL whose response exceeded the configured byte ceiling.
+        url: String,
+        /// Declared HTTP `Content-Length`, when provided by the server.
+        declared_bytes: Option<u64>,
+        /// Active media-type-scoped byte limit that was exceeded.
+        limit: PayloadSizeLimit,
+    },
+
+    /// Upstream HTTP or network transport error.
+    Transport {
+        /// Target URL being requested.
+        url: String,
+        /// Underlying failure message.
+        detail: String,
+    },
+
+    /// Document parsing or PDF slicing failure.
+    Extraction {
+        /// Source format name (`HTML`, `XML`, `PDF`, `TeX`, `RFC`).
+        format: &'static str,
+        /// Detailed parser failure reason.
+        detail: String,
+    },
+
+    /// Local filesystem staging failure.
+    Io {
+        /// Operation description.
+        context: String,
+        /// Underlying OS I/O error.
+        source: std::io::Error,
+    },
+}
+
+impl From<RecoverableError> for AdfontesError {
+    fn from(error: RecoverableError) -> Self {
+        match error {
+            RecoverableError::InvalidTarget { input, reason } => {
+                Self::InvalidTarget { input, reason }
+            }
+            RecoverableError::PayloadTooLarge {
+                url,
+                declared_bytes,
+                limit,
+            } => Self::PayloadTooLarge {
+                url,
+                declared_bytes,
+                limit,
+            },
+            RecoverableError::Transport { url, detail } => Self::Transport { url, detail },
+            RecoverableError::Extraction { format, detail } => Self::Extraction { format, detail },
+            RecoverableError::Io { context, source } => Self::Io { context, source },
+        }
+    }
+}
+
 /// Validated scholarly work identifier resolvable through structured retrieval waterfalls.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ScholarlyId {
@@ -2219,5 +2323,54 @@ mod tests {
 
         assert_eq!(message, expected_message);
         assert_eq!(limit.concise_detail(), expected_concise_detail);
+    }
+
+    #[test]
+    fn into_recoverable_rejects_safety_block_and_round_trips_non_safety_variants() {
+        let safety_result = AdfontesError::SafetyBlock {
+            reason: "SSRF blocked".to_owned(),
+        }
+        .into_recoverable();
+        let invalid = AdfontesError::InvalidTarget {
+            input: "bad".to_owned(),
+            reason: "malformed".to_owned(),
+        };
+        let oversized = AdfontesError::PayloadTooLarge {
+            url: "https://example.org/book.pdf".to_owned(),
+            declared_bytes: Some(200),
+            limit: PayloadSizeLimit::NonPdfBytes(100),
+        };
+        let transport = AdfontesError::Transport {
+            url: "https://example.org/a".to_owned(),
+            detail: "timed out".to_owned(),
+        };
+        let extraction = AdfontesError::Extraction {
+            format: "HTML",
+            detail: "depth exceeded".to_owned(),
+        };
+        let io_error = AdfontesError::Io {
+            context: "writing file".to_owned(),
+            source: std::io::Error::other("disk full"),
+        };
+
+        let expected_summaries = [
+            (invalid.to_string(), false),
+            (oversized.to_string(), false),
+            (transport.to_string(), false),
+            (extraction.to_string(), false),
+            (io_error.to_string(), true),
+        ];
+        let recoverable_items = [invalid, oversized, transport, extraction, io_error]
+            .map(|error| error.into_recoverable().unwrap());
+        let round_trip_summaries = recoverable_items.map(|item| {
+            let back = AdfontesError::from(item);
+            (back.to_string(), std::error::Error::source(&back).is_some())
+        });
+
+        assert!(matches!(
+            safety_result,
+            Err(AdfontesError::SafetyBlock { ref reason }) if reason == "SSRF blocked"
+        ));
+        assert_eq!(round_trip_summaries, expected_summaries);
     }
 }
