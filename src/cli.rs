@@ -134,12 +134,12 @@ where
 
     // Latch one-shot host predicates (such as CPython `check_signals`) so subsequent stop checks
     // continue observing the signal without emitting spurious stderr errors on clean shutdown.
-    let stopped = std::cell::Cell::new(false);
+    let mut stopped = false;
     let outcome = dispatch_command(parsed.command, env, stdin, &mut stdout, || {
-        if !stopped.get() && should_stop() {
-            stopped.set(true);
+        if !stopped && should_stop() {
+            stopped = true;
         }
-        stopped.get()
+        stopped
     });
     match outcome {
         Ok(()) => EXIT_OK,
@@ -282,6 +282,9 @@ fn fetch_target_interruptible<F>(
 where
     F: FnMut() -> bool + ?Sized,
 {
+    if should_stop() {
+        return Ok(FetchOutcome::Interrupted);
+    }
     let runtime = build_async_runtime()?;
     let client = HttpClient::try_new(env.transport_config.clone())?;
     let outcome = block_on_interruptible(

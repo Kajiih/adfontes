@@ -43,28 +43,26 @@ pub fn is_pdf_media_type(media_type: &str) -> bool {
 }
 
 /// Returns `true` if `bytes` contains an ISO 32000-1 §7.5.2 `%PDF-<major>.<minor>` header line
-/// starting within its first 1,024 bytes.
+/// within its first 1,024 bytes.
 #[must_use]
 pub fn has_pdf_magic(bytes: &[u8]) -> bool {
-    let scan_end = bytes.len().min(PDF_MAGIC_SCAN_WINDOW);
-    for offset in 0..scan_end {
-        if let Some(candidate) = bytes.get(offset..)
-            && is_pdf_header_line(candidate)
-        {
-            return true;
-        }
-    }
-    false
+    let window = bytes
+        .get(..bytes.len().min(PDF_MAGIC_SCAN_WINDOW))
+        .unwrap_or_default();
+    (0..window.len()).any(|offset| window.get(offset..).is_some_and(is_pdf_header_line))
 }
 
 /// Returns `true` if `bytes` begins with an ISO 32000-1 §7.5.2 `%PDF-<major>.<minor>` header line
-/// after optional leading ASCII whitespace.
+/// after optional leading ASCII whitespace, all within the first 1,024 bytes.
 #[must_use]
 pub fn starts_with_pdf_magic(bytes: &[u8]) -> bool {
-    let trimmed = bytes
+    let window = bytes
+        .get(..bytes.len().min(PDF_MAGIC_SCAN_WINDOW))
+        .unwrap_or_default();
+    let trimmed = window
         .iter()
         .position(|byte| !byte.is_ascii_whitespace())
-        .and_then(|start| bytes.get(start..))
+        .and_then(|start| window.get(start..))
         .unwrap_or_default();
     is_pdf_header_line(trimmed)
 }
@@ -1323,16 +1321,10 @@ fn is_pdf_header_line(bytes: &[u8]) -> bool {
     };
     // ISO 32000-1 §7.5.2 header line: `%PDF-<major>.<minor>` followed by EOL (rejecting TeX
     // comments such as `%PDF-1.7 compatibility note`).
-    let Some((major, after_major)) = rest.split_first() else {
+    let [major, b'.', minor, after_version @ ..] = rest else {
         return false;
     };
-    let Some((dot, after_dot)) = after_major.split_first() else {
-        return false;
-    };
-    let Some((minor, after_version)) = after_dot.split_first() else {
-        return false;
-    };
-    if !major.is_ascii_digit() || *dot != b'.' || !minor.is_ascii_digit() {
+    if !major.is_ascii_digit() || !minor.is_ascii_digit() {
         return false;
     }
     after_version
@@ -2045,7 +2037,9 @@ mod tests {
     #[case(b"%PDF-1.7\n".to_vec(), true, true)]
     #[case(b"  \t%PDF-2.0  \r\n".to_vec(), true, true)]
     #[case([vec![b'x'; 512], b"%PDF-1.7\r\n".to_vec()].concat(), true, false)]
-    #[case([vec![b'x'; PDF_MAGIC_SCAN_WINDOW + 1], b"%PDF-1.7\n".to_vec()].concat(), false, false)]
+    #[case([vec![b' '; PDF_MAGIC_SCAN_WINDOW], b"%PDF-1.7\n".to_vec()].concat(), false, false)]
+    #[case([b"%PDF-1.7".to_vec(), vec![b' '; PDF_MAGIC_SCAN_WINDOW], b"\n".to_vec()].concat(), false, false)]
+    #[case([vec![b'x'; PDF_MAGIC_SCAN_WINDOW - 4], b"%PDF-1.7\n".to_vec()].concat(), false, false)]
     #[case(b"%PDF-1.7 compatibility note\n".to_vec(), false, false)]
     fn detects_iso_pdf_magic_header_within_window_and_rejects_comments(
         #[case] bytes: Vec<u8>,

@@ -215,15 +215,7 @@ impl<'a> ResolveBudget<'a> {
         accept: Option<&str>,
     ) -> Result<HttpResponse, AdfontesError> {
         self.try_acquire_request_slot(url)?;
-        let result = self.client.get(url, accept, self.pdf_limit).await;
-        match &result {
-            Err(AdfontesError::Transport { detail, .. }) => self.record_transport_error(detail),
-            Err(error @ AdfontesError::PayloadTooLarge { .. }) => {
-                self.record_transport_error(&concise_error_detail(error));
-            }
-            _ => {}
-        }
-        result
+        self.client.get(url, accept, self.pdf_limit).await
     }
 
     fn exhaustion(&self) -> Option<BudgetExhaustion> {
@@ -231,14 +223,6 @@ impl<'a> ResolveBudget<'a> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .exhaustion
-    }
-
-    fn append_last_transport_error(&self, summary: &str) -> String {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match guard.last_transport_error {
-            Some(ref detail) if !detail.is_empty() => format!("{summary} ({detail})"),
-            _ => summary.to_owned(),
-        }
     }
 
     fn try_acquire_request_slot(&self, url: &HttpUrl) -> Result<(), AdfontesError> {
@@ -253,9 +237,6 @@ impl<'a> ResolveBudget<'a> {
         };
         if let Some(kind) = exhausted_kind {
             let detail = guard.exhaustion.get_or_insert(kind).detail();
-            if guard.last_transport_error.is_none() {
-                guard.last_transport_error = Some(detail.clone());
-            }
             drop(guard);
             return Err(AdfontesError::Transport {
                 url: url.as_str().to_owned(),
@@ -265,18 +246,12 @@ impl<'a> ResolveBudget<'a> {
         drop(guard);
         Ok(())
     }
-
-    fn record_transport_error(&self, detail: &str) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.last_transport_error = Some(detail.to_owned());
-    }
 }
 
 #[derive(Default)]
 struct BudgetState {
     requests_made: usize,
     exhaustion: Option<BudgetExhaustion>,
-    last_transport_error: Option<String>,
 }
 
 async fn resolve_url(
@@ -433,9 +408,9 @@ async fn resolve_work(
             declared_bytes: oversized.declared_bytes,
             limit: PayloadSizeLimit::Pdf(oversized.limit),
         }),
-        UnavailableOutcome::TransportFailed(trace) => Err(build_caller_transport_error(
-            caller_id, &trace, budget, config,
-        )),
+        UnavailableOutcome::TransportFailed(trace) => {
+            Err(build_caller_transport_error(caller_id, &trace, config))
+        }
     }
 }
 
@@ -1347,7 +1322,6 @@ fn fallback_metadata_source_url(
 fn build_caller_transport_error(
     caller_id: &ScholarlyId,
     trace: &UnavailableTrace,
-    budget: &ResolveBudget<'_>,
     config: &ResolverConfig,
 ) -> AdfontesError {
     let (url, fallback_prefix, wrap_trace) = match caller_id {
@@ -1398,7 +1372,7 @@ fn build_caller_transport_error(
         ),
     };
     let detail = if trace.failure_summary.is_empty() {
-        budget.append_last_transport_error(fallback_prefix)
+        fallback_prefix.to_owned()
     } else if wrap_trace {
         format!("{fallback_prefix} ({})", trace.failure_summary)
     } else {

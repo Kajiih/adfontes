@@ -528,9 +528,7 @@ impl HttpClient {
                         .contains(&SocketAddr::new(ip, port))
             }
             UrlHost::Domain(domain) => {
-                domain
-                    .trim_end_matches('.')
-                    .eq_ignore_ascii_case(LOCALHOST_NAME)
+                domain.eq_ignore_ascii_case(LOCALHOST_NAME)
                     && self
                         .config
                         .allowed_loopback_addrs
@@ -563,7 +561,6 @@ struct ProxyClientSlots {
     https: Option<CachedProxyClient>,
 }
 
-#[derive(Clone)]
 struct CachedProxyClient {
     raw_url: String,
     client: reqwest::Client,
@@ -969,19 +966,13 @@ fn extract_content_encoding_tokens(
 }
 
 fn extract_content_type(headers: &HeaderMap) -> Option<String> {
-    let mut combined = String::new();
-    for value in headers.get_all(CONTENT_TYPE) {
-        if let Ok(text) = value.to_str() {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                if !combined.is_empty() {
-                    combined.push_str(", ");
-                }
-                combined.push_str(trimmed);
-            }
-        }
-    }
-    (!combined.is_empty()).then_some(combined)
+    headers
+        .get_all(CONTENT_TYPE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .map(str::trim)
+        .rfind(|trimmed| !trimmed.is_empty())
+        .map(str::to_owned)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1235,7 +1226,7 @@ fn parse_http_proxy_url(raw_proxy: &str) -> Result<reqwest::Url, AdfontesError> 
         .and_then(|rest| rest.strip_prefix("://"));
     let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
     let has_ambiguous_at = raw_proxy.matches('@').count() > usize::from(has_userinfo);
-    if after_scheme.is_none_or(|rest| rest.starts_with('/'))
+    if after_scheme.is_none_or(|rest| rest.starts_with(['/', '\\']))
         || parsed.host_str().is_none_or(str::is_empty)
         || has_ambiguous_at
     {
@@ -2288,5 +2279,22 @@ mod tests {
                 idle_timeout: Duration::from_secs(20),
             }
         );
+    }
+
+    #[test]
+    fn extract_content_type_takes_last_non_empty_header_on_duplicates() {
+        let mut headers = HeaderMap::new();
+        headers.append(CONTENT_TYPE, "text/plain".parse().unwrap());
+        headers.append(
+            CONTENT_TYPE,
+            "application/pdf; charset=binary".parse().unwrap(),
+        );
+        headers.append(CONTENT_TYPE, "   ".parse().unwrap());
+
+        assert_eq!(
+            extract_content_type(&headers).as_deref(),
+            Some("application/pdf; charset=binary")
+        );
+        assert!(parse_http_proxy_url(r"http://\proxy.corp:8080").is_err());
     }
 }
