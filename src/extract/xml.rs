@@ -582,30 +582,23 @@ fn select_jats_abstract_node<'a, 'input>(
 }
 
 fn render_jats_appendices(back: Node<'_, '_>) -> String {
+    const APPENDIX_HEADING_LEVEL: usize = 2;
+
     let mut out = String::new();
-    let mut stack = Vec::new();
+    let mut appendices = Vec::new();
     for app in back
         .children()
         .filter(|node| node.has_tag_name(TAG_APP_GROUP) || node.has_tag_name(TAG_APP))
     {
         if app.has_tag_name(TAG_APP_GROUP) {
-            for child in app.children().filter(|node| node.has_tag_name(TAG_APP)) {
-                stack.push(JatsStep {
-                    node: child,
-                    heading_level: 2,
-                });
-            }
+            appendices.extend(app.children().filter(|node| node.has_tag_name(TAG_APP)));
         } else {
-            stack.push(JatsStep {
-                node: app,
-                heading_level: 2,
-            });
+            appendices.push(app);
         }
     }
-    stack.reverse();
-    while let Some(step) = stack.pop() {
-        emit_jats_section_heading(step.node, step.heading_level, &mut out);
-        let body = render_jats_container(step.node, step.heading_level + 1);
+    for app in appendices {
+        emit_jats_section_heading(app, APPENDIX_HEADING_LEVEL, &mut out);
+        let body = render_jats_container(app, APPENDIX_HEADING_LEVEL + 1);
         if !body.is_empty() {
             out.push_str(&body);
             out.push_str("\n\n");
@@ -962,73 +955,62 @@ fn append_inline_xml(root: Node<'_, '_>, out: &mut String) {
                     non_ws_emitted = non_ws_emitted.saturating_add(1);
                 }
             }
-            InlineStep::Node(child) => {
-                if child.is_text() {
-                    if let Some(text) = child.text() {
-                        push_inline_str(out, text, &mut non_ws_emitted);
-                    }
-                    continue;
-                }
-                if !child.is_element() {
-                    continue;
-                }
-                match child.tag_name().name() {
-                    "inline-formula" => {
-                        let formula = extract_jats_formula(child);
-                        if !formula.is_empty() {
-                            push_inline_math(out, &formula);
-                            non_ws_emitted = non_ws_emitted.saturating_add(1);
-                        }
-                    }
-                    TAG_DISP_FORMULA => {
-                        let formula = extract_jats_formula(child);
-                        if !formula.is_empty() {
-                            out.push_str(" $$");
-                            out.push_str(&formula);
-                            out.push_str("$$ ");
-                            non_ws_emitted = non_ws_emitted.saturating_add(1);
-                        }
-                    }
-                    TAG_TEX_MATH => {
-                        let formula = sanitize_inline_text(&collect_raw_text(child));
-                        if !formula.is_empty() {
-                            push_inline_math(out, &formula);
-                            non_ws_emitted = non_ws_emitted.saturating_add(1);
-                        }
-                    }
-                    "tt" | "monospace" | TAG_CODE => {
-                        let code = sanitize_inline_text(&collect_raw_text(child));
-                        if !code.is_empty() {
-                            push_inline_code(out, &code);
-                            non_ws_emitted = non_ws_emitted.saturating_add(1);
-                        }
-                    }
-                    "xref" => {
-                        if let Some(target) = child
-                            .attribute("target")
-                            .map(str::trim)
-                            .filter(|val| !val.is_empty())
-                        {
-                            stack.push(InlineStep::EndXref {
-                                non_ws_at_start: non_ws_emitted,
-                                target,
-                            });
-                        }
-                        push_inline_children_reversed(child, &mut stack);
-                    }
-                    "sup" => {
-                        out.push('^');
+            InlineStep::Element(child) => match child.tag_name().name() {
+                "inline-formula" => {
+                    let formula = extract_jats_formula(child);
+                    if !formula.is_empty() {
+                        push_inline_math(out, &formula);
                         non_ws_emitted = non_ws_emitted.saturating_add(1);
-                        push_inline_children_reversed(child, &mut stack);
                     }
-                    "sub" => {
-                        out.push('_');
-                        non_ws_emitted = non_ws_emitted.saturating_add(1);
-                        push_inline_children_reversed(child, &mut stack);
-                    }
-                    _ => push_inline_children_reversed(child, &mut stack),
                 }
-            }
+                TAG_DISP_FORMULA => {
+                    let formula = extract_jats_formula(child);
+                    if !formula.is_empty() {
+                        out.push_str(" $$");
+                        out.push_str(&formula);
+                        out.push_str("$$ ");
+                        non_ws_emitted = non_ws_emitted.saturating_add(1);
+                    }
+                }
+                TAG_TEX_MATH => {
+                    let formula = sanitize_inline_text(&collect_raw_text(child));
+                    if !formula.is_empty() {
+                        push_inline_math(out, &formula);
+                        non_ws_emitted = non_ws_emitted.saturating_add(1);
+                    }
+                }
+                "tt" | "monospace" | TAG_CODE => {
+                    let code = sanitize_inline_text(&collect_raw_text(child));
+                    if !code.is_empty() {
+                        push_inline_code(out, &code);
+                        non_ws_emitted = non_ws_emitted.saturating_add(1);
+                    }
+                }
+                "xref" => {
+                    if let Some(target) = child
+                        .attribute("target")
+                        .map(str::trim)
+                        .filter(|val| !val.is_empty())
+                    {
+                        stack.push(InlineStep::EndXref {
+                            non_ws_at_start: non_ws_emitted,
+                            target,
+                        });
+                    }
+                    push_inline_children_reversed(child, &mut stack);
+                }
+                "sup" => {
+                    out.push('^');
+                    non_ws_emitted = non_ws_emitted.saturating_add(1);
+                    push_inline_children_reversed(child, &mut stack);
+                }
+                "sub" => {
+                    out.push('_');
+                    non_ws_emitted = non_ws_emitted.saturating_add(1);
+                    push_inline_children_reversed(child, &mut stack);
+                }
+                _ => push_inline_children_reversed(child, &mut stack),
+            },
         }
     }
 }
@@ -1041,7 +1023,7 @@ fn push_inline_str(out: &mut String, text: &str, non_ws_emitted: &mut usize) {
 }
 
 enum InlineStep<'a, 'input> {
-    Node(Node<'a, 'input>),
+    Element(Node<'a, 'input>),
     Text(&'a str),
     EndXref {
         non_ws_at_start: usize,
@@ -1059,7 +1041,7 @@ fn push_inline_children_reversed<'a, 'input>(
                 stack.push(InlineStep::Text(text));
             }
         } else if child.is_element() {
-            stack.push(InlineStep::Node(child));
+            stack.push(InlineStep::Element(child));
         }
     }
 }

@@ -17,10 +17,68 @@ const KW_CLIP: &str = "clip";
 const KW_HIDDEN: &str = "hidden";
 const KW_NONE: &str = "none";
 const KW_VISIBLE: &str = "visible";
+const FN_RECT: &str = "rect";
 const CSS_BOX_EDGE_COUNT: usize = 4;
 const CSS_SCALE3D_ARG_COUNT: usize = 3;
 
 const CSS_GLOBAL_KEYWORDS: &[&str] = &["initial", "inherit", "unset", "revert", "revert-layer"];
+const DISPLAY_VISIBLE_KEYWORDS: &[&str] = &[
+    "block",
+    "inline",
+    "inline-block",
+    "flex",
+    "inline-flex",
+    "grid",
+    "inline-grid",
+    "table",
+    "inline-table",
+    "table-row",
+    "table-cell",
+    "table-row-group",
+    "table-header-group",
+    "table-footer-group",
+    "table-column",
+    "table-column-group",
+    "table-caption",
+    "list-item",
+    "contents",
+    "flow-root",
+    "run-in",
+];
+const FONT_SIZE_KEYWORDS: &[&str] = &[
+    "xx-small",
+    "x-small",
+    "small",
+    "medium",
+    "large",
+    "x-large",
+    "xx-large",
+    "xxx-large",
+    "smaller",
+    "larger",
+];
+const BOX_SIZE_KEYWORDS: &[&str] = &[KW_AUTO, "min-content", "max-content", "fit-content"];
+const MAX_BOX_SIZE_KEYWORDS: &[&str] = &[KW_NONE, "min-content", "max-content", "fit-content"];
+const CSS_MATH_FUNCTIONS: &[&str] = &["calc", "min", "max", "clamp", "var"];
+const TRANSFORM_OTHER_FUNCTIONS: &[&str] = &[
+    "scalez",
+    "translate",
+    "translatex",
+    "translatey",
+    "translatez",
+    "translate3d",
+    "rotate",
+    "rotatex",
+    "rotatey",
+    "rotatez",
+    "rotate3d",
+    "skew",
+    "skewx",
+    "skewy",
+    "matrix",
+    "matrix3d",
+    "perspective",
+];
 const GEOMETRY_BOX_KEYWORDS: &[&str] = &[
     "border-box",
     "padding-box",
@@ -31,23 +89,23 @@ const GEOMETRY_BOX_KEYWORDS: &[&str] = &[
     "view-box",
 ];
 
-const BIT_DISPLAY: u32 = 1 << 0;
-const BIT_VISIBILITY: u32 = 1 << 1;
-const BIT_CONTENT_VISIBILITY: u32 = 1 << 2;
-const BIT_OPACITY: u32 = 1 << 3;
-const BIT_FONT_SIZE: u32 = 1 << 4;
-const BIT_COLOR: u32 = 1 << 5;
-const BIT_TRANSFORM: u32 = 1 << 6;
-const BIT_CLIP_PATH: u32 = 1 << 7;
-const BIT_POSITION: u32 = 1 << 8;
-const BIT_CLIP: u32 = 1 << 9;
-const BIT_WIDTH: u32 = 1 << 10;
-const BIT_MAX_WIDTH: u32 = 1 << 11;
-const BIT_HEIGHT: u32 = 1 << 12;
-const BIT_MAX_HEIGHT: u32 = 1 << 13;
-const BIT_OVERFLOW_X: u32 = 1 << 14;
-const BIT_OVERFLOW_Y: u32 = 1 << 15;
-const DIRECT_HIDE_BITS: u32 = BIT_DISPLAY
+const BIT_DISPLAY: u16 = 1 << 0;
+const BIT_VISIBILITY: u16 = 1 << 1;
+const BIT_CONTENT_VISIBILITY: u16 = 1 << 2;
+const BIT_OPACITY: u16 = 1 << 3;
+const BIT_FONT_SIZE: u16 = 1 << 4;
+const BIT_COLOR: u16 = 1 << 5;
+const BIT_TRANSFORM: u16 = 1 << 6;
+const BIT_CLIP_PATH: u16 = 1 << 7;
+const BIT_POSITION: u16 = 1 << 8;
+const BIT_CLIP: u16 = 1 << 9;
+const BIT_WIDTH: u16 = 1 << 10;
+const BIT_MAX_WIDTH: u16 = 1 << 11;
+const BIT_HEIGHT: u16 = 1 << 12;
+const BIT_MAX_HEIGHT: u16 = 1 << 13;
+const BIT_OVERFLOW_X: u16 = 1 << 14;
+const BIT_OVERFLOW_Y: u16 = 1 << 15;
+const DIRECT_HIDE_BITS: u16 = BIT_DISPLAY
     | BIT_VISIBILITY
     | BIT_CONTENT_VISIBILITY
     | BIT_OPACITY
@@ -69,8 +127,8 @@ pub(super) fn is_hidden_inline_style(style: &str) -> bool {
 
 #[derive(Default)]
 struct InlineStyleCascade {
-    hidden: u32,
-    important: u32,
+    hidden: u16,
+    important: u16,
 }
 
 impl InlineStyleCascade {
@@ -106,7 +164,7 @@ impl InlineStyleCascade {
         Ok(())
     }
 
-    const fn set(&mut self, bit: u32, is_hidden: bool, is_important: bool) {
+    const fn set(&mut self, bit: u16, is_hidden: bool, is_important: bool) {
         if is_important || (self.important & bit) == 0 {
             if is_hidden {
                 self.hidden |= bit;
@@ -131,7 +189,7 @@ impl InlineStyleCascade {
 
 enum CssUpdate {
     Single {
-        bit: u32,
+        bit: u16,
         hidden: bool,
     },
     Overflow {
@@ -147,7 +205,7 @@ fn parse_css_update(
     let (bit, hidden) = match property_name {
         "display" => (
             BIT_DISPLAY,
-            input.expect_ident()?.eq_ignore_ascii_case(KW_NONE),
+            parse_keyword_hiding(input, &[KW_NONE], DISPLAY_VISIBLE_KEYWORDS)?,
         ),
         "visibility" => (
             BIT_VISIBILITY,
@@ -168,11 +226,26 @@ fn parse_css_update(
                 _ => return Err(ParseError::unexpected_token()),
             },
         ),
-        "font-size" => (BIT_FONT_SIZE, parse_non_negative_dimension(input, false)?),
-        "width" => (BIT_WIDTH, parse_non_negative_dimension(input, false)?),
-        "max-width" => (BIT_MAX_WIDTH, parse_non_negative_dimension(input, true)?),
-        "height" => (BIT_HEIGHT, parse_non_negative_dimension(input, false)?),
-        "max-height" => (BIT_MAX_HEIGHT, parse_non_negative_dimension(input, true)?),
+        "font-size" => (
+            BIT_FONT_SIZE,
+            parse_non_negative_dimension(input, DimensionKind::Font)?,
+        ),
+        "width" => (
+            BIT_WIDTH,
+            parse_non_negative_dimension(input, DimensionKind::Box)?,
+        ),
+        "max-width" => (
+            BIT_MAX_WIDTH,
+            parse_non_negative_dimension(input, DimensionKind::MaxBox)?,
+        ),
+        "height" => (
+            BIT_HEIGHT,
+            parse_non_negative_dimension(input, DimensionKind::Box)?,
+        ),
+        "max-height" => (
+            BIT_MAX_HEIGHT,
+            parse_non_negative_dimension(input, DimensionKind::MaxBox)?,
+        ),
         "color" => (BIT_COLOR, is_transparent_css_color(input)?),
         "transform" => (BIT_TRANSFORM, parse_transform_hidden(input)?),
         "clip-path" => (BIT_CLIP_PATH, parse_hidden_clip_path(input)?),
@@ -203,17 +276,27 @@ fn parse_css_update(
     Ok(CssUpdate::Single { bit, hidden })
 }
 
+#[derive(Clone, Copy)]
+enum DimensionKind {
+    Font,
+    Box,
+    MaxBox,
+}
+
 fn parse_non_negative_dimension(
     input: &mut CssParser<'_>,
-    is_max_bound: bool,
+    kind: DimensionKind,
 ) -> Result<bool, ParseError<()>> {
+    let allowed_keywords = match kind {
+        DimensionKind::Font => FONT_SIZE_KEYWORDS,
+        DimensionKind::Box => BOX_SIZE_KEYWORDS,
+        DimensionKind::MaxBox => MAX_BOX_SIZE_KEYWORDS,
+    };
     match input.next()? {
-        Token::Ident(ident) => {
-            if (!is_max_bound && ident.eq_ignore_ascii_case(KW_NONE))
-                || (is_max_bound && ident.eq_ignore_ascii_case(KW_AUTO))
-            {
-                return Err(ParseError::unexpected_token());
-            }
+        Token::Ident(ident)
+            if matches_keyword(ident, allowed_keywords)
+                || matches_keyword(ident, CSS_GLOBAL_KEYWORDS) =>
+        {
             Ok(false)
         }
         Token::Number { value, .. } if *value == 0.0 => Ok(true),
@@ -221,7 +304,11 @@ fn parse_non_negative_dimension(
         Token::Percentage { unit_value, .. } if unit_value.is_finite() && *unit_value >= 0.0 => {
             Ok(*unit_value == 0.0)
         }
-        Token::Function(_) => {
+        Token::Function(name)
+            if matches_keyword(name, CSS_MATH_FUNCTIONS)
+                || (!matches!(kind, DimensionKind::Font)
+                    && name.eq_ignore_ascii_case("fit-content")) =>
+        {
             input.parse_nested_block(consume_non_empty_valid_tokens)?;
             Ok(false)
         }
@@ -283,8 +370,10 @@ fn parse_transform_hidden(input: &mut CssParser<'_>) -> Result<bool, ParseError<
                     zero_scale |= input.parse_nested_block(|nested| {
                         parse_scale_args(nested, CSS_SCALE3D_ARG_COUNT, CSS_SCALE3D_ARG_COUNT)
                     })?;
-                } else {
+                } else if matches_keyword(name, TRANSFORM_OTHER_FUNCTIONS) {
                     input.parse_nested_block(consume_non_empty_valid_tokens)?;
+                } else {
+                    return Err(ParseError::unexpected_token());
                 }
             }
             _ => return Err(ParseError::unexpected_token()),
@@ -306,9 +395,6 @@ fn parse_scale_args(
     let mut zero_xy = false;
     loop {
         if count > 0 {
-            if nested.is_exhausted() {
-                break;
-            }
             nested.expect_comma()?;
         }
         if count >= max_args {
@@ -385,10 +471,11 @@ fn parse_clip_path_shape(
     match shape_name {
         "inset" => input.parse_nested_block(parse_inset_collapsed),
         "circle" => input.parse_nested_block(parse_circle_collapsed),
-        _ => {
+        "ellipse" | "polygon" | "path" | FN_RECT | "xywh" | "shape" => {
             input.parse_nested_block(consume_non_empty_valid_tokens)?;
             Ok(false)
         }
+        _ => Err(ParseError::unexpected_token()),
     }
 }
 
@@ -474,7 +561,7 @@ fn parse_zero_clip_rect(input: &mut CssParser<'_>) -> Result<bool, ParseError<()
         {
             return Ok(false);
         }
-        Token::Function(name) if name.eq_ignore_ascii_case("rect") => {}
+        Token::Function(name) if name.eq_ignore_ascii_case(FN_RECT) => {}
         _ => return Err(ParseError::unexpected_token()),
     }
     input.parse_nested_block(|nested| {
@@ -634,8 +721,16 @@ mod tests {
     }
 
     #[rstest]
+    #[case("display: none; display: bogus")]
     #[case("visibility: hidden; visibility: bogus")]
     #[case("content-visibility: hidden; content-visibility: bogus")]
+    #[case("font-size: 0; font-size: bogus")]
+    #[case("font-size: 0; font-size: auto")]
+    #[case("font-size: 0; font-size: bogus(1px)")]
+    #[case("height: 0; overflow: hidden; height: bogus")]
+    #[case("max-height: 0; overflow: hidden; max-height: bogus")]
+    #[case("transform: scale(0); transform: bogus(1)")]
+    #[case("clip-path: circle(0); clip-path: bogus(1)")]
     #[case("clip-path: circle(0); clip-path: circle(bogus-unit)")]
     #[case("position: absolute; clip: rect(0, 0, 0, 0); clip: rect(10%, 10%, 10%, 10%)")]
     fn ignores_malformed_overrides_after_hiding(#[case] style: &str) {

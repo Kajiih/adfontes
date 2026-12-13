@@ -26,7 +26,7 @@ pub struct ExtractedText {
     pub markdown: String,
 }
 
-/// Collapses ASCII whitespace and control characters into single spaces and trims ends.
+/// Collapses Unicode whitespace and control characters into single spaces and trims ends.
 #[must_use]
 pub fn sanitize_inline_text(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
