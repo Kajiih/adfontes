@@ -8,8 +8,6 @@
 
 architecture_component!(Architecture);
 
-use strum::{AsRefStr, Display, EnumString, VariantArray};
-
 macro_rules! define_submodules {
     ($(
         $sub:ident => [ $( $sub_dep:ident ),* $(,)? ] $( (modules: { $($nested:tt)* }) )?
@@ -58,25 +56,34 @@ macro_rules! define_architecture {
             $( (modules: { $($mods:tt)* }) )?
     ),* $(,)?) => {
         /// Architectural components representing bounded functional units across `adfontes`.
-        #[derive(
-            Debug,
-            Clone,
-            Copy,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            Display,
-            EnumString,
-            AsRefStr,
-            VariantArray,
-        )]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum ArchitectureComponent {
             $(
                 $(#[$meta])*
                 $node,
             )*
+        }
+
+        impl ArchitectureComponent {
+            /// Returns every declared [`ArchitectureComponent`] in topological order.
+            #[must_use]
+            pub const fn all() -> &'static [Self] {
+                &[$( Self::$node, )*]
+            }
+
+            /// Returns the `PascalCase` variant name for this component.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$node => stringify!($node), )*
+                }
+            }
+        }
+
+        impl AsRef<str> for ArchitectureComponent {
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
         }
 
         const _: () = {
@@ -102,7 +109,7 @@ macro_rules! define_architecture {
 
 define_architecture! {
     /// Architectural component catalog and compile-time DAG assertions (`architecture`).
-    Architecture => [] (owns_external: ["strum"]),
+    Architecture => [],
     /// Validated scholarly identifiers, URLs, page spans, and document domain models (`model`).
     Model        => [] (owns_external: ["thiserror", "url", "percent_encoding"]),
     /// Bounded pure-Rust gzip/deflate decompression and `tar` unpacking (`archive`).
@@ -144,12 +151,4 @@ define_architecture! {
     Cli          => [Mcp, Stage, Resolve, Transport, Model] (owns_external: ["clap"]),
     /// Thin binary executable entrypoint (`src/bin/adfontes.rs`).
     Bin          => [Cli],
-}
-
-impl ArchitectureComponent {
-    /// Returns every declared [`ArchitectureComponent`] in topological order.
-    #[must_use]
-    pub const fn all() -> &'static [Self] {
-        Self::VARIANTS
-    }
 }
