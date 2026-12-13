@@ -116,7 +116,13 @@ url = "2.5"
 indoc = "2.0"
 insta = "1.49"
 pretty_assertions = "1.4"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 rstest = "0.29"
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "std",
+    "tls12"
+] }
 tempfile = "3.27"
 wiremock = "0.6"
 

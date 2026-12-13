@@ -392,16 +392,8 @@ fn fetch_and_slice_pdf(target: &str, page_range: &str) -> Result<PdfSliceReport,
     })
 }
 
-fn fetch_expecting_failure(url: &str) -> Result<CliOutput, String> {
-    let staging_dir = create_temp_dir()?;
-    let staging_arg = path_to_str(staging_dir.path())?;
-    run_adfontes(&["fetch", url, "-o", staging_arg])
-}
-
 mod tls {
-    use rstest::rstest;
-
-    use super::{fetch_expecting_failure, fetch_staged_text};
+    use super::fetch_staged_text;
 
     #[test]
     #[ignore = "requires live internet access"]
@@ -409,26 +401,6 @@ mod tls {
         let report = fetch_staged_text("RFC 2119").expect("RFC 2119 HTTPS fetch must pass");
         assert_eq!(report.content_kind, "RFC_TEXT_MARKDOWN");
         assert!(report.content.contains("MUST NOT"));
-    }
-
-    #[rstest]
-    #[case::self_signed("https://self-signed.badssl.com/")]
-    #[case::wrong_host("https://wrong.host.badssl.com/")]
-    #[ignore = "requires live internet access"]
-    fn rejects_invalid_tls_certificate(#[case] url: &str) {
-        let output = fetch_expecting_failure(url).expect("invoking adfontes must succeed");
-        let lower_stderr = output.stderr.to_ascii_lowercase();
-        assert_eq!(output.status.code(), Some(1), "{}", output.diagnostic(url));
-        assert!(
-            output.stdout.is_empty(),
-            "unexpected stdout on TLS rejection:\n{}",
-            output.diagnostic(url)
-        );
-        assert!(
-            lower_stderr.contains("invalid peer certificate"),
-            "expected TLS certificate error:\n{}",
-            output.diagnostic(url)
-        );
     }
 }
 

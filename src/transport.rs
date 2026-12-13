@@ -1497,11 +1497,13 @@ fn encoding_from_content_type(content_type: &str) -> &'static Encoding {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead as _, BufReader, Write as _};
-    use std::net::{SocketAddr, TcpListener};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
 
+    use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
     use rstest::rstest;
+    use rustls::{ServerConfig, ServerConnection};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2296,5 +2298,140 @@ mod tests {
             Some("application/pdf; charset=binary")
         );
         assert!(parse_http_proxy_url(r"http://\proxy.corp:8080").is_err());
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct SelfSignedTlsOutcome {
+        saw_handshake: bool,
+        handshake_rejected: bool,
+    }
+
+    struct SelfSignedTlsState {
+        server_config: Arc<ServerConfig>,
+        shutdown: AtomicBool,
+        saw_handshake: AtomicBool,
+        handshake_rejected: AtomicBool,
+    }
+
+    struct SelfSignedTlsServer {
+        address: SocketAddr,
+        state: Arc<SelfSignedTlsState>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl SelfSignedTlsServer {
+        fn start() -> Self {
+            const LOOPBACK_IPV4: &str = "127.0.0.1";
+
+            let mut parameters = CertificateParams::new(vec![LOOPBACK_IPV4.to_owned()]).unwrap();
+            parameters.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            let key_pair = KeyPair::generate().unwrap();
+            let certificate = parameters.self_signed(&key_pair).unwrap();
+            let server_config = Arc::new(
+                ServerConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate.into()], key_pair.into())
+                .unwrap(),
+            );
+
+            let listener = TcpListener::bind((LOOPBACK_IPV4, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let state = Arc::new(SelfSignedTlsState {
+                server_config,
+                shutdown: AtomicBool::new(false),
+                saw_handshake: AtomicBool::new(false),
+                handshake_rejected: AtomicBool::new(false),
+            });
+            let worker_state = Arc::clone(&state);
+            let handle = thread::spawn(move || {
+                serve_self_signed_tls(&listener, &worker_state);
+            });
+
+            Self {
+                address,
+                state,
+                handle: Some(handle),
+            }
+        }
+
+        fn finish(mut self) -> SelfSignedTlsOutcome {
+            self.stop_and_join();
+            SelfSignedTlsOutcome {
+                saw_handshake: self.state.saw_handshake.load(Ordering::Acquire),
+                handshake_rejected: self.state.handshake_rejected.load(Ordering::Acquire),
+            }
+        }
+
+        fn stop_and_join(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                self.state.shutdown.store(true, Ordering::Release);
+                let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for SelfSignedTlsServer {
+        fn drop(&mut self) {
+            self.stop_and_join();
+        }
+    }
+
+    fn serve_self_signed_tls(listener: &TcpListener, state: &SelfSignedTlsState) {
+        const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+        while !state.shutdown.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            if state.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+            let Ok(mut connection) = ServerConnection::new(Arc::clone(&state.server_config)) else {
+                return;
+            };
+            state.saw_handshake.store(true, Ordering::Release);
+            if connection.complete_io(&mut stream).is_err() {
+                state.handshake_rejected.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejects_untrusted_self_signed_tls_certificate() {
+        const LOOPBACK_BUFFER_BYTES: usize = 4096;
+
+        let server = SelfSignedTlsServer::start();
+        let client = loopback_client(&[server.address], LOOPBACK_BUFFER_BYTES);
+        let url = HttpUrl::parse(&format!("https://{}/", server.address)).unwrap();
+
+        let failure = client
+            .get(&url, None, PdfByteLimit::DEFAULT)
+            .await
+            .unwrap_err();
+        drop(client);
+        let outcome = server.finish();
+
+        assert_eq!(
+            outcome,
+            SelfSignedTlsOutcome {
+                saw_handshake: true,
+                handshake_rejected: true,
+            }
+        );
+        assert!(
+            matches!(
+                failure,
+                AdfontesError::Transport { ref detail, .. }
+                    if detail.to_ascii_lowercase().contains("invalid peer certificate")
+            ),
+            "expected TLS certificate rejection, got: {failure}"
+        );
     }
 }
