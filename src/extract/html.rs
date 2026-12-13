@@ -6,10 +6,20 @@
 //! `clean_html_fragment` while stripping boilerplate, HTML comments, hidden controls, and
 //! `cssparser`-validated invisible prompt-injection vectors.
 
+use std::borrow::Cow;
+use std::cell::{Cell, Ref};
 use std::fmt::Write as _;
+use std::rc::Rc;
 
+use html5ever::buffer_queue::BufferQueue;
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
+use html5ever::tree_builder::{
+    ElementFlags, NodeOrText, QuirksMode, TreeBuilder, TreeBuilderOpts, TreeSink,
+};
+use html5ever::{Attribute, QualName, TokenizerResult};
 use scraper::node::{Element, Node};
-use scraper::{ElementRef, Html};
+use scraper::{ElementRef, Html, HtmlTreeSink};
 
 use super::css::is_hidden_inline_style;
 use super::markdown::{
@@ -17,8 +27,26 @@ use super::markdown::{
     push_fenced_code_block, push_inline_code, push_inline_math, push_markdown_blockquote,
     render_gfm_table, sanitize_code_language, sanitize_inline_text,
 };
+use crate::model::AdfontesError;
+
+const HTML_FORMAT_LABEL: &str = "HTML";
+/// Matches Blink's HTML DOM nesting cap; bounds quadratic `html5ever` open-element stack walks.
+const MAX_HTML_DOM_DEPTH: u32 = 512;
+/// Bounds total DOM nodes allocated per document (covers 16 MiB specifications such as WHATWG HTML
+/// while capping formatting-element amplification).
+const MAX_HTML_DOM_NODES: usize = 1_000_000;
+/// Bounds cumulative element attributes allocated per document (7.6× WHATWG HTML's ~262k attributes
+/// while capping formatting-element attribute-list cloning amplification).
+const MAX_HTML_DOM_ATTRIBUTES: usize = 2_000_000;
+/// Bounds total DOM nodes allocated when sanitizing inline metadata HTML fragments.
+const MAX_HTML_FRAGMENT_NODES: usize = 100_000;
+/// Bounds cumulative element attributes allocated when sanitizing inline metadata HTML fragments.
+const MAX_HTML_FRAGMENT_ATTRIBUTES: usize = 200_000;
+const HTML_PARSE_CHUNK_BYTES: usize = 4 * 1024;
+const HTML_DEPTH_CACHE_SIZE: usize = 4;
 
 const TAG_BR: &str = "br";
+const TAG_BODY: &str = "body";
 const TAG_HORIZONTAL_RULE: &str = "hr";
 const TAG_PRE: &str = "pre";
 const TAG_LI: &str = "li";
@@ -64,33 +92,50 @@ const BLOCK_NEWLINE_TAGS: &[&str] = &[
 ];
 
 /// Extracts clean, math-preserving Markdown and document title from raw HTML5.
-#[must_use]
-pub fn extract_html_to_markdown(html: &str) -> ExtractedText {
-    let document = Html::parse_document(html);
-    let title = extract_html_title(&document);
-    let root_elem = select_content_root(&document);
-
-    let mut state = HtmlRenderState::new();
-    state.walk_element(root_elem, true);
-
-    ExtractedText {
-        title,
-        markdown: normalize_markdown_spacing(&state.into_output()),
-    }
+///
+/// Enforces incremental DOM nesting-depth (`512` levels), node-count (`1,000,000` nodes), and
+/// cumulative attribute-count (`2,000,000` attributes) limits during `html5ever` parsing so
+/// pathological nesting or active-formatting amplification fails fast without quadratic CPU or
+/// multi-gigabyte memory growth.
+///
+/// # Errors
+///
+/// Returns [`AdfontesError::Extraction`] when the HTML DOM exceeds nesting-depth, node-count, or
+/// attribute-count limits.
+pub fn extract_html_to_markdown(html: &str) -> Result<ExtractedText, AdfontesError> {
+    extract_html_with_limits(
+        html,
+        HtmlParseLimits {
+            depth: MAX_HTML_DOM_DEPTH,
+            nodes: MAX_HTML_DOM_NODES,
+            attributes: MAX_HTML_DOM_ATTRIBUTES,
+        },
+    )
 }
 
 /// Sanitizes an HTML or JATS inline markup snippet into clean single-line text.
 ///
-/// Decodes HTML entities once via `html5ever`, skips `<script>`, `<style>`, `<noscript>`,
-/// `<template>`, and hidden elements, preserves spaces at block/break boundaries, and collapses
-/// whitespace without stripping decoded `<` or `>` math inequalities such as `"p < 0.05"`.
+/// Decodes HTML entities once via `html5ever` under bounded DOM depth (`512`), node-count
+/// (`100,000`), and attribute-count (`200,000`) limits (returning an empty string if a malformed
+/// metadata fragment exceeds any bound), skips `<script>`, `<style>`, `<noscript>`, `<template>`,
+/// and hidden elements, preserves spaces at block/break boundaries, and collapses whitespace
+/// without stripping decoded `<` or `>` math inequalities such as `"p < 0.05"`.
 ///
 /// Parsed under WHATWG HTML5 fragment rules, so self-closing `/>` syntax on non-void tags such as
 /// `<aside/>` or `<span style="display:none"/>` opens an HTML element rather than acting as an XML
 /// empty element.
 #[must_use]
 pub fn clean_html_fragment(fragment: &str) -> String {
-    let parsed = Html::parse_fragment(fragment);
+    let Ok(parsed) = parse_html_fragment_bounded(
+        fragment,
+        HtmlParseLimits {
+            depth: MAX_HTML_DOM_DEPTH,
+            nodes: MAX_HTML_FRAGMENT_NODES,
+            attributes: MAX_HTML_FRAGMENT_ATTRIBUTES,
+        },
+    ) else {
+        return String::new();
+    };
     let mut output = String::new();
     let mut stack: Vec<WalkStep<'_>> = Vec::new();
     for child in parsed.tree.root().children().rev() {
@@ -121,6 +166,23 @@ pub fn clean_html_fragment(fragment: &str) -> String {
     }
 
     sanitize_inline_text(&output)
+}
+
+fn extract_html_with_limits(
+    html: &str,
+    limits: HtmlParseLimits,
+) -> Result<ExtractedText, AdfontesError> {
+    let document = parse_html_document_bounded(html, limits).map_err(HtmlParseLimit::into_error)?;
+    let title = extract_html_title(&document);
+    let root_elem = select_content_root(&document);
+
+    let mut state = HtmlRenderState::new();
+    state.walk_element(root_elem, true);
+
+    Ok(ExtractedText {
+        title,
+        markdown: normalize_markdown_spacing(&state.into_output()),
+    })
 }
 
 struct HtmlRenderState {
@@ -652,7 +714,7 @@ fn score_visible_root_candidates(root: ElementRef<'_>) -> RootCandidates<'_> {
                     update_best_candidate(&mut candidates.best_article, candidate);
                 } else if name == "main" {
                     update_best_candidate(&mut candidates.best_main, candidate);
-                } else if name == "body" {
+                } else if name == TAG_BODY {
                     update_best_candidate(&mut candidates.visible_body, candidate);
                 }
             }
@@ -1108,6 +1170,500 @@ fn is_scheme_less_relative_href(href: &str) -> bool {
     !before_delim.contains(':')
 }
 
+fn parse_html_document_bounded(
+    html: &str,
+    limits: HtmlParseLimits,
+) -> Result<Html, HtmlParseLimit> {
+    let exceeded = Rc::new(Cell::new(None));
+    let sink = BoundedHtmlTreeSink::new(Html::new_document(), limits, Rc::clone(&exceeded));
+    let tree_builder = TreeBuilder::new(sink, TreeBuilderOpts::default());
+    drive_bounded_tokenizer(html, tree_builder, TokenizerOpts::default(), &exceeded)
+}
+
+fn parse_html_fragment_bounded(
+    fragment: &str,
+    limits: HtmlParseLimits,
+) -> Result<Html, HtmlParseLimit> {
+    let exceeded = Rc::new(Cell::new(None));
+    let sink = BoundedHtmlTreeSink::new(Html::new_fragment(), limits, Rc::clone(&exceeded));
+    let context_name = QualName::new(
+        None,
+        html5ever::ns!(html),
+        html5ever::LocalName::from(TAG_BODY),
+    );
+    let context_elem = html5ever::tree_builder::create_element(&sink, context_name, Vec::new());
+    let tree_builder =
+        TreeBuilder::new_for_fragment(sink, context_elem, None, TreeBuilderOpts::default());
+    let tokenizer_opts = TokenizerOpts {
+        initial_state: Some(tree_builder.tokenizer_state_for_context_elem(false)),
+        ..TokenizerOpts::default()
+    };
+    drive_bounded_tokenizer(fragment, tree_builder, tokenizer_opts, &exceeded)
+}
+
+fn drive_bounded_tokenizer(
+    input: &str,
+    tree_builder: TreeBuilder<InnerNodeHandle, BoundedHtmlTreeSink>,
+    tokenizer_opts: TokenizerOpts,
+    exceeded: &Rc<Cell<Option<HtmlParseLimit>>>,
+) -> Result<Html, HtmlParseLimit> {
+    let token_sink = BoundedTokenSink {
+        inner: tree_builder,
+        exceeded: Rc::clone(exceeded),
+    };
+    let tokenizer = Tokenizer::new(token_sink, tokenizer_opts);
+    let input_buffer = BufferQueue::default();
+    let mut next_reparent_audit = 1_u64;
+
+    let mut offset = 0_usize;
+    while offset < input.len() {
+        let end = input.ceil_char_boundary(offset.saturating_add(HTML_PARSE_CHUNK_BYTES));
+        input_buffer.push_back(StrTendril::from_slice(&input[offset..end]));
+        offset = end;
+
+        while exceeded.get().is_none()
+            && !matches!(tokenizer.feed(&input_buffer), TokenizerResult::Done)
+        {}
+
+        if let Some(limit) = exceeded.get() {
+            return Err(limit);
+        }
+        let reparents = tokenizer.sink.inner.sink.reparent_ops.get();
+        if reparents >= next_reparent_audit {
+            tokenizer.sink.inner.sink.audit_tree_depth();
+            if let Some(limit) = exceeded.get() {
+                return Err(limit);
+            }
+            next_reparent_audit = reparents.saturating_mul(2).max(1);
+        }
+    }
+
+    tokenizer.end();
+    if let Some(limit) = exceeded.get() {
+        return Err(limit);
+    }
+    if tokenizer.sink.inner.sink.reparented_since_audit.get() {
+        tokenizer.sink.inner.sink.audit_tree_depth();
+        if let Some(limit) = exceeded.get() {
+            return Err(limit);
+        }
+    }
+    Ok(tokenizer.sink.inner.sink.finish())
+}
+
+struct BoundedTokenSink {
+    inner: TreeBuilder<InnerNodeHandle, BoundedHtmlTreeSink>,
+    exceeded: Rc<Cell<Option<HtmlParseLimit>>>,
+}
+
+impl TokenSink for BoundedTokenSink {
+    type Handle = InnerNodeHandle;
+
+    fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<Self::Handle> {
+        if self.exceeded.get().is_some() {
+            return TokenSinkResult::Continue;
+        }
+        self.inner.process_token(token, line_number)
+    }
+
+    fn end(&self) {
+        if self.exceeded.get().is_none() {
+            self.inner.end();
+        }
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.exceeded.get().is_none()
+            && self
+                .inner
+                .adjusted_current_node_present_but_not_in_html_namespace()
+    }
+}
+
+struct BoundedHtmlTreeSink {
+    inner: HtmlTreeSink,
+    depth_cache: Cell<[Option<(InnerNodeHandle, u32)>; HTML_DEPTH_CACHE_SIZE]>,
+    next_cache_slot: Cell<usize>,
+    attr_count: Cell<usize>,
+    reparent_ops: Cell<u64>,
+    reparented_since_audit: Cell<bool>,
+    exceeded: Rc<Cell<Option<HtmlParseLimit>>>,
+    limits: HtmlParseLimits,
+}
+
+impl BoundedHtmlTreeSink {
+    fn new(
+        html: Html,
+        limits: HtmlParseLimits,
+        exceeded: Rc<Cell<Option<HtmlParseLimit>>>,
+    ) -> Self {
+        Self {
+            inner: HtmlTreeSink::new(html),
+            depth_cache: Cell::new([None; HTML_DEPTH_CACHE_SIZE]),
+            next_cache_slot: Cell::new(0),
+            attr_count: Cell::new(0),
+            reparent_ops: Cell::new(0),
+            reparented_since_audit: Cell::new(false),
+            exceeded,
+            limits,
+        }
+    }
+
+    fn audit_tree_depth(&self) {
+        self.reparented_since_audit.set(false);
+        let html = self.inner.0.borrow();
+        let mut stack = vec![(html.tree.root(), 0_u32)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > self.limits.depth {
+                self.record_limit(HtmlParseLimit::Depth {
+                    max_depth: self.limits.depth,
+                });
+                return;
+            }
+            let next_depth = depth.saturating_add(1);
+            for child in node.children() {
+                stack.push((child, next_depth));
+            }
+        }
+    }
+
+    fn record_attrs(&self, added: usize) -> bool {
+        if added == 0 {
+            return false;
+        }
+        let total = self.attr_count.get().saturating_add(added);
+        self.attr_count.set(total);
+        if total > self.limits.attributes {
+            self.record_limit(HtmlParseLimit::Attributes {
+                max_attrs: self.limits.attributes,
+            });
+            return true;
+        }
+        false
+    }
+
+    fn after_node_attached(&self, node_id: InnerNodeHandle, depth: u32, shape: ChildShape) {
+        match shape {
+            ChildShape::Empty => self.cache_depth(node_id, depth),
+            ChildShape::EmptyTemplate => {
+                self.check_depth(depth.saturating_add(1));
+                self.cache_depth(node_id, depth);
+            }
+            ChildShape::Subtree => {
+                self.note_reparent();
+                self.cache_depth(node_id, depth);
+            }
+        }
+    }
+
+    fn classify_children(&self, node_id: InnerNodeHandle) -> ChildShape {
+        let html = self.inner.0.borrow();
+        let Some(node) = html.tree.get(node_id) else {
+            return ChildShape::Empty;
+        };
+        let mut saw_empty_fragment = false;
+        for child in node.children() {
+            if matches!(child.value(), Node::Fragment) && !child.has_children() {
+                saw_empty_fragment = true;
+            } else {
+                return ChildShape::Subtree;
+            }
+        }
+        if saw_empty_fragment {
+            ChildShape::EmptyTemplate
+        } else {
+            ChildShape::Empty
+        }
+    }
+
+    fn parent_of(&self, node_id: InnerNodeHandle) -> Option<InnerNodeHandle> {
+        self.inner
+            .0
+            .borrow()
+            .tree
+            .get(node_id)
+            .and_then(|node| node.parent().map(|parent| parent.id()))
+    }
+
+    /// Returns the node's depth in `ego_tree`, accelerated by a small cache invalidated on detach
+    /// or subtree reparenting so `ego_tree` remains the sole source of truth.
+    fn node_depth(&self, node_id: InnerNodeHandle) -> u32 {
+        for entry in self.depth_cache.get() {
+            if let Some((cached_id, depth)) = entry
+                && cached_id == node_id
+            {
+                return depth;
+            }
+        }
+        let depth = self.compute_exact_depth(node_id);
+        self.cache_depth(node_id, depth);
+        depth
+    }
+
+    fn compute_exact_depth(&self, node_id: InnerNodeHandle) -> u32 {
+        let html = self.inner.0.borrow();
+        let Some(mut current) = html.tree.get(node_id) else {
+            return 0;
+        };
+        let mut depth = 0_u32;
+        while let Some(parent) = current.parent() {
+            depth = depth.saturating_add(1);
+            if depth > self.limits.depth {
+                return depth;
+            }
+            current = parent;
+        }
+        depth
+    }
+
+    fn note_reparent(&self) {
+        self.reparent_ops
+            .set(self.reparent_ops.get().saturating_add(1));
+        self.reparented_since_audit.set(true);
+        self.clear_depth_cache();
+    }
+
+    fn cache_depth(&self, node_id: InnerNodeHandle, depth: u32) {
+        let mut cache = self.depth_cache.get();
+        for slot in &mut cache {
+            if slot.is_some_and(|(cached_id, _)| cached_id == node_id) {
+                *slot = Some((node_id, depth));
+                self.depth_cache.set(cache);
+                return;
+            }
+        }
+        let index = self.next_cache_slot.get();
+        cache[index] = Some((node_id, depth));
+        self.depth_cache.set(cache);
+        self.next_cache_slot
+            .set((index + 1) % HTML_DEPTH_CACHE_SIZE);
+    }
+
+    fn clear_depth_cache(&self) {
+        self.depth_cache.set([None; HTML_DEPTH_CACHE_SIZE]);
+        self.next_cache_slot.set(0);
+    }
+
+    fn check_nodes(&self) {
+        let count = self.inner.0.borrow().tree.values().len();
+        if count > self.limits.nodes {
+            self.record_limit(HtmlParseLimit::Nodes {
+                max_nodes: self.limits.nodes,
+            });
+        }
+    }
+
+    fn check_depth(&self, depth: u32) {
+        if depth > self.limits.depth {
+            self.record_limit(HtmlParseLimit::Depth {
+                max_depth: self.limits.depth,
+            });
+        }
+    }
+
+    fn record_limit(&self, limit: HtmlParseLimit) {
+        if self.exceeded.get().is_none() {
+            self.exceeded.set(Some(limit));
+        }
+    }
+}
+
+impl TreeSink for BoundedHtmlTreeSink {
+    type Output = Html;
+    type Handle = InnerNodeHandle;
+    type ElemName<'a> = Ref<'a, QualName>;
+
+    fn finish(self) -> Html {
+        self.inner.finish()
+    }
+
+    fn parse_error(&self, message: Cow<'static, str>) {
+        self.inner.parse_error(message);
+    }
+
+    fn set_quirks_mode(&self, mode: QuirksMode) {
+        self.inner.set_quirks_mode(mode);
+    }
+
+    fn get_document(&self) -> Self::Handle {
+        self.inner.get_document()
+    }
+
+    fn same_node(&self, left: &Self::Handle, right: &Self::Handle) -> bool {
+        self.inner.same_node(left, right)
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {
+        self.inner.elem_name(target)
+    }
+
+    fn create_element(
+        &self,
+        name: QualName,
+        attrs: Vec<Attribute>,
+        flags: ElementFlags,
+    ) -> Self::Handle {
+        let attrs = if self.record_attrs(attrs.len()) {
+            Vec::new()
+        } else {
+            attrs
+        };
+        let id = self.inner.create_element(name, attrs, flags);
+        self.check_nodes();
+        id
+    }
+
+    fn create_comment(&self, text: StrTendril) -> Self::Handle {
+        let id = self.inner.create_comment(text);
+        self.check_nodes();
+        id
+    }
+
+    fn create_pi(&self, target: StrTendril, data: StrTendril) -> Self::Handle {
+        let id = self.inner.create_pi(target, data);
+        self.check_nodes();
+        id
+    }
+
+    fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+        let child_depth = self.node_depth(*parent).saturating_add(1);
+        self.check_depth(child_depth);
+        match child {
+            NodeOrText::AppendNode(node_id) => {
+                let shape = self.classify_children(node_id);
+                self.inner.append(parent, NodeOrText::AppendNode(node_id));
+                self.after_node_attached(node_id, child_depth, shape);
+            }
+            NodeOrText::AppendText(text) => {
+                self.inner.append(parent, NodeOrText::AppendText(text));
+                self.check_nodes();
+            }
+        }
+    }
+
+    fn append_based_on_parent_node(
+        &self,
+        element: &Self::Handle,
+        prev_element: &Self::Handle,
+        child: NodeOrText<Self::Handle>,
+    ) {
+        if self.parent_of(*element).is_some() {
+            self.append_before_sibling(element, child);
+        } else {
+            self.append(prev_element, child);
+        }
+    }
+
+    fn append_doctype_to_document(
+        &self,
+        name: StrTendril,
+        public_id: StrTendril,
+        system_id: StrTendril,
+    ) {
+        self.inner
+            .append_doctype_to_document(name, public_id, system_id);
+        self.check_nodes();
+    }
+
+    fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
+        let frag_depth = self.node_depth(*target).saturating_add(1);
+        self.check_depth(frag_depth);
+        let frag_id = self.inner.get_template_contents(target);
+        self.cache_depth(frag_id, frag_depth);
+        frag_id
+    }
+
+    fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
+        let Some(parent_id) = self.parent_of(*sibling) else {
+            if let NodeOrText::AppendNode(node_id) = new_node {
+                self.clear_depth_cache();
+                self.inner
+                    .append_before_sibling(sibling, NodeOrText::AppendNode(node_id));
+            }
+            return;
+        };
+        let depth = self.node_depth(parent_id).saturating_add(1);
+        self.check_depth(depth);
+        match new_node {
+            NodeOrText::AppendNode(node_id) => {
+                let shape = self.classify_children(node_id);
+                self.inner
+                    .append_before_sibling(sibling, NodeOrText::AppendNode(node_id));
+                self.after_node_attached(node_id, depth, shape);
+            }
+            NodeOrText::AppendText(text) => {
+                self.inner
+                    .append_before_sibling(sibling, NodeOrText::AppendText(text));
+                self.check_nodes();
+            }
+        }
+    }
+
+    fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
+        if self.record_attrs(attrs.len()) {
+            return;
+        }
+        self.inner.add_attrs_if_missing(target, attrs);
+    }
+
+    fn remove_from_parent(&self, target: &Self::Handle) {
+        self.clear_depth_cache();
+        self.inner.remove_from_parent(target);
+    }
+
+    fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
+        self.note_reparent();
+        self.inner.reparent_children(node, new_parent);
+    }
+
+    fn mark_script_already_started(&self, node: &Self::Handle) {
+        self.inner.mark_script_already_started(node);
+    }
+}
+
+type InnerNodeHandle = <HtmlTreeSink as TreeSink>::Handle;
+
+#[derive(Clone, Copy)]
+struct HtmlParseLimits {
+    depth: u32,
+    nodes: usize,
+    attributes: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ChildShape {
+    Empty,
+    EmptyTemplate,
+    Subtree,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HtmlParseLimit {
+    Depth { max_depth: u32 },
+    Nodes { max_nodes: usize },
+    Attributes { max_attrs: usize },
+}
+
+impl HtmlParseLimit {
+    fn into_error(self) -> AdfontesError {
+        let detail = match self {
+            Self::Depth { max_depth } => {
+                format!("HTML DOM nesting exceeded {max_depth}-level limit")
+            }
+            Self::Nodes { max_nodes } => {
+                format!("HTML DOM node count exceeded {max_nodes}-node limit")
+            }
+            Self::Attributes { max_attrs } => {
+                format!("HTML DOM attribute count exceeded {max_attrs}-attribute limit")
+            }
+        };
+        AdfontesError::Extraction {
+            format: HTML_FORMAT_LABEL,
+            detail,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -1137,7 +1693,7 @@ mod tests {
               <mjx-container display="true"><mjx-math>glyphsoup</mjx-math><mjx-assistive-mml><math><annotation encoding="application/x-tex">\sum_{i=1}^n x_i</annotation></math></mjx-assistive-mml></mjx-container>
             </article>
         "#};
-        let extracted = extract_html_to_markdown(html);
+        let extracted = extract_html_to_markdown(html).unwrap();
         insta::assert_snapshot!(extracted.markdown, @r"
         KaTeX: $\alpha + \beta$
 
@@ -1162,7 +1718,7 @@ mod tests {
               <d-math block>\int_0^1 t\,dt</d-math>
             </article>
         "#};
-        let extracted = extract_html_to_markdown(html);
+        let extracted = extract_html_to_markdown(html).unwrap();
         insta::assert_snapshot!(extracted.markdown, @r"
         $$
         \mathrm{SE} = \sqrt{\mathrm{Var}/n} \quad (4)
@@ -1237,7 +1793,7 @@ mod tests {
             ),
             style = style
         );
-        let extracted = extract_html_to_markdown(&html);
+        let extracted = extract_html_to_markdown(&html).unwrap();
         let leaked: Vec<&str> = [
             "HIDDEN TITLE",
             "HIDDEN ROOT",
@@ -1269,7 +1825,7 @@ mod tests {
               </main>
             </body>
         "};
-        let extracted = extract_html_to_markdown(html);
+        let extracted = extract_html_to_markdown(html).unwrap();
         insta::assert_snapshot!(extracted.markdown, @"
         # Full Research Paper
 
@@ -1295,7 +1851,7 @@ mod tests {
               </table>
             </article>
         "};
-        let extracted = extract_html_to_markdown(html);
+        let extracted = extract_html_to_markdown(html).unwrap();
         insta::assert_snapshot!(extracted.markdown, @r"
         | Metric | Value |
         | --- | --- |
@@ -1318,7 +1874,7 @@ mod tests {
               <pre><code class="language-rust">let fence = "```";</code></pre>
             </article>
         "#};
-        let extracted = extract_html_to_markdown(html);
+        let extracted = extract_html_to_markdown(html).unwrap();
         insta::assert_snapshot!(extracted.markdown, @r#"
         > Line one.
         >
@@ -1344,7 +1900,7 @@ mod tests {
               </p>
             </article>
         "#};
-        let extracted = extract_html_to_markdown(html);
+        let extracted = extract_html_to_markdown(html).unwrap();
         assert!(
             extracted
                 .markdown
@@ -1361,37 +1917,37 @@ mod tests {
 
     #[test]
     fn handles_deeply_nested_dom_without_stack_overflow() {
-        let html = build_nested_divs(800, "<p>Deep Leaf Content</p>");
-        let extracted = extract_html_to_markdown(&html);
+        let html = build_nested_divs(500, "<p>Deep Leaf Content</p>");
+        let extracted = extract_html_to_markdown(&html).unwrap();
         assert_eq!(extracted.markdown, "Deep Leaf Content");
     }
 
     #[test]
     fn handles_deeply_nested_tables_without_stack_overflow() {
-        let open = "<table><tr><td>".repeat(3_000);
-        let close = "</td></tr></table>".repeat(3_000);
+        let open = "<table><tr><td>".repeat(120);
+        let close = "</td></tr></table>".repeat(120);
         let html = format!("<article>{open}TableLeaf{close}</article>");
-        let extracted = extract_html_to_markdown(&html);
+        let extracted = extract_html_to_markdown(&html).unwrap();
         assert!(extracted.markdown.contains("TableLeaf"));
     }
 
     #[test]
     fn caps_deeply_nested_html_blockquotes_without_quadratic_growth() {
-        let open = "<blockquote>".repeat(1_000);
-        let close = "</blockquote>".repeat(1_000);
+        let open = "<blockquote>".repeat(400);
+        let close = "</blockquote>".repeat(400);
         let html = format!("<article>{open}<p>Quoted</p>{close}</article>");
-        let extracted = extract_html_to_markdown(&html);
+        let extracted = extract_html_to_markdown(&html).unwrap();
         assert!(extracted.markdown.contains("Quoted"));
         assert!(!extracted.markdown.contains("> > > > > > > > >"));
     }
 
     #[test]
     fn caps_deeply_nested_html_lists_without_quadratic_growth() {
-        let open = "<ul>".repeat(2_000);
+        let open = "<ul>".repeat(400);
         let items = "<li>Item</li>".repeat(2_000);
-        let close = "</ul>".repeat(2_000);
+        let close = "</ul>".repeat(400);
         let html = format!("<article>{open}{items}{close}</article>");
-        let extracted = extract_html_to_markdown(&html);
+        let extracted = extract_html_to_markdown(&html).unwrap();
         let max_indent = extracted
             .markdown
             .lines()
@@ -1408,7 +1964,7 @@ mod tests {
         let wide_header = "<th>H</th>".repeat(1_000);
         let narrow_rows = "<tr><td>v</td></tr>".repeat(4_000);
         let html = format!("<article><table><tr>{wide_header}</tr>{narrow_rows}</table></article>");
-        let extracted = extract_html_to_markdown(&html);
+        let extracted = extract_html_to_markdown(&html).unwrap();
         assert!(extracted.markdown.len() < 40_000);
         assert!(extracted.markdown.contains("| v |"));
         assert_eq!(
@@ -1439,7 +1995,7 @@ mod tests {
               </mjx-container>
             </article>
         "#};
-        let extracted = extract_html_to_markdown(html);
+        let extracted = extract_html_to_markdown(html).unwrap();
         assert!(extracted.markdown.contains("$a + b$"));
         assert!(extracted.markdown.contains("$c + d$"));
         assert!(extracted.markdown.contains("$e + f$"));
@@ -1450,28 +2006,28 @@ mod tests {
     fn bounds_nested_empty_mathml_and_svg_titles_in_linear_time() {
         let nested_mml = format!(
             "<mjx-container>{}   {}</mjx-container>",
-            "<mjx-assistive-mml>".repeat(1_500),
-            "</mjx-assistive-mml>".repeat(1_500)
+            "<mjx-assistive-mml>".repeat(400),
+            "</mjx-assistive-mml>".repeat(400)
         );
         let nested_svg_titles = format!(
             "{}   {}",
-            "<svg><title>".repeat(1_500),
-            "</title></svg>".repeat(1_500)
+            "<svg><title>".repeat(200),
+            "</title></svg>".repeat(200)
         );
         let html = format!(
             "<html><body>{nested_svg_titles}<article>{nested_mml}<p>VisibleBody</p></article><title>Real Title</title></body></html>"
         );
-        let extracted = extract_html_to_markdown(&html);
+        let extracted = extract_html_to_markdown(&html).unwrap();
         assert_eq!(extracted.title.as_deref(), Some("Real Title"));
         assert!(extracted.markdown.contains("VisibleBody"));
     }
 
     #[test]
     fn scores_deeply_nested_articles_in_linear_time() {
-        let open = "<article>".repeat(3_000);
-        let close = "</article>".repeat(3_000);
+        let open = "<article>".repeat(400);
+        let close = "</article>".repeat(400);
         let html = format!("<body>{open}<p>ArticleLeaf</p>{close}</body>");
-        let extracted = extract_html_to_markdown(&html);
+        let extracted = extract_html_to_markdown(&html).unwrap();
         assert!(extracted.markdown.contains("ArticleLeaf"));
     }
 
@@ -1479,20 +2035,272 @@ mod tests {
     fn handles_nested_unannotated_katex_empty_h1_and_script_inside_dmath() {
         let katex = format!(
             "{}Leaf{}",
-            "<span class=\"katex\">".repeat(2_000),
-            "</span>".repeat(2_000)
+            "<span class=\"katex\">".repeat(400),
+            "</span>".repeat(400)
         );
         let empty_h1s = format!(
             "{}{}",
-            "<h1><table><tr><td>".repeat(1_500),
-            "</td></tr></table></h1>".repeat(1_500)
+            "<h1><table><tr><td>".repeat(90),
+            "</td></tr></table></h1>".repeat(90)
         );
         let html = format!(
             "<article>{empty_h1s}{katex}<d-math>x + <script>INJECT_SCRIPT</script>1</d-math></article>"
         );
-        let extracted = extract_html_to_markdown(&html);
+        let extracted = extract_html_to_markdown(&html).unwrap();
         assert!(extracted.markdown.contains("Leaf"));
         assert!(!extracted.markdown.contains("INJECT_SCRIPT"));
+    }
+
+    #[test]
+    fn enforces_exact_html_dom_depth_boundary_and_rejects_shallow_comment_spoof() {
+        // Document (0) -> html (1) -> body (2) -> article (3) -> 507 divs (510) -> p (511) -> text (512).
+        let at_limit = build_nested_divs(507, "<p>ExactLimit</p>");
+        let over_limit = build_nested_divs(508, "<p>OverLimit</p>");
+        // 20,000 nested divs interleaved with `</body><!--x-->` shallow comments must still trip.
+        let spoof_block = format!("{}</body><!--x-->", "<div>".repeat(200));
+        let spoofed = format!("<html><body>{}<p>SpoofedLeaf</p>", spoof_block.repeat(100));
+
+        let extracted = extract_html_to_markdown(&at_limit).unwrap();
+        let over_limit_error = extract_html_to_markdown(&over_limit).unwrap_err();
+        let spoof_error = extract_html_to_markdown(&spoofed).unwrap_err();
+
+        assert_eq!(extracted.markdown, "ExactLimit");
+        assert!(matches!(
+            over_limit_error,
+            AdfontesError::Extraction {
+                format: HTML_FORMAT_LABEL,
+                ref detail,
+            } if detail.contains("512-level")
+        ));
+        assert!(matches!(
+            spoof_error,
+            AdfontesError::Extraction {
+                format: HTML_FORMAT_LABEL,
+                ref detail,
+            } if detail.contains("512-level")
+        ));
+    }
+
+    fn build_many_attrs_html(attr_count: usize, paragraphs: usize) -> String {
+        let mut html = String::from("<html><body><p><b");
+        for index in 0..attr_count {
+            let _ = write!(html, " a{index}");
+        }
+        html.push_str(">x</p>");
+        html.push_str(&"<p>x".repeat(paragraphs));
+        html
+    }
+
+    #[test]
+    fn enforces_node_limit_on_amplification_and_flood_while_accepting_below_cap() {
+        // Active formatting-element reconstruction: 20 distinct unclosed `<b>` tags × 200 `<p>x`
+        // produces ~4,200 nodes at depth 24, well below the depth cap.
+        const DISTINCT_OPENERS: &str = concat!(
+            "<b id=1><b id=2><b id=3><b id=4><b id=5>",
+            "<b id=6><b id=7><b id=8><b id=9><b id=10>",
+            "<b id=11><b id=12><b id=13><b id=14><b id=15>",
+            "<b id=16><b id=17><b id=18><b id=19><b id=20>",
+        );
+        let limits = HtmlParseLimits {
+            depth: MAX_HTML_DOM_DEPTH,
+            nodes: 1_500,
+            attributes: MAX_HTML_DOM_ATTRIBUTES,
+        };
+        let below_limit = format!("<article>{}<p>Tail</p></article>", "<p>x".repeat(700));
+        let amplified = format!(
+            "<html><body><p>{DISTINCT_OPENERS}x</p>{}",
+            "<p>x".repeat(200)
+        );
+        let flood = "<p>x".repeat(1_000);
+
+        let below_result = extract_html_with_limits(&below_limit, limits);
+        let amplification_error = extract_html_with_limits(&amplified, limits).unwrap_err();
+        let flood_error = extract_html_with_limits(&flood, limits).unwrap_err();
+
+        assert!(below_result.unwrap().markdown.contains("Tail"));
+        assert!(matches!(
+            amplification_error,
+            AdfontesError::Extraction {
+                format: HTML_FORMAT_LABEL,
+                ref detail,
+            } if detail.contains("1500-node")
+        ));
+        assert!(matches!(
+            flood_error,
+            AdfontesError::Extraction {
+                format: HTML_FORMAT_LABEL,
+                ref detail,
+            } if detail.contains("1500-node")
+        ));
+    }
+
+    #[test]
+    fn enforces_attribute_limit_on_formatting_reconstruction_while_accepting_below_cap() {
+        // A single formatting element carrying many attributes is cloned into every subsequent `<p>`
+        // by WHATWG active-formatting reconstruction while staying far below node and depth limits.
+        let limits = HtmlParseLimits {
+            depth: MAX_HTML_DOM_DEPTH,
+            nodes: MAX_HTML_DOM_NODES,
+            attributes: 1_000,
+        };
+        let below_limit = build_many_attrs_html(20, 10);
+        let over_limit = build_many_attrs_html(100, 15);
+
+        let below_result = extract_html_with_limits(&below_limit, limits).unwrap();
+        let over_limit_error = extract_html_with_limits(&over_limit, limits).unwrap_err();
+
+        assert!(below_result.markdown.contains('x'));
+        assert!(matches!(
+            over_limit_error,
+            AdfontesError::Extraction {
+                format: HTML_FORMAT_LABEL,
+                ref detail,
+            } if detail.contains("1000-attribute")
+        ));
+    }
+
+    #[test]
+    fn template_entity_runs_reuse_fragment_slot_and_empty_template_obeys_depth_bound() {
+        // Repeated text/entity tokens inside `<template>` reuse one `Node::Fragment` node instead
+        // of inflating node counts, while an empty `<template>` checks its child fragment depth.
+        let template_entities = format!(
+            "<article><template>{}</template><p>Visible</p></article>",
+            "&amp;".repeat(2_000)
+        );
+        // Document (0) -> html (1) -> body (2) -> article (3) -> 507 divs (510) -> template (511) -> fragment (512).
+        let template_at_limit = build_nested_divs(507, "<template></template><p>Inside</p>");
+        // One extra div places `<template>` at 512 and its internal `Node::Fragment` at 513 (> 512).
+        let template_over_limit = build_nested_divs(508, "<template></template>");
+
+        let entities_result = extract_html_with_limits(
+            &template_entities,
+            HtmlParseLimits {
+                depth: MAX_HTML_DOM_DEPTH,
+                nodes: 1_500,
+                attributes: MAX_HTML_DOM_ATTRIBUTES,
+            },
+        )
+        .unwrap();
+        let at_limit_result = extract_html_to_markdown(&template_at_limit).unwrap();
+        let over_limit_error = extract_html_to_markdown(&template_over_limit).unwrap_err();
+
+        assert_eq!(entities_result.markdown, "Visible");
+        assert_eq!(at_limit_result.markdown, "Inside");
+        assert!(matches!(
+            over_limit_error,
+            AdfontesError::Extraction {
+                format: HTML_FORMAT_LABEL,
+                ref detail,
+            } if detail.contains("512-level")
+        ));
+    }
+
+    #[test]
+    fn rejects_html_exceeding_depth_after_adoption_agency_reparenting() {
+        // Closing `</a>` while `<b><p>` is open triggers WHATWG adoption agency: `b'` is cloned
+        // detached, `<p>` is appended into it, and `b'` is attached under the 15 nested `<div>`s.
+        // Depth reaches 22 before `</a>`, then 26 once 5 `<i>` wrappers follow inside the reparented `<a>`.
+        let nested_divs = "<div>".repeat(15);
+        let before_reparent = format!("<html><body>{nested_divs}<a><b><p><span>inner</span></a>");
+        let after_reparent = format!(
+            "{before_reparent}{}leaf{}</body></html>",
+            "<i>".repeat(5),
+            "</i>".repeat(5),
+        );
+        // After a reparent, dense token runs under a deep valid spine must stay fast.
+        let post_reparent_tokens = format!(
+            "<html><body><a><p></a>{}<p>Done{}</p>{}</body></html>",
+            "<div>".repeat(500),
+            "&".repeat(25_000),
+            "</div>".repeat(500),
+        );
+        let reparent_limits = HtmlParseLimits {
+            depth: 23,
+            nodes: 10_000,
+            attributes: MAX_HTML_DOM_ATTRIBUTES,
+        };
+
+        let before_result = extract_html_with_limits(&before_reparent, reparent_limits).unwrap();
+        let after_error = extract_html_with_limits(&after_reparent, reparent_limits).unwrap_err();
+        let tokens_result = extract_html_to_markdown(&post_reparent_tokens).unwrap();
+
+        assert!(before_result.markdown.contains("inner"));
+        assert!(matches!(
+            after_error,
+            AdfontesError::Extraction {
+                format: HTML_FORMAT_LABEL,
+                ref detail,
+            } if detail.contains("23-level")
+        ));
+        assert!(tokens_result.markdown.starts_with("Done"));
+    }
+
+    #[test]
+    fn remove_from_parent_and_detached_sibling_reset_depth_without_false_positives() {
+        let exceeded = Rc::new(Cell::new(None));
+        let sink = BoundedHtmlTreeSink::new(
+            Html::new_document(),
+            HtmlParseLimits {
+                depth: 3,
+                nodes: 100,
+                attributes: 100,
+            },
+            Rc::clone(&exceeded),
+        );
+        let div_name = QualName::new(
+            None,
+            html5ever::ns!(html),
+            html5ever::LocalName::from("div"),
+        );
+        let doc = sink.get_document();
+        let level_one = sink.create_element(div_name.clone(), Vec::new(), ElementFlags::default());
+        let level_two = sink.create_element(div_name.clone(), Vec::new(), ElementFlags::default());
+        let level_three =
+            sink.create_element(div_name.clone(), Vec::new(), ElementFlags::default());
+        let detached_child =
+            sink.create_element(div_name.clone(), Vec::new(), ElementFlags::default());
+        let detached_orphan = sink.create_element(div_name, Vec::new(), ElementFlags::default());
+
+        // Attach chain to exact max_depth (3), then detach `level_three` and append to it while detached.
+        sink.append(&doc, NodeOrText::AppendNode(level_one));
+        sink.append(&level_one, NodeOrText::AppendNode(level_two));
+        sink.append(&level_two, NodeOrText::AppendNode(level_three));
+        sink.remove_from_parent(&level_three);
+        sink.append(&level_three, NodeOrText::AppendNode(detached_child));
+        // Appending before a detached sibling matches `scraper` (no-op detach, no depth violation).
+        sink.append_before_sibling(&level_three, NodeOrText::AppendNode(detached_orphan));
+        // Re-attaching `level_three` (now with one child) at depth 1 keeps total depth at 2 <= 3.
+        sink.append(&doc, NodeOrText::AppendNode(level_three));
+
+        assert_eq!(exceeded.get(), None);
+        assert_eq!(sink.node_depth(detached_child), 2);
+    }
+
+    #[test]
+    fn preserves_extraction_across_parse_chunk_boundaries_including_multibyte_utf8() {
+        // Position a 3-byte UTF-8 scalar (`∑`) so it straddles the 4 KiB chunk boundary.
+        let prefix = "<article><p>";
+        let padding = "a".repeat(HTML_PARSE_CHUNK_BYTES - prefix.len() - 1);
+        let html = format!(
+            "{prefix}{padding}∑ split &amp; <strong>bold</strong>\r\nacross boundary</p></article>"
+        );
+        let extracted = extract_html_to_markdown(&html).unwrap();
+        assert!(
+            extracted
+                .markdown
+                .contains("a∑ split & **bold** across boundary")
+        );
+    }
+
+    #[test]
+    fn clean_html_fragment_drops_over_limit_fragments_and_handles_template_entities() {
+        let deep = format!("{}Deep{}", "<span>".repeat(600), "</span>".repeat(600));
+        let many_nodes = "<p>x".repeat(MAX_HTML_FRAGMENT_NODES / 2 + 100);
+        let template_entities = format!("<template>{}</template>Visible", "&amp;".repeat(2_000));
+
+        assert_eq!(clean_html_fragment(&deep), "");
+        assert_eq!(clean_html_fragment(&many_nodes), "");
+        assert_eq!(clean_html_fragment(&template_entities), "Visible");
     }
 
     #[rstest]

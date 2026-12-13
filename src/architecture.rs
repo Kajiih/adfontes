@@ -125,7 +125,7 @@ define_architecture! {
         text   => [font, object],
     }),
     /// Math-preserving HTML5, JATS/RFCXML/Atom XML, RFC, TeX, Markdown, and title extractors (`extract`).
-    Extract      => [Archive, Model] (owns_external: ["cssparser", "cssparser_color", "scraper", "roxmltree", "pulldown_cmark"]) (modules: {
+    Extract      => [Archive, Model] (owns_external: ["cssparser", "cssparser_color", "html5ever", "scraper", "roxmltree", "pulldown_cmark"]) (modules: {
         css      => [],
         markdown => [],
         title    => [markdown],

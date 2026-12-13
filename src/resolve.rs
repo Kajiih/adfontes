@@ -16,9 +16,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use self::content::{
-    LandingExtraction, MIME_PLAIN_TEXT, MIN_FULLTEXT_CHARS, dispatch_http_response,
-    extract_arxiv_html_response, extract_oa_landing_response, is_arxiv_abs_url, is_pdf_response,
-    is_plain_text_mime,
+    ArxivHtmlOutcome, LandingExtraction, MIME_PLAIN_TEXT, MIN_FULLTEXT_CHARS,
+    dispatch_http_response, extract_arxiv_html_response, extract_oa_landing_response,
+    is_arxiv_abs_url, is_pdf_response, is_plain_text_mime,
 };
 use self::providers::{JsonDoc, ProviderDiscovery};
 use self::session::{
@@ -159,8 +159,10 @@ impl ResolverConfig {
 ///
 /// Propagates [`AdfontesError::SafetyBlock`] immediately if any transport, archive, or XML safety
 /// ceiling trips, [`AdfontesError::PayloadTooLarge`] when a direct URL or the only available
-/// open-access PDF exceeds its active byte limit, or [`AdfontesError::Transport`] when all
-/// upstream endpoints fail without yielding bibliographic metadata.
+/// open-access PDF exceeds its active byte limit, [`AdfontesError::Extraction`] when a direct-URL
+/// HTML document exceeds DOM nesting, node-count, or attribute-count bounds, or
+/// [`AdfontesError::Transport`] when all upstream endpoints fail without yielding bibliographic
+/// metadata.
 pub async fn resolve_target(
     target: &ParsedTarget,
     client: &HttpClient,
@@ -554,8 +556,8 @@ async fn try_arxiv_html_endpoint(
     else {
         return Ok(None);
     };
-    match extract_arxiv_html_response(resp) {
-        Ok(extracted) => {
+    match extract_arxiv_html_response(resp)? {
+        ArxivHtmlOutcome::Extracted(extracted) => {
             session.set_title_if_missing(extracted.title);
             Ok(Some(ResolvedText {
                 origin: origin.clone(),
@@ -565,7 +567,7 @@ async fn try_arxiv_html_endpoint(
                 raw_bytes_fetched: extracted.raw_bytes_fetched,
             }))
         }
-        Err(reason) => {
+        ArxivHtmlOutcome::Skipped(reason) => {
             session.record_structured_skip(label, reason);
             Ok(None)
         }
@@ -1014,7 +1016,7 @@ async fn try_oa_landing_pool(
             Ok(resp) => {
                 let status = resp.status;
                 if let Some(outcome) =
-                    process_oa_landing_response(session, candidate.origin, candidate.depth, resp)
+                    process_oa_landing_response(session, candidate.origin, candidate.depth, resp)?
                 {
                     return Ok(outcome);
                 }
@@ -1048,7 +1050,7 @@ fn process_oa_landing_response(
     origin: ScholarlyId,
     depth: u8,
     resp: HttpResponse,
-) -> Option<LandingPoolOutcome> {
+) -> Result<Option<LandingPoolOutcome>, AdfontesError> {
     let mut discovered_new_alias = false;
     let mut handled_structured_repo = false;
     for hop in resp
@@ -1068,17 +1070,17 @@ fn process_oa_landing_response(
         }
     }
     let skip_html = handled_structured_repo || is_arxiv_abs_url(&resp.final_url);
-    let extracted = extract_non_stub_landing(resp, origin, session, skip_html);
+    let extracted = extract_non_stub_landing(resp, origin, session, skip_html)?;
     if discovered_new_alias {
         if let Some(fallback) = extracted {
             session.record_deferred_fallback(fallback);
         }
-        return Some(LandingPoolOutcome::DiscoveredAlias);
+        return Ok(Some(LandingPoolOutcome::DiscoveredAlias));
     }
-    match extracted? {
-        DeferredFallback::FullText(text) => Some(LandingPoolOutcome::FullText(text)),
-        DeferredFallback::Pdf(pdf) => Some(LandingPoolOutcome::Pdf(pdf)),
-    }
+    Ok(extracted.map(|fallback| match fallback {
+        DeferredFallback::FullText(text) => LandingPoolOutcome::FullText(text),
+        DeferredFallback::Pdf(pdf) => LandingPoolOutcome::Pdf(pdf),
+    }))
 }
 
 fn extract_non_stub_landing(
@@ -1086,12 +1088,12 @@ fn extract_non_stub_landing(
     origin: ScholarlyId,
     session: &mut WorkResolution,
     skip_html: bool,
-) -> Option<DeferredFallback> {
+) -> Result<Option<DeferredFallback>, AdfontesError> {
     if resp.status != HTTP_OK {
-        return None;
+        return Ok(None);
     }
     if skip_html {
-        return is_pdf_response(&resp).then(|| {
+        return Ok(is_pdf_response(&resp).then(|| {
             let raw_bytes_fetched = resp.body.len();
             DeferredFallback::Pdf(ResolvedPdf {
                 origin,
@@ -1099,35 +1101,42 @@ fn extract_non_stub_landing(
                 source_url: resp.final_url,
                 raw_bytes_fetched,
             })
-        });
+        }));
     }
-    match extract_oa_landing_response(resp)? {
-        LandingExtraction::FullText {
+    match extract_oa_landing_response(resp) {
+        Ok(Some(LandingExtraction::FullText {
             format,
             title,
             markdown,
             source_url,
             raw_bytes_fetched,
-        } => {
+        })) => {
             session.set_title_if_missing(title);
-            Some(DeferredFallback::FullText(ResolvedText {
+            Ok(Some(DeferredFallback::FullText(ResolvedText {
                 origin,
                 format,
                 markdown,
                 source_url,
                 raw_bytes_fetched,
-            }))
+            })))
         }
-        LandingExtraction::Pdf {
+        Ok(Some(LandingExtraction::Pdf {
             bytes,
             source_url,
             raw_bytes_fetched,
-        } => Some(DeferredFallback::Pdf(ResolvedPdf {
+        })) => Ok(Some(DeferredFallback::Pdf(ResolvedPdf {
             origin,
             bytes,
             source_url,
             raw_bytes_fetched,
-        })),
+        }))),
+        Ok(None) => Ok(None),
+        Err(safety @ AdfontesError::SafetyBlock { .. }) => Err(safety),
+        Err(other) => {
+            session.mark_upstream_error();
+            session.record_endpoint_failure(ENDPOINT_OA_LANDING, concise_error_detail(&other));
+            Ok(None)
+        }
     }
 }
 
@@ -2999,7 +3008,7 @@ mod tests {
             redirect_chain: vec![HttpUrl::parse("https://doi.org/10.1000/inner-doi").unwrap()],
         };
 
-        let outcome = process_oa_landing_response(&mut session, caller, 0, response);
+        let outcome = process_oa_landing_response(&mut session, caller, 0, response).unwrap();
         let discovered = session.pop_next_frontier().unwrap();
         let deferred = session.take_deferred_fallback().unwrap();
 
@@ -3720,6 +3729,211 @@ mod tests {
         assert_eq!(to_raw_github_url(&tree), None);
         assert_eq!(to_raw_github_url(&double_slash), None);
         assert_eq!(to_raw_github_url(&custom_port), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn over_depth_html_falls_back_in_arxiv_and_errors_on_direct_url() {
+        let server = MockServer::start().await;
+        let deep_html = format!(
+            "<html><body>{}<p>Unreachable</p>{}</body></html>",
+            "<div>".repeat(600),
+            "</div>".repeat(600)
+        );
+        let fallback_body =
+            "Substantive open-access mathematical derivation and proofs. ".repeat(12);
+        let ar5iv_html =
+            format!("<article><h1>Recovered Paper</h1><p>{fallback_body}</p></article>");
+
+        Mock::given(method("GET"))
+            .and(path("/api/query"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/html/2409.13740"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(deep_html.as_bytes(), "text/html"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ar5iv/html/2409.13740"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(ar5iv_html.as_bytes(), "text/html"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/direct-deep"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(deep_html.as_bytes(), "text/html"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let config = resolver_config_for(&server.uri(), None);
+
+        let arxiv_doc = resolve_target(
+            &ParsedTarget::parse("2409.13740").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+        let direct_error = resolve_target(
+            &ParsedTarget::parse(&format!("{}/direct-deep", server.uri())).unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(
+            arxiv_doc.payload,
+            ExtractedPayload::FullText {
+                format: TextFormat::Html,
+                ref markdown,
+            } if markdown.contains("Recovered Paper")
+        ));
+        assert!(matches!(
+            direct_error,
+            AdfontesError::Extraction {
+                format: "HTML",
+                ref detail,
+            } if detail.contains("nesting exceeded")
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn over_depth_html_falls_back_across_oa_landing_candidates() {
+        let server = MockServer::start().await;
+        let deep_html = format!(
+            "<html><body>{}<p>Unreachable</p>{}</body></html>",
+            "<div>".repeat(600),
+            "</div>".repeat(600)
+        );
+        let oa_good_body =
+            "Full open-access empirical derivations, tables, and proofs across cohorts. "
+                .repeat(35);
+        let oa_good_html = format!(
+            "<article><h1>Recovered Landing</h1><h2>Introduction</h2><p>{oa_good_body}</p><h2>Methods</h2><p>{oa_good_body}</p></article>"
+        );
+
+        mount_json_mocks(
+            &server,
+            &[(
+                "/openalex/works/https://doi.org/10.1000/deep-landing",
+                json!({
+                    "title": "Landing Fallback Paper",
+                    "best_oa_location": {
+                        "is_oa": true,
+                        "landing_page_url": format!("{}/landing-deep", server.uri())
+                    },
+                    "locations": [
+                        {
+                            "is_oa": true,
+                            "landing_page_url": format!("{}/landing-good", server.uri())
+                        }
+                    ]
+                }),
+            )],
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/doi/10.1000/deep-landing"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/landing-deep"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(deep_html.as_bytes(), "text/html"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/landing-good"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(oa_good_html.as_bytes(), "text/html"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let config = resolver_config_for(&server.uri(), None);
+        let landing_doc = resolve_target(
+            &ParsedTarget::parse("10.1000/deep-landing").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            landing_doc.payload,
+            ExtractedPayload::FullText {
+                format: TextFormat::Html,
+                ref markdown,
+            } if markdown.contains("Recovered Landing")
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_over_depth_oa_landing_reports_upstream_unavailable() {
+        let server = MockServer::start().await;
+        let deep_html = format!(
+            "<html><body>{}<p>Unreachable</p>{}</body></html>",
+            "<div>".repeat(600),
+            "</div>".repeat(600)
+        );
+        mount_json_mocks(
+            &server,
+            &[(
+                "/openalex/works/https://doi.org/10.1000/only-deep-landing",
+                json!({
+                    "title": "Only Deep Landing Paper",
+                    "best_oa_location": {
+                        "is_oa": true,
+                        "landing_page_url": format!("{}/only-deep", server.uri())
+                    }
+                }),
+            )],
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/doi/10.1000/only-deep-landing"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/only-deep"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(deep_html.as_bytes(), "text/html"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = http_client_for(&[*server.address()]);
+        let config = resolver_config_for(&server.uri(), None);
+        let doc = resolve_target(
+            &ParsedTarget::parse("10.1000/only-deep-landing").unwrap(),
+            &client,
+            &config,
+            PdfByteLimit::DEFAULT,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            doc.payload,
+            ExtractedPayload::MetadataOnly {
+                reason: UnavailableReason::UpstreamUnavailable { ref detail }
+            } if detail.contains("oa-landing:") && detail.contains("nesting exceeded")
+        ));
     }
 
     async fn mount_json_mocks(server: &MockServer, entries: &[(&str, serde_json::Value)]) {

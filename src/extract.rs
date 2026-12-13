@@ -1,8 +1,8 @@
 //! Math-preserving HTML5, JATS/RFCXML/Atom XML, IETF RFC, TeX, `CommonMark` TOC, and fragment extractors.
 //!
 //! All extractors operate strictly in memory over validated UTF-8 text or bounded archive bytes
-//! without network access, isolating `cssparser`, `scraper`, `roxmltree`, and `pulldown_cmark`
-//! behind pure domain outputs.
+//! without network access, isolating `cssparser`, `html5ever`, `scraper`, `roxmltree`, and
+//! `pulldown_cmark` behind pure domain outputs.
 
 architecture_component!(Extract);
 

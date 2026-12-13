@@ -11,6 +11,7 @@ dependencies = [
  "cssparser-color",
  "encoding_rs",
  "flate2",
+ "html5ever",
  "indoc",
  "insta",
  "ipnet",

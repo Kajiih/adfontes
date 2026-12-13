@@ -66,6 +66,15 @@ pub(super) enum LandingExtraction {
     },
 }
 
+/// Outcome of extracting HTML full text from an `arXiv` / `ar5iv` HTML endpoint.
+#[derive(Debug)]
+pub(super) enum ArxivHtmlOutcome {
+    /// Substantive HTML full text was extracted.
+    Extracted(ArxivHtmlText),
+    /// Endpoint served an unusable response (redirect, non-HTML MIME, stub, short body, or over-limit DOM).
+    Skipped(String),
+}
+
 /// Extracted HTML body from an `arXiv` / `ar5iv` HTML endpoint.
 #[derive(Debug)]
 pub(super) struct ArxivHtmlText {
@@ -116,7 +125,7 @@ pub(super) fn dispatch_http_response(
     }
 
     if is_html_mime(&mime) {
-        let extracted = extract_html_to_markdown(&response.decode_text());
+        let extracted = extract_html_to_markdown(&response.decode_text())?;
         metadata.title = extracted.title;
         if extracted.markdown.trim().is_empty() {
             return Ok(ExtractedDocument {
@@ -173,71 +182,87 @@ pub(super) fn dispatch_http_response(
 }
 
 /// Extracts substantive full text or PDF bytes from an open-access landing response.
-pub(super) fn extract_oa_landing_response(resp: HttpResponse) -> Option<LandingExtraction> {
+pub(super) fn extract_oa_landing_response(
+    resp: HttpResponse,
+) -> Result<Option<LandingExtraction>, AdfontesError> {
     if is_pdf_response(&resp) {
         let raw_bytes_fetched = resp.body.len();
-        return Some(LandingExtraction::Pdf {
+        return Ok(Some(LandingExtraction::Pdf {
             bytes: resp.body,
             source_url: resp.final_url,
             raw_bytes_fetched,
-        });
+        }));
     }
     let mime = resp.mime_type();
     if is_markdown_mime(&mime) {
         let markdown = normalize_markdown_spacing(&resp.decode_text());
         if markdown.len() >= MIN_FULLTEXT_CHARS {
-            return Some(LandingExtraction::FullText {
+            return Ok(Some(LandingExtraction::FullText {
                 format: TextFormat::Markdown,
                 title: None,
                 markdown,
                 source_url: resp.final_url,
                 raw_bytes_fetched: resp.body.len(),
-            });
+            }));
         }
     } else if is_html_mime(&mime) {
-        let extracted = extract_html_to_markdown(&resp.decode_text());
+        let extracted = extract_html_to_markdown(&resp.decode_text())?;
         if is_substantive_oa_html(&extracted.markdown) {
-            return Some(LandingExtraction::FullText {
+            return Ok(Some(LandingExtraction::FullText {
                 format: TextFormat::Html,
                 title: extracted.title,
                 markdown: extracted.markdown,
                 source_url: resp.final_url,
                 raw_bytes_fetched: resp.body.len(),
-            });
+            }));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Validates and extracts HTML full text from an `arXiv` / `ar5iv` HTTP 200 response.
 ///
-/// Returns an explanatory skip reason (`Err(String)`) when the endpoint redirected to `/abs/`,
-/// returned a non-HTML MIME type, served an HTML-unavailable notice stub, or produced too little
-/// body text.
-pub(super) fn extract_arxiv_html_response(resp: HttpResponse) -> Result<ArxivHtmlText, String> {
+/// Returns [`ArxivHtmlOutcome::Skipped`] when the endpoint redirected to `/abs/`, returned a
+/// non-HTML MIME type, served an HTML-unavailable notice stub, exceeded HTML DOM bounds, or
+/// produced too little body text.
+pub(super) fn extract_arxiv_html_response(
+    resp: HttpResponse,
+) -> Result<ArxivHtmlOutcome, AdfontesError> {
     if is_arxiv_abs_url(&resp.final_url) {
-        return Err("redirected to /abs/".to_owned());
+        return Ok(ArxivHtmlOutcome::Skipped("redirected to /abs/".to_owned()));
     }
     let mime = resp.mime_type();
     if !is_html_mime(&mime) {
-        return Err(format!("unexpected MIME `{mime}`"));
+        return Ok(ArxivHtmlOutcome::Skipped(format!(
+            "unexpected MIME `{mime}`"
+        )));
     }
     let decoded = resp.decode_text();
-    let extracted = extract_html_to_markdown(&decoded);
+    let extracted = match extract_html_to_markdown(&decoded) {
+        Ok(extracted) => extracted,
+        Err(AdfontesError::Extraction { detail, .. }) => {
+            return Ok(ArxivHtmlOutcome::Skipped(detail));
+        }
+        Err(other) => return Err(other),
+    };
     if extracted.markdown.len() < MAX_ARXIV_STUB_CHECK_LEN
         && looks_like_arxiv_no_html_stub(&extracted.markdown)
     {
-        return Err("HTML unavailable notice".to_owned());
+        return Ok(ArxivHtmlOutcome::Skipped(
+            "HTML unavailable notice".to_owned(),
+        ));
     }
     if extracted.markdown.len() < MIN_FULLTEXT_CHARS {
-        return Err("extracted body too short".to_owned());
+        return Ok(ArxivHtmlOutcome::Skipped(
+            "extracted body too short".to_owned(),
+        ));
     }
-    Ok(ArxivHtmlText {
+    Ok(ArxivHtmlOutcome::Extracted(ArxivHtmlText {
         title: extracted.title,
         markdown: extracted.markdown,
         source_url: resp.final_url,
         raw_bytes_fetched: resp.body.len(),
-    })
+    }))
 }
 
 /// Returns `true` when `resp` carries a verified PDF MIME/magic payload.
@@ -454,13 +479,22 @@ mod tests {
             format!("<article><h1>Exact Bounds</h1><p>{body}</p></article>").as_bytes(),
         );
 
-        let abs_result = extract_arxiv_html_response(abs_resp);
-        let stub_result = extract_arxiv_html_response(stub_resp);
+        let abs_result = extract_arxiv_html_response(abs_resp).unwrap();
+        let stub_result = extract_arxiv_html_response(stub_resp).unwrap();
         let good_result = extract_arxiv_html_response(good_resp).unwrap();
 
-        assert_eq!(abs_result.unwrap_err(), "redirected to /abs/");
-        assert_eq!(stub_result.unwrap_err(), "HTML unavailable notice");
-        assert_eq!(good_result.title.as_deref(), Some("Exact Bounds"));
+        assert!(matches!(
+            abs_result,
+            ArxivHtmlOutcome::Skipped(ref reason) if reason == "redirected to /abs/"
+        ));
+        assert!(matches!(
+            stub_result,
+            ArxivHtmlOutcome::Skipped(ref reason) if reason == "HTML unavailable notice"
+        ));
+        assert!(matches!(
+            good_result,
+            ArxivHtmlOutcome::Extracted(ref extracted) if extracted.title.as_deref() == Some("Exact Bounds")
+        ));
     }
 
     #[test]
@@ -486,9 +520,9 @@ mod tests {
             .as_bytes(),
         );
 
-        assert!(extract_oa_landing_response(paywall_resp).is_none());
+        assert!(extract_oa_landing_response(paywall_resp).unwrap().is_none());
         assert!(matches!(
-            extract_oa_landing_response(full_resp),
+            extract_oa_landing_response(full_resp).unwrap(),
             Some(LandingExtraction::FullText {
                 format: TextFormat::Html,
                 ..
