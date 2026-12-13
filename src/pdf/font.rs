@@ -35,9 +35,12 @@ const MAX_TYPE1_FONTFILE_BYTES: usize = 256 * 1024;
 const MAX_TYPE1_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_PAGE_FONTS: usize = 256;
+const MAX_PAGE_FONT_SLOTS: usize = 1_024;
 const MAX_SIMPLE_FONT_WIDTHS: usize = 256;
 const MAX_FONT_WIDTH_ENTRIES: usize = 16_384;
+const MAX_DOC_FONT_WIDTH_WORK: usize = 256 * 1024;
 const MAX_DIFFERENCES_ITEMS: usize = 512;
+const MAX_DOC_DIFFERENCES_PARSES: usize = 1_024;
 
 const DEFAULT_GLYPH_WIDTH: f64 = 500.0;
 const DEFAULT_CID_WIDTH: f64 = 1000.0;
@@ -81,12 +84,14 @@ pub(super) enum Budgeted<T> {
     Exhausted,
 }
 
-/// Reusable per-document caches for resolved page fonts, shared `/ToUnicode` `CMap`s, and shared
-/// Type 1 `/FontFile` builtin encoding tables.
+/// Reusable per-document caches and work budgets for resolved page fonts, shared `/ToUnicode`
+/// `CMap`s, and shared Type 1 `/FontFile` builtin encoding tables.
 pub(super) struct FontCache {
     fonts: BTreeMap<ObjectId, Option<PageFont>>,
     cmaps: BTreeMap<ObjectId, Option<Rc<ForwardToUnicodeCMap>>>,
     type1_encodings: BTreeMap<ObjectId, Option<Arc<ByteGlyphTable>>>,
+    remaining_width_work: usize,
+    remaining_differences: usize,
 }
 
 impl FontCache {
@@ -96,6 +101,8 @@ impl FontCache {
             fonts: BTreeMap::new(),
             cmaps: BTreeMap::new(),
             type1_encodings: BTreeMap::new(),
+            remaining_width_work: MAX_DOC_FONT_WIDTH_WORK,
+            remaining_differences: MAX_DOC_DIFFERENCES_PARSES,
         }
     }
 
@@ -152,7 +159,11 @@ impl FontCache {
         if let Ok(to_unicode_raw) = font.get(KEY_TO_UNICODE) {
             match self.load_to_unicode_cmap(doc, to_unicode_raw, page_number, doc_budget)? {
                 Budgeted::Ready(Some(cmap)) => {
-                    let metrics = Rc::new(parse_font_metrics(doc, font));
+                    let metrics = Rc::new(parse_font_metrics(
+                        doc,
+                        font,
+                        &mut self.remaining_width_work,
+                    ));
                     return Ok(Budgeted::Ready(Some(PageFont {
                         encoding: PageFontEncoding::ToUnicode(cmap),
                         metrics,
@@ -165,7 +176,11 @@ impl FontCache {
 
         match self.resolve_non_cmap_encoding(doc, font, page_number, doc_budget)? {
             Budgeted::Ready(Some(encoding)) => {
-                let metrics = Rc::new(parse_font_metrics(doc, font));
+                let metrics = Rc::new(parse_font_metrics(
+                    doc,
+                    font,
+                    &mut self.remaining_width_work,
+                ));
                 Ok(Budgeted::Ready(Some(PageFont { encoding, metrics })))
             }
             Budgeted::Ready(None) => Ok(Budgeted::Ready(None)),
@@ -277,10 +292,13 @@ impl FontCache {
         match encoding_object {
             Object::Name(name) => Ok(Budgeted::Ready(resolve_named_encoding(name, is_composite))),
             Object::Dictionary(encoding_table) => {
+                if is_composite {
+                    return Ok(Budgeted::Ready(None));
+                }
                 if let Ok(kind) = encoding_table.get_type()
                     && kind != KEY_ENCODING
                 {
-                    return Ok(Budgeted::Ready(default_simple_encoding(is_composite)));
+                    return Ok(Budgeted::Ready(default_simple_encoding(false)));
                 }
                 let base_table = if let Some(table) = encoding_table
                     .get(b"BaseEncoding")
@@ -297,7 +315,11 @@ impl FontCache {
                     };
                     type1_base.unwrap_or_else(standard_one_byte_table)
                 };
-                let resolved_table = match parse_encoding_differences(doc, encoding_table) {
+                let resolved_table = match parse_encoding_differences(
+                    doc,
+                    encoding_table,
+                    &mut self.remaining_differences,
+                ) {
                     Some(overrides) => Arc::new(base_table.with_overrides(overrides)),
                     None => base_table,
                 };
@@ -539,10 +561,14 @@ fn collect_page_fonts<'a>(doc: &'a Document, page_id: ObjectId) -> Vec<PageFontE
     let mut entries = Vec::new();
     let mut seen_names: BTreeSet<&'a [u8]> = BTreeSet::new();
     let mut visited_nodes: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut inspected_slots = 0usize;
     let mut current_id = page_id;
 
     for _ in 0..MAX_PARENT_TREE_DEPTH {
-        if entries.len() >= MAX_PAGE_FONTS || !visited_nodes.insert(current_id) {
+        if entries.len() >= MAX_PAGE_FONTS
+            || inspected_slots >= MAX_PAGE_FONT_SLOTS
+            || !visited_nodes.insert(current_id)
+        {
             break;
         }
         let Ok(node) = doc.get_dictionary(current_id) else {
@@ -554,9 +580,10 @@ fn collect_page_fonts<'a>(doc: &'a Document, page_id: ObjectId) -> Vec<PageFontE
             && let Some(font_table) = resolve_dictionary(doc, fonts_obj)
         {
             for (name, value) in font_table {
-                if entries.len() >= MAX_PAGE_FONTS {
+                if entries.len() >= MAX_PAGE_FONTS || inspected_slots >= MAX_PAGE_FONT_SLOTS {
                     break;
                 }
+                inspected_slots += 1;
                 if seen_names.contains(name.as_slice()) {
                     continue;
                 }
@@ -646,6 +673,8 @@ const fn is_utf16be_predefined_cmap(name: &[u8]) -> bool {
             | b"UniJIS-UTF16-V"
             | b"UniJIS-UCS2-H"
             | b"UniJIS-UCS2-V"
+            | b"UniJIS-UCS2-HW-H"
+            | b"UniJIS-UCS2-HW-V"
             | b"UniKS-UTF16-H"
             | b"UniKS-UTF16-V"
             | b"UniKS-UCS2-H"
@@ -696,13 +725,20 @@ where
     }
 }
 
-fn parse_font_metrics(doc: &Document, font: &Dictionary) -> FontMetrics {
+fn parse_font_metrics(
+    doc: &Document,
+    font: &Dictionary,
+    remaining_width_work: &mut usize,
+) -> FontMetrics {
+    if *remaining_width_work == 0 {
+        return FontMetrics::default_fallback();
+    }
     let subtype = font
         .get(KEY_SUBTYPE)
         .ok()
         .and_then(|obj| obj.as_name().ok());
     if subtype == Some(KEY_TYPE0) {
-        return parse_composite_font_metrics(doc, font);
+        return parse_composite_font_metrics(doc, font, remaining_width_work);
     }
 
     let scale = if subtype == Some(b"Type3") {
@@ -742,9 +778,14 @@ fn parse_font_metrics(doc: &Document, font: &Dictionary) -> FontMetrics {
         return FontMetrics::default_fallback();
     };
 
+    let count = width_objs
+        .len()
+        .min(MAX_SIMPLE_FONT_WIDTHS)
+        .min(*remaining_width_work);
+    *remaining_width_work = remaining_width_work.saturating_sub(count);
     let widths: Vec<f64> = width_objs
         .iter()
-        .take(MAX_SIMPLE_FONT_WIDTHS)
+        .take(count)
         .map(|obj| {
             object_as_f64(obj)
                 .filter(|width| width.is_finite() && *width >= 0.0)
@@ -769,7 +810,11 @@ fn parse_font_metrics(doc: &Document, font: &Dictionary) -> FontMetrics {
     }
 }
 
-fn parse_composite_font_metrics(doc: &Document, font: &Dictionary) -> FontMetrics {
+fn parse_composite_font_metrics(
+    doc: &Document,
+    font: &Dictionary,
+    remaining_width_work: &mut usize,
+) -> FontMetrics {
     let descendants = font
         .get(b"DescendantFonts")
         .ok()
@@ -791,7 +836,7 @@ fn parse_composite_font_metrics(doc: &Document, font: &Dictionary) -> FontMetric
     let mut ranges = Vec::new();
     if let Ok(raw_widths) = cid_font.get(b"W") {
         let width_items = resolve_array(doc, raw_widths);
-        parse_cid_w_array(doc, width_items, &mut ranges);
+        parse_cid_w_array(doc, width_items, &mut ranges, remaining_width_work);
         ranges = normalize_cid_width_ranges(ranges);
     }
 
@@ -808,10 +853,16 @@ fn parse_composite_font_metrics(doc: &Document, font: &Dictionary) -> FontMetric
     }
 }
 
-fn parse_cid_w_array(doc: &Document, w_array: &[Object], ranges: &mut Vec<CidWidthRange>) {
+fn parse_cid_w_array(
+    doc: &Document,
+    w_array: &[Object],
+    ranges: &mut Vec<CidWidthRange>,
+    remaining_width_work: &mut usize,
+) {
+    let max_items = MAX_FONT_WIDTH_ENTRIES.min(*remaining_width_work);
     let mut index = 0usize;
     let mut inspected_items = 0usize;
-    while index < w_array.len() && inspected_items < MAX_FONT_WIDTH_ENTRIES {
+    while index < w_array.len() && inspected_items < max_items {
         inspected_items = inspected_items.saturating_add(1);
         let Some(first) = w_array
             .get(index)
@@ -829,7 +880,7 @@ fn parse_cid_w_array(doc: &Document, w_array: &[Object], ranges: &mut Vec<CidWid
         let nested_widths = resolve_array(doc, second);
         if !nested_widths.is_empty() {
             for (offset, item) in nested_widths.iter().enumerate() {
-                if inspected_items >= MAX_FONT_WIDTH_ENTRIES {
+                if inspected_items >= max_items {
                     break;
                 }
                 inspected_items = inspected_items.saturating_add(1);
@@ -863,6 +914,7 @@ fn parse_cid_w_array(doc: &Document, w_array: &[Object], ranges: &mut Vec<CidWid
             index += 1;
         }
     }
+    *remaining_width_work = remaining_width_work.saturating_sub(inspected_items);
 }
 
 fn normalize_cid_width_ranges(mut ranges: Vec<CidWidthRange>) -> Vec<CidWidthRange> {
@@ -897,7 +949,11 @@ fn lookup_cid_width(ranges: &[CidWidthRange], code: u32) -> Option<f64> {
 fn parse_encoding_differences(
     doc: &Document,
     encoding_table: &Dictionary,
+    remaining_differences: &mut usize,
 ) -> Option<ByteGlyphTable> {
+    if *remaining_differences == 0 {
+        return None;
+    }
     let diffs = encoding_table
         .get(b"Differences")
         .ok()
@@ -905,6 +961,7 @@ fn parse_encoding_differences(
     if diffs.is_empty() {
         return None;
     }
+    *remaining_differences -= 1;
 
     let mut table = ByteGlyphTable::empty();
     let mut has_entry = false;

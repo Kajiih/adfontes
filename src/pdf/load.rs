@@ -29,6 +29,11 @@ pub(super) fn load_decrypted_pdf(bytes: &[u8]) -> Result<Document, AdfontesError
                     reason: format!("PDF stream decompression exceeded {limit}-byte ceiling"),
                 }
             }
+            LopdfError::Decompress(DecompressError::TooManyFilters { .. }) => {
+                AdfontesError::SafetyBlock {
+                    reason: format!("PDF stream filter chain violated load ceiling: {pdf_error}"),
+                }
+            }
             other => AdfontesError::Extraction {
                 format: PDF_FORMAT_LABEL,
                 detail: format!("failed to parse PDF: {other}"),

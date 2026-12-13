@@ -4,8 +4,8 @@
 //! ancestor-inherited `/Pages` attributes (`Resources`, `MediaBox`, `CropBox`, `Rotate`), build a
 //! fresh spec-clean flat `/Pages` tree without `lopdf::Document::delete_pages` `/Parent`-cycle
 //! hangs or empty intermediate `/Pages` nodes, strip cross-page `Catalog`/`Page`/trailer keys, and
-//! enforce cumulative decompression, forward-only `/ToUnicode` `CMap`, and page text decoding
-//! budgets during loading, indexing, and slicing.
+//! enforce per-stream load limits plus cumulative indexing/slicing decompression, forward-only
+//! `/ToUnicode` `CMap`, and page text decoding budgets.
 
 architecture_component!(Pdf);
 
@@ -2893,6 +2893,80 @@ mod tests {
         )]))
     }
 
+    fn build_noisy_direct_cid_w_pdf(page_count: usize) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_root = doc.new_object_id();
+        let cid_font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"CIDFontType2".to_vec())),
+            (
+                "W",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Array(vec![Object::Integer(500); 8_000]),
+                ]),
+            ),
+        ]));
+        let mut direct_fonts = Dictionary::new();
+        for index in 0..32 {
+            let direct_type0 = Dictionary::from_iter([
+                ("Type", Object::Name(b"Font".to_vec())),
+                ("Subtype", Object::Name(b"Type0".to_vec())),
+                ("Encoding", Object::Name(b"UniJIS-UTF16-H".to_vec())),
+                (
+                    "DescendantFonts",
+                    Object::Array(vec![Object::Reference(cid_font_id)]),
+                ),
+            ]);
+            direct_fonts.set(format!("F{index:02}"), Object::Dictionary(direct_type0));
+        }
+        // Place 1,100 null slots lexicographically ahead of `ZZ` so `MAX_PAGE_FONT_SLOTS` skips `ZZ`.
+        for index in 0..1_100 {
+            direct_fonts.set(format!("N{index:04}"), Object::Null);
+        }
+        let skipped_font_id = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ]));
+        direct_fonts.set("ZZ", Object::Reference(skipped_font_id));
+        let shared_resources = doc.add_object(Dictionary::from_iter([(
+            "Font",
+            Object::Dictionary(direct_fonts),
+        )]));
+
+        let mut kids = Vec::with_capacity(page_count);
+        for _ in 0..page_count {
+            let content = doc.add_object(Stream::new(
+                Dictionary::new(),
+                b"BT /F00 10 Tf 72 720 Td <004F004B> Tj /ZZ 10 Tf (Skipped) Tj ET".to_vec(),
+            ));
+            let page_id = doc.add_object(Dictionary::from_iter([
+                ("Type", Object::Name(b"Page".to_vec())),
+                ("Parent", Object::Reference(pages_root)),
+                ("Resources", Object::Reference(shared_resources)),
+                ("Contents", Object::Reference(content)),
+            ]));
+            kids.push(Object::Reference(page_id));
+        }
+        doc.objects.insert(
+            pages_root,
+            Object::Dictionary(Dictionary::from_iter([
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Count", Object::Integer(i64::try_from(page_count).unwrap())),
+                ("Kids", Object::Array(kids)),
+            ])),
+        );
+        let catalog = doc.add_object(Dictionary::from_iter([
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_root)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
     fn build_direct_inherited_resources_pdf(page_texts: &[&str]) -> Vec<u8> {
         let mut doc = Document::with_version("1.5");
         let pages_root = doc.new_object_id();
@@ -3268,8 +3342,12 @@ mod tests {
         assert_eq!(sliced.page_texts[0].text(), "NestedBeta");
     }
 
-    #[test]
-    fn decodes_utf16be_predefined_cmap_cjk_and_surrogates_under_positive_tc() {
+    #[rstest::rstest]
+    #[case(b"UniJIS-UTF16-H")]
+    #[case(b"UniJIS-UCS2-HW-H")]
+    fn decodes_utf16be_predefined_cmap_cjk_and_surrogates_under_positive_tc(
+        #[case] cmap_name: &[u8],
+    ) {
         let mut doc = Document::with_version("1.5");
         let cid_font_id = doc.add_object(Dictionary::from_iter([
             ("Type", Object::Name(b"Font".to_vec())),
@@ -3279,7 +3357,7 @@ mod tests {
         let font_id = doc.add_object(Dictionary::from_iter([
             ("Type", Object::Name(b"Font".to_vec())),
             ("Subtype", Object::Name(b"Type0".to_vec())),
-            ("Encoding", Object::Name(b"UniJIS-UTF16-H".to_vec())),
+            ("Encoding", Object::Name(cmap_name.to_vec())),
             (
                 "DescendantFonts",
                 Object::Array(vec![Object::Reference(cid_font_id)]),
@@ -3298,6 +3376,21 @@ mod tests {
 
         let indexed = index_pdf_bytes(&bytes).unwrap();
         assert_eq!(indexed.page_texts[0].text(), "日 本 \u{1F600}");
+    }
+
+    #[test]
+    fn bounds_page_font_slots_and_repeated_direct_cid_w_work_across_pages() {
+        let bytes = build_noisy_direct_cid_w_pdf(10);
+
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        let texts: Vec<&str> = indexed
+            .page_texts
+            .iter()
+            .map(ExtractedPdfPage::text)
+            .collect();
+
+        assert_eq!(indexed.index.page_count, 10);
+        assert_eq!(texts, vec!["OK"; 10]);
     }
 
     #[test]
