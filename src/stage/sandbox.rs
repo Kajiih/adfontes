@@ -283,16 +283,17 @@ pub(super) fn read_bounded_confined_pdf(
 
     let canonical_pdf = join_normal_segments(&matched.root.canonical, &matched.tail);
     resolved.reject_forbidden_path(&canonical_pdf)?;
+    let parent_path = join_normal_segments(&matched.root.canonical, parent_dirs);
 
     let parent_dir = walk_confined_dir(
         matched.root,
         &resolved.shared_temp_roots,
         parent_dirs,
-        &canonical_pdf,
+        &parent_path,
         resolved.effective_uid,
         WalkMode::RequireExisting,
     )?
-    .ok_or_else(|| map_openat_dir_error(Errno::NOENT, &canonical_pdf))?;
+    .ok_or_else(|| map_openat_dir_error(Errno::NOENT, &parent_path, WalkMode::RequireExisting))?;
 
     let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = openat(
@@ -494,6 +495,8 @@ impl ResolvedPolicy {
         if let Some(ref canonical) = canon_system_tmp {
             resolved.shared_temp_roots.push(canonical.clone());
             resolved.allowed_roots.push(AllowedRoot {
+                anchor: canonical.clone(),
+                root_segments: Vec::new(),
                 canonical: canonical.clone(),
                 aliases: unique_aliases(canonical, &norm_system_tmp),
                 kind: RootKind::SharedTemp,
@@ -572,6 +575,8 @@ impl ResolvedPolicy {
             push_unique_root(
                 &mut self.allowed_roots,
                 AllowedRoot {
+                    anchor: canonical_temp.clone(),
+                    root_segments: Vec::new(),
                     aliases: unique_aliases(&canonical_temp, &abs_temp),
                     canonical: canonical_temp,
                     kind,
@@ -599,13 +604,15 @@ impl ResolvedPolicy {
         self.reject_overbroad_root(&abs_configured, LABEL_CONFIGURED_ROOT, false)?;
         self.reject_forbidden_path(&abs_configured)?;
 
-        let canonical_configured = resolve_existing_prefix_canonical(&abs_configured, label)?;
-        self.reject_overbroad_root(&canonical_configured, LABEL_CONFIGURED_ROOT, false)?;
-        self.reject_forbidden_path(&canonical_configured)?;
+        let resolved_prefix = resolve_existing_prefix_canonical(&abs_configured, label)?;
+        self.reject_overbroad_root(&resolved_prefix.canonical, LABEL_CONFIGURED_ROOT, false)?;
+        self.reject_forbidden_path(&resolved_prefix.canonical)?;
 
         Ok(AllowedRoot {
-            aliases: unique_aliases(&canonical_configured, &abs_configured),
-            canonical: canonical_configured,
+            anchor: resolved_prefix.anchor,
+            root_segments: resolved_prefix.uncreated_segments,
+            aliases: unique_aliases(&resolved_prefix.canonical, &abs_configured),
+            canonical: resolved_prefix.canonical,
             kind,
         })
     }
@@ -693,6 +700,10 @@ impl ResolvedPolicy {
 
 #[derive(Debug, Clone)]
 struct AllowedRoot {
+    /// Verified canonical directory that already existed when policy was evaluated.
+    anchor: PathBuf,
+    /// Forward-order segments from `anchor` to `canonical`, walked one hop at a time with `O_NOFOLLOW`.
+    root_segments: Vec<OsString>,
     canonical: PathBuf,
     aliases: Vec<PathBuf>,
     kind: RootKind,
@@ -844,7 +855,7 @@ fn walk_confined_dir(
                         cur_dir = next_dir;
                     }
                     Err(Errno::NOENT) if mode == WalkMode::ValidateOnly => return Ok(None),
-                    Err(errno) => return Err(map_openat_dir_error(errno, display_path)),
+                    Err(errno) => return Err(map_openat_dir_error(errno, display_path, mode)),
                 }
             }
         }
@@ -862,48 +873,73 @@ fn open_or_prepare_root(
     effective_uid: u32,
     mode: WalkMode,
 ) -> Result<Option<File>, AdfontesError> {
-    match openat(CWD, &root.canonical, DIR_OPEN_FLAGS, Mode::empty()) {
-        Ok(fd) => {
-            let dir_file = File::from(fd);
-            verify_dir_fd_for_root_kind(
-                &dir_file,
-                &root.canonical,
-                effective_uid,
-                root.kind,
-                mode == WalkMode::CreateAndOpen,
-            )?;
-            return Ok(Some(dir_file));
-        }
-        Err(Errno::NOENT) if mode != WalkMode::RequireExisting => {}
-        Err(errno) => return Err(map_openat_dir_error(errno, &root.canonical)),
-    }
+    let mut cur_dir = match openat(CWD, &root.anchor, DIR_OPEN_FLAGS, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) if mode == WalkMode::ValidateOnly => return Ok(None),
+        Err(errno) => return Err(map_openat_dir_error(errno, &root.anchor, mode)),
+    };
 
-    let found = find_existing_canonical_ancestor(&root.canonical)?;
-    let mut cur_dir = openat_dir_fd(CWD, &found.existing)?;
-    verify_missing_root_ancestor(&cur_dir, &found.existing, shared_temp_roots, effective_uid)?;
-
-    if mode == WalkMode::ValidateOnly {
-        return Ok(None);
-    }
-
-    let total_missing = found.missing_tail.len();
-    for (idx, segment) in found.missing_tail.into_iter().rev().enumerate() {
-        let enforce_mode = idx + 1 == total_missing && root.kind == RootKind::PrivateStagingRoot;
-        cur_dir = mkdirat_and_verify(
+    if root.root_segments.is_empty() {
+        verify_dir_fd_for_root_kind(
             &cur_dir,
-            &segment,
             &root.canonical,
             effective_uid,
-            enforce_mode,
+            root.kind,
+            mode == WalkMode::CreateAndOpen,
         )?;
+        return Ok(Some(cur_dir));
+    }
+
+    verify_missing_root_ancestor(&cur_dir, &root.anchor, shared_temp_roots, effective_uid)?;
+
+    let total_segments = root.root_segments.len();
+    for (idx, segment) in root.root_segments.iter().enumerate() {
+        let is_root_leaf = idx + 1 == total_segments;
+        cur_dir = match mode {
+            WalkMode::CreateAndOpen => {
+                let next = create_or_open_segment(&cur_dir, segment, &root.canonical)?;
+                if is_root_leaf {
+                    verify_dir_fd_for_root_kind(
+                        &next,
+                        &root.canonical,
+                        effective_uid,
+                        root.kind,
+                        true,
+                    )?;
+                } else {
+                    verify_dir_fd_owner_and_mode(&next, &root.canonical, effective_uid, false)?;
+                }
+                next
+            }
+            WalkMode::ValidateOnly | WalkMode::RequireExisting => {
+                match openat(&cur_dir, segment.as_os_str(), DIR_OPEN_FLAGS, Mode::empty()) {
+                    Ok(next_fd) => {
+                        let next = File::from(next_fd);
+                        if is_root_leaf {
+                            verify_dir_fd_for_root_kind(
+                                &next,
+                                &root.canonical,
+                                effective_uid,
+                                root.kind,
+                                false,
+                            )?;
+                        } else {
+                            verify_dir_fd_owner_and_mode(
+                                &next,
+                                &root.canonical,
+                                effective_uid,
+                                false,
+                            )?;
+                        }
+                        next
+                    }
+                    Err(Errno::NOENT) if mode == WalkMode::ValidateOnly => return Ok(None),
+                    Err(errno) => return Err(map_openat_dir_error(errno, &root.canonical, mode)),
+                }
+            }
+        };
     }
     Ok(Some(cur_dir))
-}
-
-fn openat_dir_fd<Fd: rustix::fd::AsFd>(dir_fd: Fd, path: &Path) -> Result<File, AdfontesError> {
-    openat(dir_fd, path, DIR_OPEN_FLAGS, Mode::empty())
-        .map(File::from)
-        .map_err(|errno| map_openat_dir_error(errno, path))
 }
 
 fn mkdirat_and_verify(
@@ -912,6 +948,16 @@ fn mkdirat_and_verify(
     full_path: &Path,
     effective_uid: u32,
     enforce_owner_only_mode: bool,
+) -> Result<File, AdfontesError> {
+    let next = create_or_open_segment(parent_fd, segment, full_path)?;
+    verify_dir_fd_owner_and_mode(&next, full_path, effective_uid, enforce_owner_only_mode)?;
+    Ok(next)
+}
+
+fn create_or_open_segment(
+    parent_fd: &File,
+    segment: &OsStr,
+    full_path: &Path,
 ) -> Result<File, AdfontesError> {
     match mkdirat(parent_fd, segment, Mode::RWXU) {
         Ok(()) | Err(Errno::EXIST) => {}
@@ -922,11 +968,9 @@ fn mkdirat_and_verify(
             });
         }
     }
-    let next = openat(parent_fd, segment, DIR_OPEN_FLAGS, Mode::empty())
+    openat(parent_fd, segment, DIR_OPEN_FLAGS, Mode::empty())
         .map(File::from)
-        .map_err(|errno| map_openat_dir_error(errno, full_path))?;
-    verify_dir_fd_owner_and_mode(&next, full_path, effective_uid, enforce_owner_only_mode)?;
-    Ok(next)
+        .map_err(|errno| map_openat_dir_error(errno, full_path, WalkMode::CreateAndOpen))
 }
 
 fn verify_missing_root_ancestor(
@@ -1056,8 +1100,10 @@ fn reject_non_sticky_world_writable(
     Ok(())
 }
 
-fn map_openat_dir_error(errno: Errno, path: &Path) -> AdfontesError {
-    if matches!(errno, Errno::LOOP | Errno::NOTDIR | Errno::NOENT) {
+fn map_openat_dir_error(errno: Errno, path: &Path, mode: WalkMode) -> AdfontesError {
+    let is_symlink_or_race = matches!(errno, Errno::LOOP | Errno::NOTDIR)
+        || (errno == Errno::NOENT && mode == WalkMode::CreateAndOpen);
+    if is_symlink_or_race {
         return AdfontesError::SafetyBlock {
             reason: format!(
                 "staging path `{}` traversed a symlink or non-directory component ({errno})",
@@ -1071,7 +1117,16 @@ fn map_openat_dir_error(errno: Errno, path: &Path) -> AdfontesError {
     }
 }
 
-fn resolve_existing_prefix_canonical(path: &Path, label: &str) -> Result<PathBuf, AdfontesError> {
+struct ResolvedCanonicalPrefix {
+    anchor: PathBuf,
+    uncreated_segments: Vec<OsString>,
+    canonical: PathBuf,
+}
+
+fn resolve_existing_prefix_canonical(
+    path: &Path,
+    label: &str,
+) -> Result<ResolvedCanonicalPrefix, AdfontesError> {
     let found = split_existing_prefix(path, label)?;
     let target = fs::metadata(&found.existing).map_err(|error| AdfontesError::SafetyBlock {
         reason: format!(
@@ -1087,53 +1142,30 @@ fn resolve_existing_prefix_canonical(path: &Path, label: &str) -> Result<PathBuf
             ),
         });
     }
-    let mut canonical = fs::canonicalize(&found.existing).map_err(|source| AdfontesError::Io {
+    let anchor = fs::canonicalize(&found.existing).map_err(|source| AdfontesError::Io {
         context: format!(
             "canonicalizing {label} ancestor `{}`",
             found.existing.display()
         ),
         source,
     })?;
-    for segment in found.missing_tail.into_iter().rev() {
-        canonical.push(segment);
-    }
-    Ok(canonical)
+    let canonical = join_normal_segments(&anchor, &found.missing_tail);
+    Ok(ResolvedCanonicalPrefix {
+        anchor,
+        uncreated_segments: found.missing_tail,
+        canonical,
+    })
 }
 
 fn canonicalize_existing_prefix_best_effort(path: &Path) -> Option<PathBuf> {
     let found = split_existing_prefix(path, "forbidden path").ok()?;
-    let mut canonical = fs::canonicalize(&found.existing).ok()?;
-    for segment in found.missing_tail.into_iter().rev() {
-        canonical.push(segment);
-    }
-    Some(canonical)
+    let anchor = fs::canonicalize(&found.existing).ok()?;
+    Some(join_normal_segments(&anchor, &found.missing_tail))
 }
 
 struct ExistingPrefix {
     existing: PathBuf,
-    meta: fs::Metadata,
     missing_tail: Vec<OsString>,
-}
-
-fn find_existing_canonical_ancestor(path: &Path) -> Result<ExistingPrefix, AdfontesError> {
-    let found = split_existing_prefix(path, "staging root")?;
-    if found.meta.file_type().is_symlink() {
-        return Err(AdfontesError::SafetyBlock {
-            reason: format!(
-                "staging root ancestor `{}` must not be a symlink",
-                found.existing.display()
-            ),
-        });
-    }
-    if !found.meta.is_dir() {
-        return Err(AdfontesError::SafetyBlock {
-            reason: format!(
-                "staging root ancestor `{}` exists and is not a directory",
-                found.existing.display()
-            ),
-        });
-    }
-    Ok(found)
 }
 
 fn split_existing_prefix(path: &Path, label: &str) -> Result<ExistingPrefix, AdfontesError> {
@@ -1141,10 +1173,10 @@ fn split_existing_prefix(path: &Path, label: &str) -> Result<ExistingPrefix, Adf
     let mut missing_tail = Vec::new();
     loop {
         match fs::symlink_metadata(&existing) {
-            Ok(meta) => {
+            Ok(_) => {
+                missing_tail.reverse();
                 return Ok(ExistingPrefix {
                     existing,
-                    meta,
                     missing_tail,
                 });
             }
@@ -1994,5 +2026,43 @@ mod tests {
         assert_eq!(written_in_moved, "pinned content");
         assert!(!leaked_to_decoy);
         assert!(!moved_dir.join("paper.md").exists());
+    }
+
+    #[test]
+    fn materialize_blocks_intermediate_symlink_created_after_policy_validation() {
+        let mut harness = SandboxHarness::new();
+        let forbidden_root = harness.path().join("forbidden-target");
+        let forbidden_leaf = forbidden_root.join("skills");
+        fs::create_dir_all(&forbidden_leaf).unwrap();
+        fs::set_permissions(&forbidden_leaf, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let uncreated_mid = harness.path().join("raced-mid");
+        let staged_root = uncreated_mid.join("skills");
+        harness.policy.configured_staging_dir = Some(staged_root);
+
+        let plan = validate_staging_dir_policy(None, &harness.policy).unwrap();
+        // Simulate a local TOCTOU race inserting an intermediate symlink before `materialize()`.
+        symlink(&forbidden_root, &uncreated_mid).unwrap();
+
+        let failure = plan.materialize().unwrap_err();
+        let leaf_mode = fs::metadata(&forbidden_leaf).unwrap().mode() & 0o777;
+
+        assert!(matches!(failure, AdfontesError::SafetyBlock { .. }));
+        assert_eq!(leaf_mode, 0o755);
+    }
+
+    #[test]
+    fn read_bounded_confined_pdf_reports_io_not_found_for_missing_parent_dir() {
+        let harness = SandboxHarness::new();
+        let missing_pdf = harness.path().join("nonexistent-dir").join("paper.pdf");
+
+        let Err(failure) = read_bounded_confined_pdf(&missing_pdf, &harness.policy) else {
+            panic!("expected I/O error for missing parent directory");
+        };
+
+        assert!(matches!(
+            failure,
+            AdfontesError::Io { ref source, .. } if source.kind() == io::ErrorKind::NotFound
+        ));
     }
 }
