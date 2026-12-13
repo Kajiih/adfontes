@@ -2238,7 +2238,11 @@ mod tests {
                 ..
             } if limit == one_mib
         ));
-        assert!(failure.to_string().contains("max_pdf_mib"));
+        assert!(
+            failure
+                .to_string()
+                .contains("higher PDF size limit up to 256 MiB")
+        );
     }
 
     #[test]

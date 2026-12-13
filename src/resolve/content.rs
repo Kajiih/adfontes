@@ -9,15 +9,13 @@ use crate::extract::{
 };
 use crate::model::{
     AdfontesError, ExtractedDocument, ExtractedPayload, HttpUrl, TextFormat, UnavailableReason,
-    WorkMetadata, is_pdf_media_type,
+    WorkMetadata, has_pdf_magic, is_pdf_media_type, starts_with_pdf_magic,
 };
-use crate::pdf::is_pdf_magic;
 use crate::transport::HttpResponse;
 
 pub(super) const MIME_PLAIN_TEXT: &str = "text/plain";
 pub(super) const MIN_FULLTEXT_CHARS: usize = 160;
 
-const PDF_MAGIC_PREFIX: &[u8] = b"%PDF-";
 const MIN_OA_LANDING_HTML_CHARS: usize = 2_500;
 const MIN_OA_LANDING_HEADINGLESS_CHARS: usize = 5_000;
 const MIN_OA_PAYWALL_OVERRIDE_CHARS: usize = 6_000;
@@ -246,7 +244,7 @@ pub(super) fn extract_arxiv_html_response(resp: HttpResponse) -> Result<ArxivHtm
 pub(super) fn is_pdf_response(resp: &HttpResponse) -> bool {
     let mime = resp.mime_type();
     if is_pdf_media_type(&mime) {
-        return is_pdf_magic(&resp.body);
+        return has_pdf_magic(&resp.body);
     }
     if is_html_mime(&mime)
         || is_markdown_mime(&mime)
@@ -342,35 +340,6 @@ fn try_dispatch_xml_response(
             Ok(None)
         }
     }
-}
-
-fn starts_with_pdf_magic(bytes: &[u8]) -> bool {
-    let trimmed = bytes
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .and_then(|start| bytes.get(start..))
-        .unwrap_or_default();
-    let Some(rest) = trimmed.strip_prefix(PDF_MAGIC_PREFIX) else {
-        return false;
-    };
-    // ISO 32000-1 §7.5.2 header line: `%PDF-<major>.<minor>` followed by EOL (rejecting TeX
-    // comments such as `%PDF-1.7 compatibility note`).
-    let Some((major, after_major)) = rest.split_first() else {
-        return false;
-    };
-    let Some((dot, after_dot)) = after_major.split_first() else {
-        return false;
-    };
-    let Some((minor, after_version)) = after_dot.split_first() else {
-        return false;
-    };
-    if !major.is_ascii_digit() || *dot != b'.' || !minor.is_ascii_digit() {
-        return false;
-    }
-    after_version
-        .iter()
-        .find(|&&byte| byte != b' ' && byte != b'\t')
-        .is_some_and(|&byte| matches!(byte, b'\r' | b'\n'))
 }
 
 fn is_substantive_oa_html(markdown: &str) -> bool {

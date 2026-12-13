@@ -13,16 +13,28 @@ use self::manifest::{
     format_metadata_only_note, format_pdf_page_index_document, format_slice_summary,
     prepare_full_text, prepare_pdf_text_document,
 };
-pub use self::manifest::{build_document_slug, format_compact_index};
+pub use self::manifest::{
+    PdfTextSummary, StagedOutcome, build_document_slug, format_compact_index,
+};
 #[cfg(test)]
 pub use self::sandbox::TestSandbox;
 use self::sandbox::{ConfinedDir, read_bounded_confined_pdf, resolve_confined_staging_dir};
 pub use self::sandbox::{StagingPolicy, ValidatedStagingPlan, validate_staging_dir_policy};
 use crate::model::{
-    AdfontesError, ExtractedDocument, ExtractedPayload, PageSpan, ParsedTarget, PdfTextSummary,
-    StagedOutcome, StagedResult,
+    AdfontesError, ExtractedDocument, ExtractedPayload, PageSpan, ParsedTarget, WorkMetadata,
 };
 use crate::pdf::{index_pdf_bytes, slice_pdf_bytes};
+
+/// Final staged result returned by the `Stage` pipeline to CLI and MCP callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedResult {
+    /// Bibliographic provenance metadata.
+    pub metadata: WorkMetadata,
+    /// Variant-specific staged paths and structural index.
+    pub outcome: StagedOutcome,
+    /// Bounded (`<= 3,600 B`) compact navigation manifest printed to stdout / MCP tool output.
+    pub compact_index: String,
+}
 
 /// Output summary produced by [`slice_staged_pdf`].
 #[derive(Debug, Clone, PartialEq, Eq)]

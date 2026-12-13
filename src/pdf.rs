@@ -20,7 +20,6 @@ use std::num::NonZeroU32;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, decode_text_string};
 
-pub use self::load::is_pdf_magic;
 use self::load::load_decrypted_pdf;
 use self::object::{
     MAX_PARENT_TREE_DEPTH, PDF_FORMAT_LABEL, object_as_bytes, resolve_array, resolve_dictionary,

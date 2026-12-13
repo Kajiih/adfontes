@@ -32,7 +32,7 @@ use crate::extract::{
 };
 use crate::model::{
     AdfontesError, ArxivId, Doi, ExtractedDocument, HttpUrl, ParsedTarget, PayloadSizeLimit,
-    PdfByteLimit, PmcId, Pmid, RfcNumber, ScholarlyId, TextFormat, WorkMetadata,
+    PdfByteLimit, PmcId, Pmid, RfcNumber, ScholarlyId, TextFormat, UrlHost, WorkMetadata,
     classify_known_scholarly_url,
 };
 use crate::transport::{HttpClient, HttpResponse};
@@ -66,6 +66,8 @@ const HTTP_TOO_MANY_REQUESTS: u16 = 429;
 const HTTP_SERVER_ERROR_START: u16 = 500;
 const MAX_EMAIL_TOTAL_LEN: usize = 254;
 const PLACEHOLDER_EMAIL_DOMAINS: &[&str] = &["example.com", "example.org", "example.net"];
+const GITHUB_BLOB_MIN_SEGMENTS: usize = 5;
+const GITHUB_BLOB_TAIL_INDEX: usize = 3;
 
 /// Base service URLs used by scholarly retrieval waterfalls.
 ///
@@ -283,7 +285,7 @@ async fn resolve_url(
     config: &ResolverConfig,
 ) -> Result<ExtractedDocument, AdfontesError> {
     budget.client.validate_url_policy(url)?;
-    let initial_raw_github = url.to_raw_github_url();
+    let initial_raw_github = to_raw_github_url(url);
     let response = if let Some(ref raw_github) = initial_raw_github {
         match budget.get(raw_github, Some(ACCEPT_WEB_PREFERRED)).await {
             Ok(resp) if resp.status == HTTP_OK => resp,
@@ -303,7 +305,7 @@ async fn resolve_url(
 
     // Rewrite post-redirect GitHub `/blob/` URLs to `raw.githubusercontent.com` before falling back.
     let response = if response.final_url != *url
-        && let Some(raw_github) = response.final_url.to_raw_github_url()
+        && let Some(raw_github) = to_raw_github_url(&response.final_url)
         && initial_raw_github.as_ref() != Some(&raw_github)
     {
         match budget.get(&raw_github, Some(ACCEPT_WEB_PREFERRED)).await {
@@ -323,6 +325,37 @@ async fn resolve_url(
     }
 
     dispatch_http_response(response)
+}
+
+/// Rewrites `https://github.com/<owner>/<repo>/blob/<ref>/<path>` to `raw.githubusercontent.com`.
+///
+/// Strips any query string (`?plain=1`) and requires standard default HTTPS/HTTP ports and
+/// non-empty path segments so malformed `//` paths are not rewritten.
+fn to_raw_github_url(url: &HttpUrl) -> Option<HttpUrl> {
+    if url.port().is_some() {
+        return None;
+    }
+    let UrlHost::Domain(domain) = url.host() else {
+        return None;
+    };
+    if !domain.eq_ignore_ascii_case("github.com") && !domain.eq_ignore_ascii_case("www.github.com")
+    {
+        return None;
+    }
+    let segments: Vec<&str> = url.path().strip_prefix('/')?.split('/').collect();
+    if segments.len() < GITHUB_BLOB_MIN_SEGMENTS
+        || segments.iter().any(|segment| segment.is_empty())
+        || *segments.get(2)? != "blob"
+    {
+        return None;
+    }
+    let owner = segments.first()?;
+    let repo = segments.get(1)?;
+    let tail = segments.get(GITHUB_BLOB_TAIL_INDEX..)?.join("/");
+    HttpUrl::parse(&format!(
+        "https://raw.githubusercontent.com/{owner}/{repo}/{tail}"
+    ))
+    .ok()
 }
 
 const fn should_propagate_direct_url_error(error: &AdfontesError) -> bool {
@@ -3212,7 +3245,11 @@ mod tests {
                 ..
             } if limit == one_mib
         ));
-        assert!(error.to_string().contains("retry with `--max-pdf-mib`"));
+        assert!(
+            error
+                .to_string()
+                .contains("retry with a higher PDF size limit up to 256 MiB")
+        );
         assert!(matches!(
             retried.payload,
             ExtractedPayload::Pdf { ref bytes, .. } if bytes.len() == 1_048_577
@@ -3689,6 +3726,26 @@ mod tests {
                 reason: UnavailableReason::NoOpenAccessCopy,
             }
         );
+    }
+
+    #[test]
+    fn rewrites_github_blob_urls_and_rejects_malformed_paths() {
+        let blob = HttpUrl::parse(
+            "https://github.com/python/peps/blob/main/peps/pep-0695.rst?plain=1#abstract",
+        )
+        .unwrap();
+        let tree = HttpUrl::parse("https://github.com/python/peps/tree/main/peps").unwrap();
+        let double_slash =
+            HttpUrl::parse("https://github.com/owner/repo//blob/main/file.md").unwrap();
+        let custom_port =
+            HttpUrl::parse("https://github.com:8443/owner/repo/blob/main/file.md").unwrap();
+        assert_eq!(
+            to_raw_github_url(&blob).unwrap().as_str(),
+            "https://raw.githubusercontent.com/python/peps/main/peps/pep-0695.rst"
+        );
+        assert_eq!(to_raw_github_url(&tree), None);
+        assert_eq!(to_raw_github_url(&double_slash), None);
+        assert_eq!(to_raw_github_url(&custom_port), None);
     }
 
     async fn mount_json_mocks(server: &MockServer, entries: &[(&str, serde_json::Value)]) {

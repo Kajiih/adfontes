@@ -128,7 +128,7 @@ define_architecture! {
         tex      => [markdown],
     }),
     /// Keyless scholarly retrieval waterfalls and format dispatch (`resolve`).
-    Resolve      => [Extract, Pdf, Transport, Model] (modules: {
+    Resolve      => [Extract, Transport, Model] (modules: {
         providers => [],
         content   => [],
         session   => [providers],

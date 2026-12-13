@@ -1,29 +1,17 @@
-//! Bounded `lopdf` document loading and `%PDF-` signature detection for the `Pdf` component.
+//! Bounded `lopdf` document loading for the `Pdf` component.
 
 use lopdf::{DecompressError, Document, Error as LopdfError, LoadOptions};
 
 use super::object::PDF_FORMAT_LABEL;
-use crate::model::AdfontesError;
+use crate::model::{AdfontesError, has_pdf_magic};
 
 const ENCRYPT_NAME: &[u8] = b"Encrypt";
-const PDF_MAGIC: &[u8] = b"%PDF-";
-const PDF_MAGIC_SCAN_WINDOW: usize = 1024;
 const MAX_PDF_LOAD_STREAM_BYTES: usize = 8 * 1024 * 1024;
-
-/// Returns `true` if `bytes` contains the `%PDF-` signature within its first 1,024 bytes.
-#[must_use]
-pub fn is_pdf_magic(bytes: &[u8]) -> bool {
-    let window_len = bytes.len().min(PDF_MAGIC_SCAN_WINDOW);
-    let prefix = bytes.get(..window_len).unwrap_or_default();
-    prefix
-        .windows(PDF_MAGIC.len())
-        .any(|window| window == PDF_MAGIC)
-}
 
 /// Loads and validates a decrypted `lopdf::Document` from untrusted raw PDF bytes under `lopdf`'s
 /// per-stream decompression ceiling (`filter: None` preserves `lopdf`'s built-in xref recovery).
 pub(super) fn load_decrypted_pdf(bytes: &[u8]) -> Result<Document, AdfontesError> {
-    if !is_pdf_magic(bytes) {
+    if !has_pdf_magic(bytes) {
         return Err(AdfontesError::Extraction {
             format: PDF_FORMAT_LABEL,
             detail: "input bytes do not begin with `%PDF-` signature".to_owned(),

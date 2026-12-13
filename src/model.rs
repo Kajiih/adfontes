@@ -6,11 +6,9 @@
 architecture_component!(Model);
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
 use std::str::FromStr;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -19,12 +17,6 @@ use url::{Host, Url};
 
 /// Maximum number of PDF pages allowed in a single [`PageSpan`] slice.
 pub const MAX_PDF_SLICE_PAGES: u32 = 8;
-
-/// Maximum PDF page count recommended for direct whole-file multimodal `read_file` inspection.
-pub const DIRECT_PDF_READ_MAX_PAGES: u32 = 20;
-
-/// Minimum non-whitespace character count for an extracted PDF page to be considered readable text.
-pub const MIN_READABLE_PDF_PAGE_CHARS: usize = 50;
 
 /// Default maximum PDF size (`100 MiB`) allowed during HTTP retrieval.
 pub const DEFAULT_MAX_PDF_MIB: u16 = 100;
@@ -38,6 +30,9 @@ const BYTES_PER_MIB: usize = 1024 * 1024;
 /// Hard maximum PDF payload size in bytes (`256 MiB`), shared by HTTP PDF fetch and local slicing.
 pub const MAX_ALLOWED_PDF_BYTES: usize = (MAX_ALLOWED_PDF_MIB as usize) * BYTES_PER_MIB;
 
+const PDF_MAGIC_PREFIX: &[u8] = b"%PDF-";
+const PDF_MAGIC_SCAN_WINDOW: usize = 1024;
+
 /// Returns `true` when `media_type` (lowercased, without parameters) denotes a PDF document.
 #[must_use]
 pub fn is_pdf_media_type(media_type: &str) -> bool {
@@ -45,6 +40,33 @@ pub fn is_pdf_media_type(media_type: &str) -> bool {
         media_type,
         "application/pdf" | "application/x-pdf" | "application/acrobat"
     )
+}
+
+/// Returns `true` if `bytes` contains an ISO 32000-1 §7.5.2 `%PDF-<major>.<minor>` header line
+/// starting within its first 1,024 bytes.
+#[must_use]
+pub fn has_pdf_magic(bytes: &[u8]) -> bool {
+    let scan_end = bytes.len().min(PDF_MAGIC_SCAN_WINDOW);
+    for offset in 0..scan_end {
+        if let Some(candidate) = bytes.get(offset..)
+            && is_pdf_header_line(candidate)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `bytes` begins with an ISO 32000-1 §7.5.2 `%PDF-<major>.<minor>` header line
+/// after optional leading ASCII whitespace.
+#[must_use]
+pub fn starts_with_pdf_magic(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .and_then(|start| bytes.get(start..))
+        .unwrap_or_default();
+    is_pdf_header_line(trimmed)
 }
 
 const ARXIV_SCHEME_PREFIX: &str = "arxiv:";
@@ -92,8 +114,6 @@ const PMID_MAX_DIGITS: usize = 12;
 const PMCID_MAX_DIGITS: usize = 12;
 const RFC_MAX_DIGITS: usize = 5;
 const RFC_MAX_NUMBER: u32 = 99_999;
-const GITHUB_BLOB_MIN_SEGMENTS: usize = 5;
-const GITHUB_BLOB_TAIL_INDEX: usize = 3;
 const DECIMAL_BASE: u8 = 10;
 const DOI_PATH_ENCODED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'/')
@@ -772,6 +792,12 @@ impl HttpUrl {
         }
     }
 
+    /// Returns the explicit non-default port if one was specified in the URL.
+    #[must_use]
+    pub fn port(&self) -> Option<u16> {
+        self.0.port()
+    }
+
     /// Returns the explicit or scheme-default port (`80` for HTTP, `443` for HTTPS).
     #[must_use]
     pub fn port_or_default(&self) -> u16 {
@@ -837,39 +863,6 @@ impl HttpUrl {
                 reason: format!("invalid redirect Location: {parse_error}"),
             })?;
         Self::parse(joined.as_str())
-    }
-
-    /// Rewrites `https://github.com/<owner>/<repo>/blob/<ref>/<path>` to `raw.githubusercontent.com`.
-    ///
-    /// Strips any query string (`?plain=1`) and requires standard default HTTPS/HTTP ports and
-    /// non-empty path segments so malformed `//` paths are not rewritten.
-    #[must_use]
-    pub fn to_raw_github_url(&self) -> Option<Self> {
-        if self.0.port().is_some() {
-            return None;
-        }
-        let UrlHost::Domain(domain) = self.host() else {
-            return None;
-        };
-        if !domain.eq_ignore_ascii_case("github.com")
-            && !domain.eq_ignore_ascii_case("www.github.com")
-        {
-            return None;
-        }
-        let segments: Vec<&str> = self.0.path_segments()?.collect();
-        if segments.len() < GITHUB_BLOB_MIN_SEGMENTS
-            || segments.iter().any(|segment| segment.is_empty())
-            || *segments.get(2)? != "blob"
-        {
-            return None;
-        }
-        let owner = segments.first()?;
-        let repo = segments.get(1)?;
-        let tail = segments.get(GITHUB_BLOB_TAIL_INDEX..)?.join("/");
-        Self::parse(&format!(
-            "https://raw.githubusercontent.com/{owner}/{repo}/{tail}"
-        ))
-        .ok()
     }
 }
 
@@ -1222,170 +1215,6 @@ pub struct PdfPageSummary {
     pub text: PdfPageText,
 }
 
-/// Inclusive 1-indexed line range for one PDF page inside a staged `.extracted.md` file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PdfPageLineRange {
-    /// 1-indexed first line of the page section (`## Page N`).
-    pub start_line: NonZeroUsize,
-    /// 1-indexed inclusive last content line of the page section.
-    pub end_line: NonZeroUsize,
-}
-
-/// Document- or slice-level classification of an extracted PDF text layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PdfTextCoverage {
-    /// Zero pages yielded extractable text (scanned or image-only PDF).
-    None,
-    /// Every page in scope was indexed and met [`MIN_READABLE_PDF_PAGE_CHARS`].
-    Full,
-    /// Some text was extracted, but at least one page is sparse, blank/scanned, or unindexed.
-    Partial,
-}
-
-impl PdfTextCoverage {
-    /// Returns the compact uppercase wire label emitted in `TEXT_LAYER:`.
-    #[must_use]
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::None => "NONE",
-            Self::Full => "READABLE",
-            Self::Partial => "PARTIAL",
-        }
-    }
-}
-
-/// Companion line-indexed Markdown file staged alongside a PDF or PDF slice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StagedPdfText {
-    /// Absolute path to the staged `.extracted.md` file.
-    pub path: PathBuf,
-    /// Total 1-indexed line count in [`Self::path`].
-    pub line_count: usize,
-    /// UTF-8 byte length of [`Self::path`] on disk.
-    pub byte_count: usize,
-    /// Per-page 1-indexed line ranges inside [`Self::path`].
-    pub page_line_ranges: BTreeMap<NonZeroU32, PdfPageLineRange>,
-}
-
-/// Readability and companion-file summary for text extracted from a staged PDF or slice.
-///
-/// Enforces `readable_pages <= non_empty_pages <= indexed_pages <= scope_pages` and couples
-/// `non_empty_pages > 0` strictly with a staged `.extracted.md` file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PdfTextSummary {
-    scope_pages: u32,
-    indexed_pages: u32,
-    layer: PdfTextLayer,
-}
-
-impl PdfTextSummary {
-    /// Constructs a summary for a PDF or slice where zero inspected pages yielded extractable text.
-    #[must_use]
-    pub const fn without_text(indexed_pages: u32, unindexed_pages: u32) -> Self {
-        Self {
-            scope_pages: indexed_pages.saturating_add(unindexed_pages),
-            indexed_pages,
-            layer: PdfTextLayer::None,
-        }
-    }
-
-    /// Constructs a summary for a PDF or slice with a staged `.extracted.md` companion file.
-    ///
-    /// Callers must ensure `readable_pages <= non_empty_pages` (enforced via `debug_assert!`).
-    #[must_use]
-    pub const fn with_text(
-        non_empty_pages: NonZeroU32,
-        readable_pages: u32,
-        empty_pages: u32,
-        unindexed_pages: u32,
-        staged: StagedPdfText,
-    ) -> Self {
-        let non_empty = non_empty_pages.get();
-        debug_assert!(readable_pages <= non_empty);
-        let indexed_pages = non_empty.saturating_add(empty_pages);
-        Self {
-            scope_pages: indexed_pages.saturating_add(unindexed_pages),
-            indexed_pages,
-            layer: PdfTextLayer::Extracted {
-                non_empty_pages,
-                readable_pages,
-                staged,
-            },
-        }
-    }
-
-    /// Returns total pages in scope (full document page count or slice span length).
-    #[must_use]
-    pub const fn scope_pages(&self) -> u32 {
-        self.scope_pages
-    }
-
-    /// Returns number of pages in scope inspected for text extraction (`<= scope_pages`).
-    #[must_use]
-    pub const fn indexed_pages(&self) -> u32 {
-        self.indexed_pages
-    }
-
-    /// Returns number of pages in scope not inspected due to indexing caps.
-    #[must_use]
-    pub const fn unindexed_pages(&self) -> u32 {
-        self.scope_pages.saturating_sub(self.indexed_pages)
-    }
-
-    /// Returns number of inspected pages with non-empty extracted text (`<= indexed_pages`).
-    #[must_use]
-    pub const fn non_empty_pages(&self) -> u32 {
-        match self.layer {
-            PdfTextLayer::None => 0,
-            PdfTextLayer::Extracted {
-                non_empty_pages, ..
-            } => non_empty_pages.get(),
-        }
-    }
-
-    /// Returns number of inspected pages meeting [`MIN_READABLE_PDF_PAGE_CHARS`].
-    #[must_use]
-    pub const fn readable_pages(&self) -> u32 {
-        match self.layer {
-            PdfTextLayer::None => 0,
-            PdfTextLayer::Extracted { readable_pages, .. } => readable_pages,
-        }
-    }
-
-    /// Returns staged `.extracted.md` companion metadata when at least one page had text.
-    #[must_use]
-    pub const fn staged_text(&self) -> Option<&StagedPdfText> {
-        match self.layer {
-            PdfTextLayer::None => None,
-            PdfTextLayer::Extracted { ref staged, .. } => Some(staged),
-        }
-    }
-
-    /// Classifies text-layer coverage across [`Self::scope_pages`].
-    #[must_use]
-    pub const fn coverage(&self) -> PdfTextCoverage {
-        if self.non_empty_pages() == 0 || self.scope_pages == 0 {
-            PdfTextCoverage::None
-        } else if self.indexed_pages == self.scope_pages
-            && self.readable_pages() == self.scope_pages
-        {
-            PdfTextCoverage::Full
-        } else {
-            PdfTextCoverage::Partial
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PdfTextLayer {
-    None,
-    Extracted {
-        non_empty_pages: NonZeroU32,
-        readable_pages: u32,
-        staged: StagedPdfText,
-    },
-}
-
 /// Single PDF outline/bookmark entry with optional resolved 1-indexed destination page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdfOutlineEntry {
@@ -1452,57 +1281,6 @@ pub struct ExtractedDocument {
     pub raw_bytes_fetched: usize,
 }
 
-/// Disjoint on-disk staging outcome paired with navigation metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StagedOutcome {
-    /// Normalized Markdown or text file staged for `read_file` line-window reads.
-    FullText {
-        /// Absolute path to the staged `.md` or `.txt` file.
-        staged_path: PathBuf,
-        /// Source format label.
-        format: TextFormat,
-        /// Total 1-indexed line count.
-        line_count: usize,
-        /// UTF-8 byte length on disk.
-        byte_count: usize,
-        /// Extracted section Table of Contents.
-        toc: Vec<TocEntry>,
-    },
-    /// Validated PDF staged alongside companion extracted text and an optional `<slug>.pages.md` page map.
-    Pdf {
-        /// Absolute path to the staged `.pdf` file.
-        staged_pdf_path: PathBuf,
-        /// Absolute path to the generated `<slug>.pages.md` index when enabled.
-        page_index_path: Option<PathBuf>,
-        /// PDF byte length on disk.
-        byte_count: usize,
-        /// Extracted page counts and per-page heading hints.
-        pdf_index: PdfIndex,
-        /// Readability coverage and companion `.extracted.md` metadata.
-        text_summary: PdfTextSummary,
-        /// Structured full-text endpoints skipped before falling back to PDF.
-        fallback_skips: Vec<FallbackSkip>,
-    },
-    /// Bibliographic metadata note staged when no open-access full text exists.
-    MetadataOnly {
-        /// Absolute path to the staged `.metadata.md` summary note.
-        staged_note_path: PathBuf,
-        /// Unavailability classification.
-        reason: UnavailableReason,
-    },
-}
-
-/// Final staged result returned by the `Stage` pipeline to CLI and MCP callers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StagedResult {
-    /// Bibliographic provenance metadata.
-    pub metadata: WorkMetadata,
-    /// Variant-specific staged paths and structural index.
-    pub outcome: StagedOutcome,
-    /// Bounded (`<= 3,600 B`) compact navigation manifest printed to stdout / MCP tool output.
-    pub compact_index: String,
-}
-
 /// Reclassifies a known scholarly landing/PDF URL into its canonical [`ScholarlyId`].
 #[must_use]
 pub fn classify_known_scholarly_url(url: &HttpUrl) -> Option<ScholarlyId> {
@@ -1536,14 +1314,31 @@ pub fn truncate_chars(input: &str, max_chars: usize) -> String {
 /// Truncates a UTF-8 string slice to at most `max_bytes` bytes on a valid char boundary.
 #[must_use]
 pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
+    &input[..input.floor_char_boundary(max_bytes)]
+}
+
+fn is_pdf_header_line(bytes: &[u8]) -> bool {
+    let Some(rest) = bytes.strip_prefix(PDF_MAGIC_PREFIX) else {
+        return false;
+    };
+    // ISO 32000-1 §7.5.2 header line: `%PDF-<major>.<minor>` followed by EOL (rejecting TeX
+    // comments such as `%PDF-1.7 compatibility note`).
+    let Some((major, after_major)) = rest.split_first() else {
+        return false;
+    };
+    let Some((dot, after_dot)) = after_major.split_first() else {
+        return false;
+    };
+    let Some((minor, after_version)) = after_dot.split_first() else {
+        return false;
+    };
+    if !major.is_ascii_digit() || *dot != b'.' || !minor.is_ascii_digit() {
+        return false;
     }
-    let mut boundary = max_bytes;
-    while boundary > 0 && !input.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    input.get(..boundary).unwrap_or_default()
+    after_version
+        .iter()
+        .find(|&&byte| byte != b' ' && byte != b'\t')
+        .is_some_and(|&byte| matches!(byte, b'\r' | b'\n'))
 }
 
 fn format_payload_too_large(declared_bytes: Option<u64>, limit: PayloadSizeLimit) -> String {
@@ -1557,7 +1352,7 @@ fn format_payload_too_large(declared_bytes: Option<u64>, limit: PayloadSizeLimit
             let limit_mib = pdf_limit.mib();
             if limit_mib < MAX_ALLOWED_PDF_MIB {
                 format!(
-                    "{actual} exceeds {limit_bytes}-byte PDF limit ({limit_mib} MiB); retry with `--max-pdf-mib` / `max_pdf_mib` up to {MAX_ALLOWED_PDF_MIB}"
+                    "{actual} exceeds {limit_bytes}-byte PDF limit ({limit_mib} MiB); retry with a higher PDF size limit up to {MAX_ALLOWED_PDF_MIB} MiB"
                 )
             } else {
                 format!(
@@ -2246,24 +2041,19 @@ mod tests {
         assert_eq!(fqdn.host(), UrlHost::Domain("arxiv.org"));
     }
 
-    #[test]
-    fn rewrites_github_blob_urls_and_rejects_malformed_paths() {
-        let blob = HttpUrl::parse(
-            "https://github.com/python/peps/blob/main/peps/pep-0695.rst?plain=1#abstract",
-        )
-        .unwrap();
-        let tree = HttpUrl::parse("https://github.com/python/peps/tree/main/peps").unwrap();
-        let double_slash =
-            HttpUrl::parse("https://github.com/owner/repo//blob/main/file.md").unwrap();
-        let custom_port =
-            HttpUrl::parse("https://github.com:8443/owner/repo/blob/main/file.md").unwrap();
-        assert_eq!(
-            blob.to_raw_github_url().unwrap().as_str(),
-            "https://raw.githubusercontent.com/python/peps/main/peps/pep-0695.rst"
-        );
-        assert_eq!(tree.to_raw_github_url(), None);
-        assert_eq!(double_slash.to_raw_github_url(), None);
-        assert_eq!(custom_port.to_raw_github_url(), None);
+    #[rstest]
+    #[case(b"%PDF-1.7\n".to_vec(), true, true)]
+    #[case(b"  \t%PDF-2.0  \r\n".to_vec(), true, true)]
+    #[case([vec![b'x'; 512], b"%PDF-1.7\r\n".to_vec()].concat(), true, false)]
+    #[case([vec![b'x'; PDF_MAGIC_SCAN_WINDOW + 1], b"%PDF-1.7\n".to_vec()].concat(), false, false)]
+    #[case(b"%PDF-1.7 compatibility note\n".to_vec(), false, false)]
+    fn detects_iso_pdf_magic_header_within_window_and_rejects_comments(
+        #[case] bytes: Vec<u8>,
+        #[case] expected_has_magic: bool,
+        #[case] expected_starts_with: bool,
+    ) {
+        assert_eq!(has_pdf_magic(&bytes), expected_has_magic);
+        assert_eq!(starts_with_pdf_magic(&bytes), expected_starts_with);
     }
 
     #[test]
@@ -2385,40 +2175,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(0, 0, 0, 0, PdfTextCoverage::None)]
-    #[case(0, 0, 10, 0, PdfTextCoverage::None)]
-    #[case(1, 0, 0, 0, PdfTextCoverage::Partial)]
-    #[case(1, 1, 1, 0, PdfTextCoverage::Partial)]
-    #[case(250, 250, 0, 50, PdfTextCoverage::Partial)]
-    #[case(12, 12, 0, 0, PdfTextCoverage::Full)]
-    fn pdf_text_summary_classifies_coverage_consistently(
-        #[case] non_empty_pages: u32,
-        #[case] readable_pages: u32,
-        #[case] empty_pages: u32,
-        #[case] unindexed_pages: u32,
-        #[case] expected: PdfTextCoverage,
-    ) {
-        let summary = NonZeroU32::new(non_empty_pages).map_or_else(
-            || PdfTextSummary::without_text(empty_pages, unindexed_pages),
-            |non_empty| {
-                PdfTextSummary::with_text(
-                    non_empty,
-                    readable_pages,
-                    empty_pages,
-                    unindexed_pages,
-                    StagedPdfText {
-                        path: PathBuf::from("/tmp/sample.extracted.md"),
-                        line_count: 10,
-                        byte_count: 200,
-                        page_line_ranges: BTreeMap::new(),
-                    },
-                )
-            },
-        );
-        assert_eq!(summary.coverage(), expected);
-    }
-
-    #[rstest]
     #[case(1, BYTES_PER_MIB)]
     #[case(MAX_ALLOWED_PDF_MIB, usize::from(MAX_ALLOWED_PDF_MIB) * BYTES_PER_MIB)]
     fn accepts_valid_pdf_byte_limit_mib_bounds(#[case] mib: u16, #[case] expected_bytes: usize) {
@@ -2439,7 +2195,7 @@ mod tests {
     #[case(
         Some(120_000_000),
         PayloadSizeLimit::Pdf(PdfByteLimit::DEFAULT),
-        "payload too large for `https://example.org/book.pdf`: HTTP Content-Length 120000000 exceeds 104857600-byte PDF limit (100 MiB); retry with `--max-pdf-mib` / `max_pdf_mib` up to 256",
+        "payload too large for `https://example.org/book.pdf`: HTTP Content-Length 120000000 exceeds 104857600-byte PDF limit (100 MiB); retry with a higher PDF size limit up to 256 MiB",
         "PDF exceeds 100 MiB limit"
     )]
     #[case(
