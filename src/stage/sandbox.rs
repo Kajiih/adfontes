@@ -478,8 +478,7 @@ impl ResolvedPolicy {
         let home_variants = policy
             .home_dir
             .as_deref()
-            .map(collect_home_segment_variants)
-            .unwrap_or_default();
+            .map_or_default(collect_home_segment_variants);
         let forbidden_prefixes = build_forbidden_prefixes(&policy.forbidden_path_prefixes)?;
 
         let mut resolved = Self {
