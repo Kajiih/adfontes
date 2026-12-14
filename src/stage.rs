@@ -3,19 +3,23 @@
 
 architecture_component!(Stage);
 
+mod companion;
 mod manifest;
+mod naming;
+mod outcome;
 mod sandbox;
 
 use std::path::{Path, PathBuf};
 
-use self::manifest::{
-    PdfTextScope, PreparedPdfText, build_extracted_text_filename, build_slice_filenames,
-    format_metadata_only_note, format_pdf_page_index_document, format_slice_summary,
+use self::companion::{
+    PdfTextScope, PreparedPdfText, format_metadata_only_note, format_pdf_page_index_document,
     prepare_full_text, prepare_pdf_text_document,
 };
-pub use self::manifest::{
-    PdfTextSummary, StagedOutcome, build_document_slug, format_compact_index,
-};
+pub use self::manifest::format_compact_index;
+use self::manifest::format_slice_summary;
+pub use self::naming::build_document_slug;
+use self::naming::{build_extracted_text_filename, build_slice_filenames};
+pub use self::outcome::{PdfTextSummary, StagedOutcome};
 #[cfg(test)]
 pub use self::sandbox::TestSandbox;
 use self::sandbox::{ConfinedDir, read_bounded_confined_pdf, resolve_confined_staging_dir};
@@ -264,11 +268,14 @@ fn stage_optional_pdf_text(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::num::NonZeroU32;
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::model::{TextFormat, WorkMetadata};
-    use crate::pdf::{build_test_cmap_bomb_pdf, build_test_pdf};
+    use crate::model::{
+        PdfIndex, PdfOutlineEntry, PdfPageSummary, PdfPageText, TextFormat, WorkMetadata,
+    };
+    use crate::pdf::{ExtractedPdfPage, build_test_cmap_bomb_pdf, build_test_pdf};
 
     fn assert_owner_only_file(path: &Path) {
         let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -490,7 +497,7 @@ mod tests {
         let staged_text = text_summary.staged_text().unwrap();
         let content = fs::read_to_string(&staged_text.path).unwrap();
         let lines: Vec<&str> = content.lines().collect();
-        let page1_range = staged_text.page_line_ranges[&std::num::NonZeroU32::new(1).unwrap()];
+        let page1_range = staged_text.page_line_ranges[&NonZeroU32::new(1).unwrap()];
         let page1_anchor = format!(
             "L{}-L{}",
             page1_range.start_line.get(),
@@ -859,5 +866,134 @@ mod tests {
         assert!(existed_after_first);
         assert_eq!(page_index_path, None);
         assert!(!stale_pages.exists());
+    }
+
+    #[test]
+    fn scanned_pdf_omits_extracted_text_and_reports_text_layer_none() {
+        let pages = vec![ExtractedPdfPage::new(
+            NonZeroU32::new(1).unwrap(),
+            String::new(),
+        )];
+        let PreparedPdfText::None(summary) = prepare_pdf_text_document(
+            Some("Scanned Monograph"),
+            PdfTextScope::FullDocument { total_pages: 1 },
+            &pages,
+        ) else {
+            panic!("expected empty text layer");
+        };
+        let outcome = StagedOutcome::Pdf {
+            staged_pdf_path: PathBuf::from("/tmp/scanned.pdf"),
+            page_index_path: None,
+            byte_count: 2048,
+            pdf_index: PdfIndex {
+                page_count: 1,
+                outlines: Vec::new(),
+                pages: vec![PdfPageSummary {
+                    page_number: NonZeroU32::new(1).unwrap(),
+                    text: PdfPageText::Indexed {
+                        char_count: 0,
+                        headings: Vec::new(),
+                        preview: String::new(),
+                    },
+                }],
+            },
+            text_summary: summary,
+            fallback_skips: Vec::new(),
+        };
+        let manifest = format_compact_index(&WorkMetadata::default(), &outcome);
+
+        assert!(!manifest.contains("EXTRACTED_TEXT_PATH:"));
+        assert!(manifest.contains("TEXT_LAYER: NONE"));
+        assert!(manifest.contains("text-only readers cannot read this scanned PDF"));
+    }
+
+    #[test]
+    fn slice_text_document_and_summary_preserve_source_pages_without_tail_footer() {
+        let span = PageSpan::new(310, 311).unwrap();
+        let page_310 =
+            "Chapter 11 Posterior simulation via Hamiltonian Monte Carlo across manifolds.";
+        let page_311 =
+            "Section 11.4 Adaptive step size tuning and leapfrog integrator convergence.";
+        let pages = vec![
+            ExtractedPdfPage::new(NonZeroU32::new(310).unwrap(), page_310.to_owned()),
+            ExtractedPdfPage::new(NonZeroU32::new(311).unwrap(), page_311.to_owned()),
+        ];
+        let PreparedPdfText::Extracted(extracted) = prepare_pdf_text_document(
+            None,
+            PdfTextScope::Slice {
+                span,
+                source_total_pages: 600,
+            },
+            &pages,
+        ) else {
+            panic!("expected extracted slice text");
+        };
+        let content = extracted.markdown().to_owned();
+        let text_summary = extracted.into_summary(PathBuf::from("/tmp/book_p310-311.extracted.md"));
+        let summary = format_slice_summary(
+            Path::new("/tmp/book.pdf"),
+            Path::new("/tmp/book_p310-311.pdf"),
+            span,
+            600,
+            14_000,
+            &text_summary,
+        );
+
+        assert!(content.starts_with("# Extracted PDF Text (pages 310-311 of 600)\n"));
+        assert!(!content.contains("were not pre-extracted"));
+        assert!(summary.contains("SLICE_TEXT: /tmp/book_p310-311.extracted.md\n"));
+        assert!(summary.contains("SLICE_PAGES: p.310 (L3-L5), p.311 (L7-L9)\n"));
+    }
+
+    #[test]
+    fn renders_outline_page_numbers_and_nested_indentation_in_manifest_and_page_index() {
+        let outlines = vec![
+            PdfOutlineEntry {
+                title: "Part I".to_owned(),
+                page: NonZeroU32::new(1),
+                depth: 0,
+            },
+            PdfOutlineEntry {
+                title: "1.1 Priors".to_owned(),
+                page: NonZeroU32::new(3),
+                depth: 1,
+            },
+            PdfOutlineEntry {
+                title: "1.1.1 Conjugate".to_owned(),
+                page: None,
+                depth: 2,
+            },
+        ];
+        let pdf_index = PdfIndex {
+            page_count: 10,
+            outlines,
+            pages: vec![],
+        };
+        let outcome = StagedOutcome::Pdf {
+            staged_pdf_path: PathBuf::from("/tmp/book.pdf"),
+            page_index_path: Some(PathBuf::from("/tmp/book.pages.md")),
+            byte_count: 4096,
+            pdf_index: pdf_index.clone(),
+            text_summary: PdfTextSummary::without_text(10, 0),
+            fallback_skips: Vec::new(),
+        };
+
+        let compact = format_compact_index(&WorkMetadata::default(), &outcome);
+        let page_index_doc = format_pdf_page_index_document(
+            &WorkMetadata::default(),
+            &pdf_index,
+            &PdfTextSummary::without_text(10, 0),
+        );
+
+        assert!(compact.contains(indoc::indoc! {r"
+            - Bookmark: Part I (p.1)
+            - Bookmark: 1.1 Priors (p.3)
+            - Bookmark: 1.1.1 Conjugate
+        "}));
+        assert!(page_index_doc.contains(indoc::indoc! {r"
+            - Part I (p. 1)
+              - 1.1 Priors (p. 3)
+                - 1.1.1 Conjugate
+        "}));
     }
 }

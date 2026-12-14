@@ -152,8 +152,11 @@ define_architecture! {
     }),
     /// Confined filesystem staging, TOC/page indexing, PDF slicing, and compact manifests (`stage`).
     Stage        => [Extract, Pdf, Model] (owns_external: ["sha2", "rustix"]) (modules: {
-        manifest => [],
-        sandbox  => [] (modules: {
+        outcome   => [],
+        naming    => [],
+        companion => [outcome],
+        manifest  => [outcome],
+        sandbox   => [] (modules: {
             policy   => [],
             confined => [policy],
         }),
