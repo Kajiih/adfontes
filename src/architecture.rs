@@ -140,7 +140,12 @@ define_architecture! {
         markdown => [],
         title    => [markdown],
         html     => [css, markdown],
-        xml      => [markdown],
+        xml      => [markdown] (modules: {
+            safe   => [],
+            inline => [],
+            jats   => [inline],
+            rfcxml => [inline],
+        }),
         rfc      => [markdown],
         tex      => [markdown],
     }),
