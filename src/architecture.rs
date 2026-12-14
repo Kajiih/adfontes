@@ -153,7 +153,10 @@ define_architecture! {
     /// Confined filesystem staging, TOC/page indexing, PDF slicing, and compact manifests (`stage`).
     Stage        => [Extract, Pdf, Model] (owns_external: ["sha2", "rustix"]) (modules: {
         manifest => [],
-        sandbox  => [],
+        sandbox  => [] (modules: {
+            policy   => [],
+            confined => [policy],
+        }),
     }),
     /// Newline-delimited JSON-RPC 2.0 stdio MCP protocol server exposing `fetch` and `slice_pdf` (`mcp`).
     Mcp          => [Model] (owns_external: ["serde"]),
