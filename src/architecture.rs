@@ -139,7 +139,9 @@ define_architecture! {
         css      => [],
         markdown => [],
         title    => [markdown],
-        html     => [css, markdown],
+        html     => [css, markdown] (modules: {
+            parse => [],
+        }),
         xml      => [markdown] (modules: {
             safe   => [],
             inline => [],
