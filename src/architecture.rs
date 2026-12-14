@@ -115,7 +115,7 @@ define_architecture! {
     /// Bounded pure-Rust gzip/deflate decompression and `tar` unpacking (`archive`).
     Archive      => [Model] (owns_external: ["flate2", "tar"]),
     /// SSRF-pinned async HTTP(S) client and charset decoder (`transport`).
-    Transport    => [Archive, Model] (owns_external: ["reqwest", "ipnet", "mime", "encoding_rs"]),
+    Transport    => [Archive, Model] (owns_external: ["reqwest", "ipnet", "mime", "encoding_rs", "tokio"]),
     /// Pure-Rust PDF page indexing and lossless vector page slicing (`pdf`).
     Pdf          => [Model] (owns_external: ["lopdf"]) (modules: {
         object => [],
@@ -135,7 +135,7 @@ define_architecture! {
         tex      => [markdown],
     }),
     /// Keyless scholarly retrieval waterfalls and format dispatch (`resolve`).
-    Resolve      => [Extract, Transport, Model] (modules: {
+    Resolve      => [Extract, Transport, Model] (owns_external: ["tokio"]) (modules: {
         providers => [],
         content   => [],
         session   => [providers],
@@ -148,7 +148,7 @@ define_architecture! {
     /// Newline-delimited JSON-RPC 2.0 stdio MCP protocol server exposing `fetch` and `slice_pdf` (`mcp`).
     Mcp          => [Model] (owns_external: ["serde"]),
     /// Process configuration, interruptible async retrieval runtime, and `fetch`/`slice_pdf` orchestration (`app`).
-    App          => [Resolve, Transport, Stage, Model],
+    App          => [Resolve, Transport, Stage, Model] (owns_external: ["tokio"]),
     /// Command-line argument parsing, EPIPE-safe stdio dispatch, and top-level wiring (`cli`).
     Cli          => [App, Mcp, Model] (owns_external: ["clap"]),
     /// Thin binary executable entrypoint (`src/bin/adfontes.rs`).
