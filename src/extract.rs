@@ -15,7 +15,7 @@ mod title;
 mod xml;
 
 pub use self::html::{clean_html_fragment, extract_html_to_markdown};
-pub use self::markdown::{extract_markdown_toc, normalize_markdown_spacing, sanitize_inline_text};
+pub use self::markdown::{TocEntry, extract_markdown_toc, normalize_markdown_spacing};
 pub use self::rfc::clean_rfc_text;
 pub use self::tex::extract_arxiv_source_archive;
 pub use self::title::extract_text_title;

@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::extract::{extract_markdown_toc, sanitize_inline_text};
+use crate::extract::{TocEntry, extract_markdown_toc};
 use crate::model::{
     FallbackSkip, HttpUrl, PageSpan, ParsedTarget, PdfIndex, PdfPageSummary, PdfPageText,
-    ScholarlyId, TextFormat, TocEntry, UnavailableReason, WorkMetadata, truncate_chars,
+    ScholarlyId, TextFormat, UnavailableReason, WorkMetadata, sanitize_inline_text, truncate_chars,
     truncate_utf8_bytes,
 };
 use crate::pdf::ExtractedPdfPage;
@@ -857,7 +857,7 @@ fn append_outcome_header(out: &mut String, outcome: &StagedOutcome) {
             byte_count,
             ..
         } => {
-            let _ = writeln!(out, "CONTENT_KIND: {}", format.as_label());
+            let _ = writeln!(out, "CONTENT_KIND: {}", text_format_label(*format));
             let _ = writeln!(
                 out,
                 "STAGED_PATH: {}",
@@ -925,6 +925,18 @@ fn append_outcome_header(out: &mut String, outcome: &StagedOutcome) {
                 "NAVIGATION: No open-access full text is available; report unavailability honestly instead of deriving unverified claims from the abstract."
             );
         }
+    }
+}
+
+const fn text_format_label(format: TextFormat) -> &'static str {
+    match format {
+        TextFormat::Markdown => "MARKDOWN",
+        TextFormat::Html => "HTML_MARKDOWN",
+        TextFormat::JatsXml => "JATS_XML_MARKDOWN",
+        TextFormat::RfcXml => "RFCXML_MARKDOWN",
+        TextFormat::RfcText => "RFC_TEXT_MARKDOWN",
+        TextFormat::Latex => "LATEX_SOURCE_MARKDOWN",
+        TextFormat::PlainText => "PLAIN_TEXT",
     }
 }
 

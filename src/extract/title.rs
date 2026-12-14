@@ -2,7 +2,8 @@
 
 use std::ops::ControlFlow;
 
-use super::markdown::{sanitize_inline_text, scan_yaml_frontmatter, visit_markdown_headings};
+use super::markdown::{scan_yaml_frontmatter, visit_markdown_headings};
+use crate::model::sanitize_inline_text;
 
 const MAX_HEADER_SCAN_LINES: usize = 40;
 const MIN_SETEXT_UNDERLINE_LEN: usize = 3;

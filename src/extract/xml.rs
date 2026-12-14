@@ -12,9 +12,9 @@ use roxmltree::{Document, Node, ParsingOptions};
 use super::markdown::{
     ExtractedText, MAX_GFM_TABLE_COLUMNS, normalize_markdown_spacing, push_display_math,
     push_fenced_code_block, push_inline_code, push_inline_math, push_markdown_blockquote,
-    push_markdown_heading, render_gfm_table, sanitize_inline_text,
+    push_markdown_heading, render_gfm_table,
 };
-use crate::model::AdfontesError;
+use crate::model::{AdfontesError, sanitize_inline_text};
 
 const XML_FORMAT_LABEL: &str = "XML";
 const XML_MAX_NODES: u32 = 250_000;

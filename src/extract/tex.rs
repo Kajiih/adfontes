@@ -10,13 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::markdown::{
     ExtractedText, normalize_markdown_spacing, push_display_math, push_inline_math,
-    push_markdown_heading, sanitize_inline_text,
+    push_markdown_heading,
 };
 use crate::archive::{
-    DEFAULT_MAX_ARCHIVE_BYTES, DEFAULT_MAX_TAR_FILES, is_gzip_magic, rejected_archive_format,
-    safe_extract_tar_bytes, safe_gunzip_bytes,
+    is_gzip_magic, rejected_archive_format, safe_extract_tar_bytes, safe_gunzip_bytes,
 };
-use crate::model::{AdfontesError, RecoverableError};
+use crate::model::{AdfontesError, RecoverableError, sanitize_inline_text};
 
 const TEX_FORMAT_LABEL: &str = "TeX";
 const TEX_EXTENSION: &str = ".tex";
@@ -26,6 +25,8 @@ const BEGIN_DOCUMENT_MARKER: &str = "\\begin{document}";
 const END_DOCUMENT_MARKER: &str = "\\end{document}";
 const DOCUMENT_CLASS_MARKER: &str = "\\documentclass";
 const ITEM_COMMAND: &str = "\\item";
+const MAX_TEX_ARCHIVE_BYTES: usize = 40 * 1024 * 1024;
+const MAX_TEX_TAR_FILES: usize = 250;
 const MAX_TEX_INCLUDE_DEPTH: usize = 12;
 const MAX_TEX_INCLUSIONS: usize = 2_000;
 const MAX_EXPANDED_TEX_BYTES: usize = 10 * 1024 * 1024;
@@ -56,14 +57,12 @@ pub fn extract_arxiv_source_archive(raw_bytes: &[u8]) -> Result<ExtractedText, A
 
     let decompressed_buf: Vec<u8>;
     let payload: &[u8] = if is_gzip_magic(raw_bytes) {
-        decompressed_buf = safe_gunzip_bytes(raw_bytes, DEFAULT_MAX_ARCHIVE_BYTES)?;
+        decompressed_buf = safe_gunzip_bytes(raw_bytes, MAX_TEX_ARCHIVE_BYTES)?;
         &decompressed_buf
     } else {
-        if raw_bytes.len() > DEFAULT_MAX_ARCHIVE_BYTES {
+        if raw_bytes.len() > MAX_TEX_ARCHIVE_BYTES {
             return Err(AdfontesError::SafetyBlock {
-                reason: format!(
-                    "TeX payload exceeded {DEFAULT_MAX_ARCHIVE_BYTES}-byte safety ceiling"
-                ),
+                reason: format!("TeX payload exceeded {MAX_TEX_ARCHIVE_BYTES}-byte safety ceiling"),
             });
         }
         raw_bytes
@@ -75,7 +74,7 @@ pub fn extract_arxiv_source_archive(raw_bytes: &[u8]) -> Result<ExtractedText, A
         });
     }
 
-    match safe_extract_tar_bytes(payload, DEFAULT_MAX_ARCHIVE_BYTES, DEFAULT_MAX_TAR_FILES) {
+    match safe_extract_tar_bytes(payload, MAX_TEX_ARCHIVE_BYTES, MAX_TEX_TAR_FILES) {
         Ok(entries) if !entries.is_empty() => {
             let mut tex_files = BTreeMap::new();
             for entry in entries {

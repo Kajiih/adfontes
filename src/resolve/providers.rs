@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use crate::extract::{clean_html_fragment, sanitize_inline_text};
-use crate::model::{HttpUrl, PmcId, Pmid, RfcNumber, ScholarlyId, ScholarlyIdKey, WorkMetadata};
+use crate::extract::clean_html_fragment;
+use crate::model::{
+    HttpUrl, PmcId, Pmid, RfcNumber, ScholarlyId, ScholarlyIdKey, WorkMetadata,
+    sanitize_inline_text,
+};
 
 const MAX_METADATA_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INVERTED_ABSTRACT_WORDS: usize = 4_000;

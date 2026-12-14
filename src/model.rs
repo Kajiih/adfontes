@@ -8,7 +8,7 @@ architecture_component!(Model);
 use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -1189,22 +1189,6 @@ pub enum TextFormat {
     PlainText,
 }
 
-impl TextFormat {
-    /// Returns the compact uppercase wire label emitted in `CONTENT_KIND:`.
-    #[must_use]
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Markdown => "MARKDOWN",
-            Self::Html => "HTML_MARKDOWN",
-            Self::JatsXml => "JATS_XML_MARKDOWN",
-            Self::RfcXml => "RFCXML_MARKDOWN",
-            Self::RfcText => "RFC_TEXT_MARKDOWN",
-            Self::Latex => "LATEX_SOURCE_MARKDOWN",
-            Self::PlainText => "PLAIN_TEXT",
-        }
-    }
-}
-
 /// Reason why full text or open-access PDF bytes could not be retrieved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnavailableReason {
@@ -1278,19 +1262,6 @@ impl WorkMetadata {
             || self.abstract_text.is_some()
             || !self.notes.is_empty()
     }
-}
-
-/// Line-numbered Markdown heading entry in a staged document's Table of Contents.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TocEntry {
-    /// Markdown heading level (`1..=6`).
-    pub level: u8,
-    /// Sanitized single-line heading title.
-    pub heading: String,
-    /// 1-indexed start line of the section in the staged file.
-    pub start_line: NonZeroUsize,
-    /// 1-indexed inclusive end line of the section in the staged file.
-    pub end_line: NonZeroUsize,
 }
 
 /// Extracted text summary state for a single PDF page.
@@ -1432,6 +1403,27 @@ pub fn classify_known_scholarly_url(url: &HttpUrl) -> Option<ScholarlyId> {
         .or_else(|| classify_preprint_doi_url(&host, path))
         .or_else(|| classify_biomedical_url(&host, path))
         .or_else(|| classify_rfc_url(&host, path))
+}
+
+/// Collapses Unicode whitespace and control characters into single spaces and trims ends.
+#[must_use]
+pub fn sanitize_inline_text(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut pending_space = false;
+    for character in input.chars() {
+        if character.is_whitespace() || character.is_control() {
+            if !output.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                output.push(' ');
+                pending_space = false;
+            }
+            output.push(character);
+        }
+    }
+    output
 }
 
 /// Truncates a string to at most `max_chars` Unicode scalar values, appending `…`.
@@ -2292,6 +2284,18 @@ mod tests {
         let span = PageSpan::parse_spec("5").unwrap();
         assert!(span.clamp_to_total(0).is_err());
         assert!(span.clamp_to_total(4).is_err());
+    }
+
+    #[rstest]
+    #[case("  hello\t\nworld  ", "hello world")]
+    #[case("line\u{0000}one\u{00a0}two\u{0007}", "line one two")]
+    #[case(" \t\r\n\u{001b} ", "")]
+    #[case("already clean", "already clean")]
+    fn sanitizes_inline_text_by_collapsing_whitespace_and_control_chars(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(sanitize_inline_text(input), expected);
     }
 
     #[rstest]

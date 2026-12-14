@@ -25,9 +25,9 @@ use super::css::is_hidden_inline_style;
 use super::markdown::{
     ExtractedText, MAX_GFM_TABLE_COLUMNS, normalize_markdown_spacing, push_display_math,
     push_fenced_code_block, push_inline_code, push_inline_math, push_markdown_blockquote,
-    render_gfm_table, sanitize_code_language, sanitize_inline_text,
+    render_gfm_table, sanitize_code_language,
 };
-use crate::model::AdfontesError;
+use crate::model::{AdfontesError, sanitize_inline_text};
 
 const HTML_FORMAT_LABEL: &str = "HTML";
 /// Matches Blink's HTML DOM nesting cap; bounds quadratic `html5ever` open-element stack walks.

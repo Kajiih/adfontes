@@ -6,7 +6,7 @@ use std::ops::{ControlFlow, Range};
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
-use crate::model::TocEntry;
+use crate::model::sanitize_inline_text;
 
 const MAX_FRONTMATTER_LINES: usize = 40;
 const MIN_FENCE_LEN: usize = 3;
@@ -26,25 +26,17 @@ pub struct ExtractedText {
     pub markdown: String,
 }
 
-/// Collapses Unicode whitespace and control characters into single spaces and trims ends.
-#[must_use]
-pub fn sanitize_inline_text(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut pending_space = false;
-    for character in input.chars() {
-        if character.is_whitespace() || character.is_control() {
-            if !output.is_empty() {
-                pending_space = true;
-            }
-        } else {
-            if pending_space {
-                output.push(' ');
-                pending_space = false;
-            }
-            output.push(character);
-        }
-    }
-    output
+/// Line-numbered Markdown heading entry in a document's Table of Contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TocEntry {
+    /// Markdown heading level (`1..=6`).
+    pub level: u8,
+    /// Sanitized single-line heading title.
+    pub heading: String,
+    /// 1-indexed start line of the section in the document.
+    pub start_line: NonZeroUsize,
+    /// 1-indexed inclusive end line of the section in the document.
+    pub end_line: NonZeroUsize,
 }
 
 /// Normalizes line endings, strips trailing horizontal whitespace, and collapses excessive blank

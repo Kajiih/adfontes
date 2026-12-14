@@ -16,12 +16,6 @@ use tar::{Archive as TarArchive, EntryType};
 
 use crate::model::AdfontesError;
 
-/// Default maximum uncompressed size allowed for `arXiv` TeX archives (`40 MiB`).
-pub const DEFAULT_MAX_ARCHIVE_BYTES: usize = 40 * 1024 * 1024;
-
-/// Default maximum regular file count allowed inside a `tar` archive.
-pub const DEFAULT_MAX_TAR_FILES: usize = 250;
-
 const ARCHIVE_FORMAT_LABEL: &str = "Archive";
 const INVALID_UTF8_PATH_ERROR: &str = "tar entry path is not valid UTF-8";
 const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
