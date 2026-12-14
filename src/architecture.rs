@@ -128,11 +128,19 @@ define_architecture! {
     }),
     /// Pure-Rust PDF page indexing and lossless vector page slicing (`pdf`).
     Pdf          => [Model] (owns_external: ["lopdf"]) (modules: {
-        object => [],
-        load   => [object],
-        cmap   => [],
-        font   => [cmap, object],
-        text   => [font, object],
+        object  => [],
+        load    => [object],
+        pages   => [object],
+        outline => [object],
+        summary => [],
+        cmap    => [],
+        font    => [cmap, object] (modules: {
+            agl      => [],
+            metrics  => [],
+            encoding => [agl],
+        }),
+        text    => [font, object],
+        slice   => [load, object, pages, summary, text],
     }),
     /// Math-preserving HTML5, JATS/RFCXML/Atom XML, RFC, TeX, Markdown, and title extractors (`extract`).
     Extract      => [Archive, Model] (owns_external: ["cssparser", "cssparser_color", "html5ever", "scraper", "roxmltree", "pulldown_cmark"]) (modules: {
