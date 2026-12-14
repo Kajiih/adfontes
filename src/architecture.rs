@@ -145,10 +145,12 @@ define_architecture! {
         manifest => [],
         sandbox  => [],
     }),
-    /// Newline-delimited JSON-RPC 2.0 stdio MCP server exposing `fetch` and `slice_pdf` (`mcp`).
-    Mcp          => [Stage, Model] (owns_external: ["serde"]),
-    /// Command-line interface parsing, startup env binding, and EPIPE-safe dispatch (`cli`).
-    Cli          => [Mcp, Stage, Resolve, Transport, Model] (owns_external: ["clap"]),
+    /// Newline-delimited JSON-RPC 2.0 stdio MCP protocol server exposing `fetch` and `slice_pdf` (`mcp`).
+    Mcp          => [Model] (owns_external: ["serde"]),
+    /// Process configuration, interruptible async retrieval runtime, and `fetch`/`slice_pdf` orchestration (`app`).
+    App          => [Resolve, Transport, Stage, Model],
+    /// Command-line argument parsing, EPIPE-safe stdio dispatch, and top-level wiring (`cli`).
+    Cli          => [App, Mcp, Model] (owns_external: ["clap"]),
     /// Thin binary executable entrypoint (`src/bin/adfontes.rs`).
     Bin          => [Cli],
 }

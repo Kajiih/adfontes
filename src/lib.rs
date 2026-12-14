@@ -18,6 +18,7 @@ macro_rules! architecture_component {
     };
 }
 
+pub(crate) mod app;
 #[doc(hidden)]
 pub mod architecture;
 pub(crate) mod archive;

@@ -17,7 +17,7 @@ Run the narrowest verification checks covering your changes, and run the full ga
 
 `src/architecture.rs` is the single source of truth for the component DAG, submodule layout, and `owns_external` crate ownership; `tests/architecture_conformance.rs` enforces root declarations, top-level module parity, the `#[doc(hidden)]`-only `src/lib.rs` surface (no public Rust library API), and the `crates/adfontes-py` → `adfontes::cli` boundary.
 
-- **Effect boundaries:** `Resolve` is strictly filesystem-free (no `std::fs` writes or staging); `Stage` is strictly network-free; `Mcp` is strictly synchronous and network-free.
+- **Effect boundaries:** `Resolve` is strictly filesystem-free (no `std::fs` writes or staging); `Stage` is strictly network-free; `Mcp` is strictly synchronous, network-free, and filesystem-free; `Cli` is strictly synchronous and delegates retrieval and staging to `App`.
 - **Dependency encapsulation:** Never bypass `owns_external` boundaries in production code or unit tests (for example, `Stage` tests call `crate::pdf::build_test_pdf` rather than importing `lopdf`). `tokio` and `serde_json` are shared workspace crates rather than single-component dependencies.
 - **Entrypoint delegation:** `src/bin/adfontes.rs` delegates to `adfontes::cli::run_from_args`, and `crates/adfontes-py` delegates to `adfontes::cli::run_from_args_with_interrupt` so Python `SIGINT`/`KeyboardInterrupt` interrupts blocked MCP stdio reads and async `fetch` network I/O cleanly.
 

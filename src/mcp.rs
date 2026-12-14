@@ -12,17 +12,14 @@ architecture_component!(Mcp);
 
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::model::{
-    AdfontesError, DEFAULT_MAX_PDF_MIB, ExtractedDocument, MAX_ALLOWED_PDF_MIB, PageSpan,
-    ParsedTarget, PdfByteLimit,
-};
-use crate::stage::{
-    StagingPolicy, slice_staged_pdf, stage_document_in_plan, validate_staging_dir_policy,
+    AdfontesError, DEFAULT_MAX_PDF_MIB, FetchRequest, MAX_ALLOWED_PDF_MIB, PageSpan, ParsedTarget,
+    PdfByteLimit, RunOutcome, SlicePdfRequest,
 };
 
 const PROTOCOL_V2025_11_25: &str = "2025-11-25";
@@ -76,47 +73,54 @@ const MESSAGE_NOT_INITIALIZED: &str = "Server is not initialized; send `initiali
 
 const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
 
-/// Outcome of an interruptible retrieval call made on behalf of an MCP `fetch` tool invocation.
-#[derive(Debug)]
-pub enum FetchOutcome {
-    /// Retrieval produced an extracted document ready for confined staging.
-    Document(Box<ExtractedDocument>),
-    /// Host stop signal tripped during retrieval; exit cleanly without writing an error frame.
-    Interrupted,
+/// Synchronous tool execution backend invoked by the stdio MCP server.
+pub trait McpTools {
+    /// Retrieves and stages `request`, returning the compact navigation manifest or
+    /// [`RunOutcome::Interrupted`] when `should_stop` trips.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdfontesError`] on confinement, retrieval, extraction, or local I/O failures.
+    fn fetch(
+        &mut self,
+        request: &FetchRequest,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<RunOutcome<String>, AdfontesError>;
+
+    /// Slices a local confined staged PDF, returning the compact slice summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdfontesError`] on confinement, kill-switch, PDF, or local I/O failures.
+    fn slice_pdf(&mut self, request: &SlicePdfRequest) -> Result<String, AdfontesError>;
 }
 
 /// Runs the stdio MCP server loop while consulting `should_stop` whenever a read is interrupted by
-/// a signal (`io::ErrorKind::Interrupted`) or during async retrieval polling inside `fetcher`.
+/// a signal (`io::ErrorKind::Interrupted`) or during retrieval polling inside `tools`.
 ///
-/// If `should_stop` returns `true` on `EINTR` or `fetcher` returns
-/// [`FetchOutcome::Interrupted`] (for example, on a pending Python `SIGINT`), the server returns
+/// If `should_stop` returns `true` on `EINTR` or `tools.fetch` returns
+/// [`RunOutcome::Interrupted`] (for example, on a pending Python `SIGINT`), the server returns
 /// `Ok(())` cleanly without writing an error frame; if `should_stop` returns `false` on `EINTR`
 /// (for example, `SIGWINCH` or `SIGCHLD`), the read is retried.
 ///
 /// # Errors
 ///
 /// Returns [`AdfontesError::Io`] on non-`BrokenPipe`, non-interrupted stream read/write failures.
-pub fn serve_io_until<R, W, F, S>(
+pub fn serve_io_until<R, W, T, S>(
     mut reader: R,
     mut writer: W,
-    staging_policy: &StagingPolicy,
-    mut fetcher: F,
+    tools: &mut T,
     mut should_stop: S,
 ) -> Result<(), AdfontesError>
 where
     R: BufRead,
     W: Write,
-    F: FnMut(
-        &ParsedTarget,
-        PdfByteLimit,
-        &mut dyn FnMut() -> bool,
-    ) -> Result<FetchOutcome, AdfontesError>,
+    T: McpTools + ?Sized,
     S: FnMut() -> bool,
 {
     let mut session = McpSession {
         negotiated_version: None,
-        staging_policy,
-        fetcher: &mut fetcher,
+        tools,
         should_stop: &mut should_stop,
     };
 
@@ -145,7 +149,7 @@ where
                 if trimmed.is_empty() {
                     continue;
                 }
-                let Ok(maybe_reply) = session.handle_raw_frame(trimmed) else {
+                let RunOutcome::Completed(maybe_reply) = session.handle_raw_frame(trimmed) else {
                     return Ok(());
                 };
                 if let Some(reply) = maybe_reply
@@ -158,27 +162,22 @@ where
     }
 }
 
-struct McpSession<'a, F, S> {
+struct McpSession<'a, T: ?Sized, S> {
     negotiated_version: Option<ProtocolVersion>,
-    staging_policy: &'a StagingPolicy,
-    fetcher: &'a mut F,
+    tools: &'a mut T,
     should_stop: &'a mut S,
 }
 
-impl<F, S> McpSession<'_, F, S>
+impl<T, S> McpSession<'_, T, S>
 where
-    F: FnMut(
-        &ParsedTarget,
-        PdfByteLimit,
-        &mut dyn FnMut() -> bool,
-    ) -> Result<FetchOutcome, AdfontesError>,
+    T: McpTools + ?Sized,
     S: FnMut() -> bool,
 {
-    fn handle_raw_frame(&mut self, frame_bytes: &[u8]) -> Result<Option<Value>, McpInterrupted> {
+    fn handle_raw_frame(&mut self, frame_bytes: &[u8]) -> RunOutcome<Option<Value>> {
         let parsed: Value = match serde_json::from_slice(frame_bytes) {
             Ok(value) => value,
             Err(parse_error) => {
-                return Ok(Some(jsonrpc_error(
+                return RunOutcome::Completed(Some(jsonrpc_error(
                     &Value::Null,
                     ERROR_PARSE,
                     &format!("Parse error: {parse_error}"),
@@ -188,12 +187,12 @@ where
 
         match parsed {
             Value::Object(object) => self.handle_single_object(&object),
-            Value::Array(_) => Ok(Some(jsonrpc_error(
+            Value::Array(_) => RunOutcome::Completed(Some(jsonrpc_error(
                 &Value::Null,
                 ERROR_INVALID_REQUEST,
                 "JSON-RPC batch requests are not supported",
             ))),
-            _ => Ok(Some(jsonrpc_error(
+            _ => RunOutcome::Completed(Some(jsonrpc_error(
                 &Value::Null,
                 ERROR_INVALID_REQUEST,
                 "JSON-RPC message must be an object",
@@ -201,32 +200,32 @@ where
         }
     }
 
-    fn handle_single_object(
-        &mut self,
-        object: &Map<String, Value>,
-    ) -> Result<Option<Value>, McpInterrupted> {
+    fn handle_single_object(&mut self, object: &Map<String, Value>) -> RunOutcome<Option<Value>> {
         let call = match parse_jsonrpc_call(object) {
             Ok(parsed) => parsed,
-            Err(error_value) => return Ok(Some(error_value)),
+            Err(error_value) => return RunOutcome::Completed(Some(error_value)),
         };
 
         // Notifications (absent `id` key) must never receive a response.
         let Some(request_id) = call.id else {
-            return Ok(None);
+            return RunOutcome::Completed(None);
         };
 
         let response = match call.method {
             METHOD_INITIALIZE => self.handle_initialize(&request_id, call.params),
             METHOD_PING => handle_ping(&request_id, call.params),
             METHOD_LIST_TOOLS => self.handle_tools_list(&request_id, call.params),
-            METHOD_CALL_TOOL => self.handle_tools_call(&request_id, call.params)?,
+            METHOD_CALL_TOOL => match self.handle_tools_call(&request_id, call.params) {
+                RunOutcome::Completed(reply) => reply,
+                RunOutcome::Interrupted => return RunOutcome::Interrupted,
+            },
             other => jsonrpc_error(
                 &request_id,
                 ERROR_METHOD_NOT_FOUND,
                 &format!("Method not found: {other}"),
             ),
         };
-        Ok(Some(response))
+        RunOutcome::Completed(Some(response))
     }
 
     fn handle_initialize(&mut self, request_id: &Value, params: Option<&Value>) -> Value {
@@ -276,16 +275,16 @@ where
         &mut self,
         request_id: &Value,
         params: Option<&Value>,
-    ) -> Result<Value, McpInterrupted> {
+    ) -> RunOutcome<Value> {
         if self.negotiated_version.is_none() {
-            return Ok(jsonrpc_error(
+            return RunOutcome::Completed(jsonrpc_error(
                 request_id,
                 ERROR_INVALID_REQUEST,
                 MESSAGE_NOT_INITIALIZED,
             ));
         }
         let Some(call_params) = params.and_then(Value::as_object) else {
-            return Ok(jsonrpc_error(
+            return RunOutcome::Completed(jsonrpc_error(
                 request_id,
                 ERROR_INVALID_PARAMS,
                 &format!("`{METHOD_CALL_TOOL}` `params` must be an object"),
@@ -294,7 +293,7 @@ where
         let parsed = match ToolsCallParams::deserialize(call_params) {
             Ok(valid) => valid,
             Err(error) => {
-                return Ok(jsonrpc_error(
+                return RunOutcome::Completed(jsonrpc_error(
                     request_id,
                     ERROR_INVALID_PARAMS,
                     &format!("Invalid `{METHOD_CALL_TOOL}` params: {error}"),
@@ -306,7 +305,7 @@ where
             None => &empty_arguments,
             Some(Value::Object(map)) => map,
             Some(_) => {
-                return Ok(jsonrpc_error(
+                return RunOutcome::Completed(jsonrpc_error(
                     request_id,
                     ERROR_INVALID_PARAMS,
                     &format!("`{METHOD_CALL_TOOL}` `{FIELD_ARGUMENTS}` must be an object"),
@@ -316,8 +315,10 @@ where
 
         match parsed.name {
             TOOL_FETCH => self.execute_fetch_tool(request_id, arguments),
-            TOOL_SLICE_PDF => Ok(self.execute_slice_pdf_tool(request_id, arguments)),
-            unknown => Ok(jsonrpc_error(
+            TOOL_SLICE_PDF => {
+                RunOutcome::Completed(self.execute_slice_pdf_tool(request_id, arguments))
+            }
+            unknown => RunOutcome::Completed(jsonrpc_error(
                 request_id,
                 ERROR_INVALID_PARAMS,
                 &format!("Unknown tool: {unknown}"),
@@ -329,11 +330,11 @@ where
         &mut self,
         request_id: &Value,
         arguments: &Map<String, Value>,
-    ) -> Result<Value, McpInterrupted> {
+    ) -> RunOutcome<Value> {
         let args = match FetchArgs::deserialize(arguments) {
             Ok(parsed) => parsed,
             Err(error) => {
-                return Ok(tool_text_response(
+                return RunOutcome::Completed(tool_text_response(
                     request_id,
                     &format!("Invalid arguments for `{TOOL_FETCH}`: {error}"),
                     true,
@@ -342,34 +343,38 @@ where
         };
 
         match self.run_fetch_args(&args) {
-            Ok(Some(compact_index)) => Ok(tool_text_response(request_id, &compact_index, false)),
-            Ok(None) => Err(McpInterrupted),
-            Err(error) => Ok(tool_text_response(request_id, &error.to_string(), true)),
+            Ok(RunOutcome::Completed(compact_index)) => {
+                RunOutcome::Completed(tool_text_response(request_id, &compact_index, false))
+            }
+            Ok(RunOutcome::Interrupted) => RunOutcome::Interrupted,
+            Err(error) => {
+                RunOutcome::Completed(tool_text_response(request_id, &error.to_string(), true))
+            }
         }
     }
 
-    fn run_fetch_args(&mut self, args: &FetchArgs<'_>) -> Result<Option<String>, AdfontesError> {
+    fn run_fetch_args(
+        &mut self,
+        args: &FetchArgs<'_>,
+    ) -> Result<RunOutcome<String>, AdfontesError> {
         let target = ParsedTarget::parse(args.target)?;
         let pdf_limit = args
             .max_pdf_mib
             .map_or(Ok(PdfByteLimit::DEFAULT), PdfByteLimit::from_mib)?;
-        let staging_plan =
-            validate_staging_dir_policy(args.output_dir.map(Path::new), self.staging_policy)?;
-        let FetchOutcome::Document(extracted) =
-            (self.fetcher)(&target, pdf_limit, &mut *self.should_stop)?
-        else {
-            return Ok(None);
+        let request = FetchRequest {
+            target,
+            output_dir: args.output_dir.map(PathBuf::from),
+            include_pdf_index: args.include_pdf_index.unwrap_or(true),
+            pdf_limit,
         };
-        let staged = stage_document_in_plan(
-            &target,
-            *extracted,
-            &staging_plan,
-            args.include_pdf_index.unwrap_or(true),
-        )?;
-        Ok(Some(staged.compact_index))
+        self.tools.fetch(&request, &mut *self.should_stop)
     }
 
-    fn execute_slice_pdf_tool(&self, request_id: &Value, arguments: &Map<String, Value>) -> Value {
+    fn execute_slice_pdf_tool(
+        &mut self,
+        request_id: &Value,
+        arguments: &Map<String, Value>,
+    ) -> Value {
         let args = match SlicePdfArgs::deserialize(arguments) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -387,20 +392,17 @@ where
         }
     }
 
-    fn run_slice_pdf_args(&self, args: &SlicePdfArgs<'_>) -> Result<String, AdfontesError> {
+    fn run_slice_pdf_args(&mut self, args: &SlicePdfArgs<'_>) -> Result<String, AdfontesError> {
         let end_page = args.end_page.unwrap_or(args.start_page);
-        let span = PageSpan::new(args.start_page.get(), end_page.get())?;
-        let slice = slice_staged_pdf(
-            Path::new(args.pdf_path),
-            span,
-            args.output_dir.map(Path::new),
-            self.staging_policy,
-        )?;
-        Ok(slice.summary)
+        let pages = PageSpan::new(args.start_page.get(), end_page.get())?;
+        let request = SlicePdfRequest {
+            pdf_path: PathBuf::from(args.pdf_path),
+            pages,
+            output_dir: args.output_dir.map(PathBuf::from),
+        };
+        self.tools.slice_pdf(&request)
     }
 }
-
-struct McpInterrupted;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProtocolVersion {
@@ -797,16 +799,13 @@ const fn is_rfc8259_whitespace(byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::io::{Cursor, Read};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use indoc::{formatdoc, indoc};
     use rstest::rstest;
 
     use super::*;
-    use crate::model::{ExtractedPayload, HttpUrl, TextFormat, WorkMetadata};
-    use crate::stage::TestSandbox;
 
     const INIT_2025_11_25: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
 
@@ -847,34 +846,46 @@ mod tests {
         }
     }
 
-    fn unexpected_fetcher(
-        target: &ParsedTarget,
-        _pdf_limit: PdfByteLimit,
-        _should_stop: &mut dyn FnMut() -> bool,
-    ) -> Result<FetchOutcome, AdfontesError> {
-        Err(AdfontesError::Transport {
-            url: format!("{target:?}"),
-            detail: "unexpected fetch call in unit test".to_owned(),
-        })
+    #[derive(Default)]
+    struct StubMcpTools {
+        fetch_results: VecDeque<Result<RunOutcome<String>, AdfontesError>>,
+        slice_results: VecDeque<Result<String, AdfontesError>>,
+        recorded_fetches: Vec<FetchRequest>,
+        recorded_slices: Vec<SlicePdfRequest>,
     }
 
-    fn run_mcp_session_with<F>(input: &str, policy: &StagingPolicy, fetcher: F) -> Vec<Value>
-    where
-        F: FnMut(
-            &ParsedTarget,
-            PdfByteLimit,
-            &mut dyn FnMut() -> bool,
-        ) -> Result<FetchOutcome, AdfontesError>,
-    {
+    impl McpTools for StubMcpTools {
+        fn fetch(
+            &mut self,
+            request: &FetchRequest,
+            should_stop: &mut dyn FnMut() -> bool,
+        ) -> Result<RunOutcome<String>, AdfontesError> {
+            self.recorded_fetches.push(request.clone());
+            if should_stop() {
+                return Ok(RunOutcome::Interrupted);
+            }
+            self.fetch_results.pop_front().unwrap_or_else(|| {
+                Err(AdfontesError::Transport {
+                    url: format!("{:?}", request.target),
+                    detail: "unexpected fetch call in unit test".to_owned(),
+                })
+            })
+        }
+
+        fn slice_pdf(&mut self, request: &SlicePdfRequest) -> Result<String, AdfontesError> {
+            self.recorded_slices.push(request.clone());
+            self.slice_results.pop_front().unwrap_or_else(|| {
+                Err(AdfontesError::Extraction {
+                    format: "PDF",
+                    detail: "unexpected slice_pdf call in unit test".to_owned(),
+                })
+            })
+        }
+    }
+
+    fn run_mcp_session_with(input: &str, tools: &mut StubMcpTools) -> Vec<Value> {
         let mut output = Vec::new();
-        serve_io_until(
-            Cursor::new(input.as_bytes()),
-            &mut output,
-            policy,
-            fetcher,
-            || false,
-        )
-        .unwrap();
+        serve_io_until(Cursor::new(input.as_bytes()), &mut output, tools, || false).unwrap();
         let text = String::from_utf8(output).unwrap();
         text.lines()
             .filter(|line| !line.is_empty())
@@ -882,18 +893,9 @@ mod tests {
             .collect()
     }
 
-    fn run_sandbox_session(input: &str) -> Vec<Value> {
-        let sandbox = TestSandbox::new();
-        run_mcp_session_with(input, &sandbox.policy(), unexpected_fetcher)
-    }
-
-    fn setup_staged_sample_pdf(sandbox: &Path, pages: &[&str]) -> (StagingPolicy, String) {
-        let policy = StagingPolicy::for_sandbox(sandbox);
-        let pdf_dir = sandbox.join("staged");
-        let pdf_path = policy
-            .write_test_pdf(&pdf_dir, "sample.pdf", pages)
-            .unwrap();
-        (policy, pdf_path.display().to_string())
+    fn run_mcp_session(input: &str) -> Vec<Value> {
+        let mut tools = StubMcpTools::default();
+        run_mcp_session_with(input, &mut tools)
     }
 
     #[rstest]
@@ -908,7 +910,7 @@ mod tests {
             {{"jsonrpc":"2.0","method":"notifications/initialized"}}
         "#};
 
-        let responses = run_sandbox_session(&input);
+        let responses = run_mcp_session(&input);
         assert_eq!(responses.len(), 1);
         assert_eq!(
             responses[0].pointer("/result/protocolVersion"),
@@ -928,7 +930,7 @@ mod tests {
             [{{"jsonrpc":"2.0","id":2,"method":"ping"}}]
         "#};
 
-        let responses = run_sandbox_session(&input);
+        let responses = run_mcp_session(&input);
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[1].pointer("/error/code"), Some(&json!(-32600)));
         assert_eq!(responses[1].get("id"), Some(&Value::Null));
@@ -941,7 +943,7 @@ mod tests {
             {"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
         "#};
 
-        let responses = run_sandbox_session(input);
+        let responses = run_mcp_session(input);
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[1].pointer("/error/code"), Some(&json!(-32600)));
         assert_eq!(responses[1].get("id"), Some(&json!(2)));
@@ -954,7 +956,7 @@ mod tests {
             {"jsonrpc":"2.0","id":null,"method":"ping"}
         "#};
 
-        let responses = run_sandbox_session(input);
+        let responses = run_mcp_session(input);
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].get("id"), Some(&Value::Null));
         assert_eq!(responses[0].pointer("/error/code"), Some(&json!(-32600)));
@@ -968,7 +970,7 @@ mod tests {
             {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fetch","arguments":{"target":"2409.13740"}}}
         "#};
 
-        let responses = run_sandbox_session(input);
+        let responses = run_mcp_session(input);
         let codes: Vec<Option<i64>> = responses
             .iter()
             .map(|item| item.pointer("/error/code").and_then(Value::as_i64))
@@ -989,7 +991,7 @@ mod tests {
             "{INIT_2025_11_25}\r\n{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}}\r\n"
         );
 
-        let responses = run_sandbox_session(&input);
+        let responses = run_mcp_session(&input);
         let tools = responses[1]
             .pointer("/result/tools")
             .and_then(Value::as_array)
@@ -1059,7 +1061,7 @@ mod tests {
     #[case(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch"}}"#)]
     fn returns_tool_execution_error_for_invalid_tool_arguments(#[case] frame: &str) {
         let input = format!("{INIT_2025_11_25}\n{frame}\n");
-        let responses = run_sandbox_session(&input);
+        let responses = run_mcp_session(&input);
         assert_eq!(responses[1].get("error"), None);
         assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(true)));
         assert!(
@@ -1089,7 +1091,7 @@ mod tests {
     #[case(r#"{"not valid json"#, -32700)]
     fn rejects_invalid_jsonrpc_and_call_envelope(#[case] frame: &str, #[case] expected_code: i64) {
         let input = format!("{INIT_2025_11_25}\n{frame}\n");
-        let responses = run_sandbox_session(&input);
+        let responses = run_mcp_session(&input);
         assert_eq!(
             responses[1].pointer("/error/code"),
             Some(&json!(expected_code))
@@ -1104,7 +1106,7 @@ mod tests {
             {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2099-01-01\"}}}}
         "};
 
-        let responses = run_sandbox_session(&input);
+        let responses = run_mcp_session(&input);
         assert_eq!(responses[0].pointer("/error/code"), Some(&json!(-32700)));
         assert_eq!(responses[1].pointer("/error/code"), Some(&json!(-32602)));
         assert_eq!(
@@ -1115,9 +1117,10 @@ mod tests {
 
     #[test]
     fn executes_slice_pdf_happy_path() {
-        let sandbox = TestSandbox::new();
-        let (policy, pdf_location) =
-            setup_staged_sample_pdf(sandbox.path(), &["Page one", "Page two", "Page three"]);
+        let mut tools = StubMcpTools {
+            slice_results: VecDeque::from([Ok("STATUS: OK\nPAGES: 2-3 (of 3)".to_owned())]),
+            ..StubMcpTools::default()
+        };
         let ok_call = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -1125,7 +1128,7 @@ mod tests {
             "params": {
                 "name": "slice_pdf",
                 "arguments": {
-                    "pdf_path": pdf_location,
+                    "pdf_path": "/tmp/staged/sample.pdf",
                     "start_page": 2,
                     "end_page": 3
                 }
@@ -1136,21 +1139,33 @@ mod tests {
             {ok_call}
         "};
 
-        let responses = run_mcp_session_with(&input, &policy, unexpected_fetcher);
+        let responses = run_mcp_session_with(&input, &mut tools);
         let text = responses[1]
             .pointer("/result/content/0/text")
             .and_then(Value::as_str)
             .unwrap();
+
         assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(false)));
-        assert!(text.contains("STATUS: OK"));
-        assert!(text.contains("PAGES: 2-3 (of 3)"));
+        assert_eq!(text, "STATUS: OK\nPAGES: 2-3 (of 3)");
+        assert_eq!(
+            tools.recorded_slices,
+            vec![SlicePdfRequest {
+                pdf_path: PathBuf::from("/tmp/staged/sample.pdf"),
+                pages: PageSpan::new(2, 3).unwrap(),
+                output_dir: None,
+            }]
+        );
     }
 
     #[test]
     fn executes_slice_pdf_with_omitted_and_null_optional_arguments() {
-        let sandbox = TestSandbox::new();
-        let (policy, pdf_location) =
-            setup_staged_sample_pdf(sandbox.path(), &["Page one", "Page two", "Page three"]);
+        let mut tools = StubMcpTools {
+            slice_results: VecDeque::from([
+                Ok("PAGES: 2 (of 3)".to_owned()),
+                Ok("PAGES: 2 (of 3)".to_owned()),
+            ]),
+            ..StubMcpTools::default()
+        };
         let omitted_end = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -1158,7 +1173,7 @@ mod tests {
             "params": {
                 "name": "slice_pdf",
                 "arguments": {
-                    "pdf_path": pdf_location,
+                    "pdf_path": "/tmp/staged/sample.pdf",
                     "start_page": 2
                 }
             }
@@ -1170,7 +1185,7 @@ mod tests {
             "params": {
                 "name": "slice_pdf",
                 "arguments": {
-                    "pdf_path": pdf_location,
+                    "pdf_path": "/tmp/staged/sample.pdf",
                     "start_page": 2,
                     "end_page": null,
                     "output_dir": null
@@ -1183,19 +1198,19 @@ mod tests {
             {null_optionals}
         "};
 
-        let responses = run_mcp_session_with(&input, &policy, unexpected_fetcher);
-        let text_a = responses[1]
-            .pointer("/result/content/0/text")
-            .and_then(Value::as_str)
-            .unwrap();
-        let text_b = responses[2]
-            .pointer("/result/content/0/text")
-            .and_then(Value::as_str)
-            .unwrap();
+        let responses = run_mcp_session_with(&input, &mut tools);
+        let expected_slice = SlicePdfRequest {
+            pdf_path: PathBuf::from("/tmp/staged/sample.pdf"),
+            pages: PageSpan::new(2, 2).unwrap(),
+            output_dir: None,
+        };
+
         assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(false)));
-        assert!(text_a.contains("PAGES: 2 (of 3)"));
         assert_eq!(responses[2].pointer("/result/isError"), Some(&json!(false)));
-        assert!(text_b.contains("PAGES: 2 (of 3)"));
+        assert_eq!(
+            tools.recorded_slices,
+            vec![expected_slice.clone(), expected_slice]
+        );
     }
 
     #[test]
@@ -1220,9 +1235,7 @@ mod tests {
 
     #[test]
     fn returns_tool_error_for_invalid_slice_pdf_page_span() {
-        let sandbox = TestSandbox::new();
-        let (policy, pdf_location) =
-            setup_staged_sample_pdf(sandbox.path(), &["Page one", "Page two"]);
+        let mut tools = StubMcpTools::default();
         let bad_span = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -1230,7 +1243,7 @@ mod tests {
             "params": {
                 "name": "slice_pdf",
                 "arguments": {
-                    "pdf_path": pdf_location,
+                    "pdf_path": "/tmp/staged/sample.pdf",
                     "start_page": 5,
                     "end_page": 2
                 }
@@ -1241,25 +1254,24 @@ mod tests {
             {bad_span}
         "};
 
-        let responses = run_mcp_session_with(&input, &policy, unexpected_fetcher);
+        let responses = run_mcp_session_with(&input, &mut tools);
         assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(true)));
+        assert_eq!(tools.recorded_slices, Vec::<SlicePdfRequest>::new());
     }
 
     #[test]
-    fn executes_fetch_happy_path_and_blocks_forbidden_output_dir_before_network() {
-        let sandbox = TestSandbox::new();
-        let body = indoc! {"
-            # Grounded Paper
-
-            ## Section 1
-
-            Detailed prose with equation $E = mc^2$ and verifiable empirical results across all benchmarks.
-        "};
-        let policy = sandbox.policy();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let fetcher_hits = Arc::clone(&hits);
-
-        let blocked_out = sandbox.path().join("home/.ssh/blocked");
+    fn executes_fetch_happy_path_and_surfaces_tool_errors_without_stopping_session() {
+        let mut tools = StubMcpTools {
+            fetch_results: VecDeque::from([
+                Err(AdfontesError::SafetyBlock {
+                    reason: "forbidden staging directory".to_owned(),
+                }),
+                Ok(RunOutcome::Completed(
+                    "STATUS: OK\nTITLE: Grounded Paper".to_owned(),
+                )),
+            ]),
+            ..StubMcpTools::default()
+        };
         let blocked_call = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -1268,11 +1280,10 @@ mod tests {
                 "name": "fetch",
                 "arguments": {
                     "target": "https://example.org/paper.md",
-                    "output_dir": blocked_out.display().to_string()
+                    "output_dir": "/tmp/home/.ssh/blocked"
                 }
             }
         });
-        let valid_out = sandbox.path().join("lit");
         let ok_call = json!({
             "jsonrpc": "2.0",
             "id": 3,
@@ -1281,7 +1292,8 @@ mod tests {
                 "name": "fetch",
                 "arguments": {
                     "target": "https://example.org/paper.md",
-                    "output_dir": valid_out.display().to_string()
+                    "output_dir": "/tmp/lit",
+                    "include_pdf_index": false
                 }
             }
         });
@@ -1291,38 +1303,43 @@ mod tests {
             {ok_call}
         "};
 
-        let responses =
-            run_mcp_session_with(&input, &policy, |_target, _pdf_limit, _should_stop| {
-                fetcher_hits.fetch_add(1, Ordering::SeqCst);
-                Ok(FetchOutcome::Document(Box::new(ExtractedDocument {
-                    metadata: WorkMetadata {
-                        title: Some("Grounded Paper".to_owned()),
-                        source_url: HttpUrl::parse("https://example.org/paper.md").ok(),
-                        ..WorkMetadata::default()
-                    },
-                    payload: ExtractedPayload::FullText {
-                        format: TextFormat::Markdown,
-                        markdown: body.to_owned(),
-                    },
-                    raw_bytes_fetched: body.len(),
-                })))
-            });
+        let responses = run_mcp_session_with(&input, &mut tools);
         let summary = responses[2]
             .pointer("/result/content/0/text")
             .and_then(Value::as_str)
             .unwrap();
 
+        let expected_target = ParsedTarget::parse("https://example.org/paper.md").unwrap();
         assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(true)));
         assert_eq!(responses[2].pointer("/result/isError"), Some(&json!(false)));
         assert!(summary.contains("Grounded Paper"));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            tools.recorded_fetches,
+            vec![
+                FetchRequest {
+                    target: expected_target.clone(),
+                    output_dir: Some(PathBuf::from("/tmp/home/.ssh/blocked")),
+                    include_pdf_index: true,
+                    pdf_limit: PdfByteLimit::DEFAULT,
+                },
+                FetchRequest {
+                    target: expected_target,
+                    output_dir: Some(PathBuf::from("/tmp/lit")),
+                    include_pdf_index: false,
+                    pdf_limit: PdfByteLimit::DEFAULT,
+                },
+            ]
+        );
     }
 
     #[test]
-    fn exits_cleanly_when_fetcher_reports_interrupted() {
-        let sandbox = TestSandbox::new();
-        let policy = sandbox.policy();
-        let valid_out = sandbox.path().join("lit");
+    fn forwards_should_stop_into_tools_fetch_and_exits_cleanly_on_interrupt() {
+        let mut tools = StubMcpTools {
+            fetch_results: VecDeque::from([Ok(RunOutcome::Completed(
+                "STATUS: OK (must not be returned when stopped)".to_owned(),
+            ))]),
+            ..StubMcpTools::default()
+        };
         let interrupted_call = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -1331,7 +1348,7 @@ mod tests {
                 "name": "fetch",
                 "arguments": {
                     "target": "https://example.org/slow.md",
-                    "output_dir": valid_out.display().to_string()
+                    "output_dir": "/tmp/lit"
                 }
             }
         });
@@ -1339,56 +1356,71 @@ mod tests {
             {INIT_2025_11_25}
             {interrupted_call}
         "};
+        let checks = std::cell::Cell::new(0usize);
+        let mut output = Vec::new();
 
-        let responses =
-            run_mcp_session_with(&input, &policy, |_target, _pdf_limit, _should_stop| {
-                Ok(FetchOutcome::Interrupted)
-            });
+        serve_io_until(
+            Cursor::new(input.as_bytes()),
+            &mut output,
+            &mut tools,
+            || {
+                let count = checks.get();
+                checks.set(count + 1);
+                // Checks 0 and 1 run at the frame loop before `initialize` and `tools/call`;
+                // check 2 runs inside `McpTools::fetch`, verifying `should_stop` forwarding.
+                count >= 2
+            },
+        )
+        .unwrap();
+        let responses: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
 
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].get("id"), Some(&json!(1)));
+        assert_eq!(tools.recorded_fetches.len(), 1);
+        assert_eq!(checks.get(), 3);
     }
 
     #[test]
     fn retries_eintr_when_not_stopping() {
-        let sandbox = TestSandbox::new();
-        let policy = sandbox.policy();
+        let mut tools = StubMcpTools::default();
         let reader = InterruptingReader {
             interrupts_remaining: 2,
             inner: Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec()),
         };
         let mut output = Vec::new();
 
-        serve_io_until(reader, &mut output, &policy, unexpected_fetcher, || false).unwrap();
+        serve_io_until(reader, &mut output, &mut tools, || false).unwrap();
         let reply: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(reply.get("result"), Some(&json!({})));
     }
 
     #[test]
     fn exits_cleanly_on_eintr_when_stop_is_signaled() {
-        let sandbox = TestSandbox::new();
-        let policy = sandbox.policy();
+        let mut tools = StubMcpTools::default();
         let reader = InterruptingReader {
             interrupts_remaining: 1,
             inner: Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec()),
         };
         let mut output = Vec::new();
 
-        serve_io_until(reader, &mut output, &policy, unexpected_fetcher, || true).unwrap();
+        serve_io_until(reader, &mut output, &mut tools, || true).unwrap();
         assert_eq!(output, b"");
     }
 
     #[test]
     fn treats_broken_pipe_stdout_as_clean_exit() {
-        let sandbox = TestSandbox::new();
-        let policy = sandbox.policy();
+        let mut tools = StubMcpTools::default();
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
 
         let result = serve_io_until(
             Cursor::new(ping.as_bytes()),
             BrokenPipeWriter,
-            &policy,
-            unexpected_fetcher,
+            &mut tools,
             || false,
         );
         assert!(result.is_ok());
@@ -1403,7 +1435,7 @@ mod tests {
             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}
             {oversized_b}"};
 
-        let responses = run_sandbox_session(&recovery_input);
+        let responses = run_mcp_session(&recovery_input);
         assert_eq!(responses.len(), 3);
         assert_eq!(responses[0].pointer("/error/code"), Some(&json!(-32600)));
         assert_eq!(responses[1].get("result"), Some(&json!({})));
@@ -1412,8 +1444,7 @@ mod tests {
 
     #[test]
     fn stops_between_frames_when_stop_signal_becomes_true() {
-        let sandbox = TestSandbox::new();
-        let policy = sandbox.policy();
+        let mut tools = StubMcpTools::default();
         let checks = std::cell::Cell::new(0usize);
         let input = indoc! {r#"
             {"jsonrpc":"2.0","id":1,"method":"ping"}
@@ -1424,8 +1455,7 @@ mod tests {
         serve_io_until(
             Cursor::new(input.as_bytes()),
             &mut output,
-            &policy,
-            unexpected_fetcher,
+            &mut tools,
             || {
                 let count = checks.get();
                 checks.set(count + 1);
@@ -1439,63 +1469,11 @@ mod tests {
     }
 
     #[test]
-    fn fetch_pdf_surfaces_companion_extracted_text_and_layer_status() {
-        let sandbox = TestSandbox::new();
-        let (policy, seed_pdf_location) = setup_staged_sample_pdf(
-            sandbox.path(),
-            &[
-                "Page 1 abstract with enough scholarly text to satisfy the readable text-layer threshold.",
-                "Page 2 derivation with enough mathematical prose to satisfy the readable text-layer threshold.",
-            ],
-        );
-        let pdf_bytes = std::fs::read(seed_pdf_location).unwrap();
-        let fetch_out = sandbox.path().join("fetched");
-        let fetch_call = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "fetch",
-                "arguments": {
-                    "target": "https://example.org/preprint.pdf",
-                    "output_dir": fetch_out.display().to_string()
-                }
-            }
-        });
-        let input = formatdoc! {"
-            {INIT_2025_11_25}
-            {fetch_call}
-        "};
-
-        let responses =
-            run_mcp_session_with(&input, &policy, |_target, _pdf_limit, _should_stop| {
-                Ok(FetchOutcome::Document(Box::new(ExtractedDocument {
-                    metadata: WorkMetadata {
-                        title: Some("Preprint PDF".to_owned()),
-                        ..WorkMetadata::default()
-                    },
-                    payload: ExtractedPayload::Pdf {
-                        bytes: pdf_bytes.clone(),
-                        fallback_skips: Vec::new(),
-                    },
-                    raw_bytes_fetched: pdf_bytes.len(),
-                })))
-            });
-        let fetch_text = responses[1]
-            .pointer("/result/content/0/text")
-            .and_then(Value::as_str)
-            .unwrap();
-
-        assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(false)));
-        assert!(fetch_text.contains("EXTRACTED_TEXT_PATH:"));
-        assert!(fetch_text.contains("TEXT_LAYER: READABLE"));
-    }
-
-    #[test]
     fn forwards_validated_max_pdf_mib_and_rejects_out_of_range_values() {
-        let sandbox = TestSandbox::new();
-        let policy = sandbox.policy();
-        let captured_limit = std::cell::Cell::new(None);
+        let mut tools = StubMcpTools {
+            fetch_results: VecDeque::from([Ok(RunOutcome::Completed("STATUS: OK".to_owned()))]),
+            ..StubMcpTools::default()
+        };
         let ok_call = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -1539,64 +1517,19 @@ mod tests {
             {over_call}
         "};
 
-        let responses = run_mcp_session_with(&input, &policy, |_target, pdf_limit, _stop| {
-            captured_limit.set(Some(pdf_limit.bytes()));
-            Ok(FetchOutcome::Document(Box::new(ExtractedDocument {
-                metadata: WorkMetadata::default(),
-                payload: ExtractedPayload::FullText {
-                    format: TextFormat::Markdown,
-                    markdown: indoc! {"
-                        # OK
-
-                        Body text.
-                    "}
-                    .to_owned(),
-                },
-                raw_bytes_fetched: 16,
-            })))
-        });
+        let responses = run_mcp_session_with(&input, &mut tools);
 
         assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(false)));
-        assert_eq!(captured_limit.get(), Some(180 * 1024 * 1024));
         assert_eq!(responses[2].pointer("/result/isError"), Some(&json!(true)));
         assert_eq!(responses[3].pointer("/result/isError"), Some(&json!(true)));
-    }
-
-    #[test]
-    fn slice_pdf_surfaces_companion_extracted_text_and_layer_status() {
-        let sandbox = TestSandbox::new();
-        let (policy, seed_pdf_location) = setup_staged_sample_pdf(
-            sandbox.path(),
-            &[
-                "Page 1 abstract with enough scholarly text to satisfy the readable text-layer threshold.",
-                "Page 2 derivation with enough mathematical prose to satisfy the readable text-layer threshold.",
-            ],
+        assert_eq!(
+            tools.recorded_fetches,
+            vec![FetchRequest {
+                target: ParsedTarget::parse("https://example.org/book.pdf").unwrap(),
+                output_dir: None,
+                include_pdf_index: true,
+                pdf_limit: PdfByteLimit::from_mib(180).unwrap(),
+            }]
         );
-        let slice_call = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "slice_pdf",
-                "arguments": {
-                    "pdf_path": seed_pdf_location,
-                    "start_page": 2
-                }
-            }
-        });
-        let input = formatdoc! {"
-            {INIT_2025_11_25}
-            {slice_call}
-        "};
-
-        let responses = run_mcp_session_with(&input, &policy, unexpected_fetcher);
-        let slice_text = responses[1]
-            .pointer("/result/content/0/text")
-            .and_then(Value::as_str)
-            .unwrap();
-
-        assert_eq!(responses[1].pointer("/result/isError"), Some(&json!(false)));
-        assert!(slice_text.contains("SLICE_TEXT:"));
-        assert!(slice_text.contains("TEXT_LAYER: READABLE"));
     }
 }

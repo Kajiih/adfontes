@@ -1,24 +1,20 @@
-//! Command-line interface parsing, startup environment binding, and EPIPE-safe output dispatch.
+//! Command-line argument parsing, EPIPE-safe stdio dispatch, and top-level wiring.
 
 architecture_component!(Cli);
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::time::Duration;
 
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Parser, Subcommand};
 
-use crate::mcp::{FetchOutcome, serve_io_until};
-use crate::model::{AdfontesError, MAX_ALLOWED_PDF_MIB, PageSpan, ParsedTarget, PdfByteLimit};
-use crate::resolve::{ResolverConfig, resolve_target};
-use crate::stage::{
-    StagingPolicy, slice_staged_pdf, stage_document_in_plan, validate_staging_dir_policy,
+use crate::app::App;
+use crate::mcp::{McpTools, serve_io_until};
+use crate::model::{
+    AdfontesError, FetchRequest, MAX_ALLOWED_PDF_MIB, PageSpan, ParsedTarget, PdfByteLimit,
+    RunOutcome, SlicePdfRequest,
 };
-use crate::transport::{HttpClient, TransportConfig};
-
-const INTERRUPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Exit code for successful invocations and clean `BrokenPipe` (`EPIPE`) terminations.
 pub(crate) const EXIT_OK: u8 = 0;
@@ -26,29 +22,6 @@ pub(crate) const EXIT_OK: u8 = 0;
 pub(crate) const EXIT_ERROR: u8 = 1;
 /// Exit code for CLI usage or argument parsing errors.
 pub(crate) const EXIT_USAGE: u8 = 2;
-
-/// Process-level configuration parsed once at CLI startup.
-#[derive(Debug, Clone)]
-pub(crate) struct CliEnv {
-    /// SSRF-validated HTTP transport settings (including environment proxies).
-    pub(crate) transport_config: TransportConfig,
-    /// Upstream repository endpoints and optional `ADFONTES_CONTACT_EMAIL`.
-    pub(crate) resolver_config: ResolverConfig,
-    /// Confined staging policy (`ADFONTES_STAGING_DIR`, `ADFONTES_DISABLE_PDF_SLICE`, UID).
-    pub(crate) staging_policy: StagingPolicy,
-}
-
-impl CliEnv {
-    /// Reads all supported process environment variables once at startup.
-    #[must_use]
-    pub fn from_env() -> Self {
-        Self {
-            transport_config: TransportConfig::from_env(),
-            resolver_config: ResolverConfig::from_env(),
-            staging_policy: StagingPolicy::from_env(),
-        }
-    }
-}
 
 /// Parses `args` and executes `adfontes` against process `stdin`/`stdout`/`stderr`.
 ///
@@ -76,13 +49,13 @@ where
     T: Into<OsString> + Clone,
     F: FnMut() -> bool,
 {
-    let env = CliEnv::from_env();
+    let app = App::from_env();
     // Pass unlocked `io::stdout()` / `io::stderr()` so background DNS threads or panic hooks are
     // never blocked across the lifetime of `fetch` or `mcp`.
     let stdin = io::stdin();
     run_from_args_with_io(
         args,
-        &env,
+        &app,
         stdin.lock(),
         io::stdout(),
         io::stderr(),
@@ -90,12 +63,12 @@ where
     )
 }
 
-/// Parses `args` and executes `adfontes` with injected environment configuration, stdio streams, and
-/// an interrupt predicate polled on `EINTR` stdin reads and async network waits.
+/// Parses `args` and executes `adfontes` with an injected [`App`], stdio streams, and an interrupt
+/// predicate polled on `EINTR` stdin reads and async network waits.
 #[must_use]
 pub(crate) fn run_from_args_with_io<I, T, R, W, E, F>(
     args: I,
-    env: &CliEnv,
+    app: &App,
     stdin: R,
     mut stdout: W,
     mut stderr: E,
@@ -135,7 +108,7 @@ where
     // Latch one-shot host predicates (such as CPython `check_signals`) so subsequent stop checks
     // continue observing the signal without emitting spurious stderr errors on clean shutdown.
     let mut stopped = false;
-    let outcome = dispatch_command(parsed.command, env, stdin, &mut stdout, || {
+    let outcome = dispatch_command(parsed.command, app, stdin, &mut stdout, || {
         if !stopped && should_stop() {
             stopped = true;
         }
@@ -196,7 +169,7 @@ enum CliCommand {
 
 fn dispatch_command<R, W, F>(
     command: CliCommand,
-    env: &CliEnv,
+    app: &App,
     stdin: R,
     stdout: &mut W,
     mut should_stop: F,
@@ -213,45 +186,51 @@ where
             no_pdf_index,
             max_pdf_mib,
         } => {
-            let parsed_target = ParsedTarget::parse(&target)?;
-            let pdf_limit = max_pdf_mib.unwrap_or(PdfByteLimit::DEFAULT);
-            let staging_plan =
-                validate_staging_dir_policy(output_dir.as_deref(), &env.staging_policy)?;
-            let FetchOutcome::Document(extracted) =
-                fetch_target_interruptible(&parsed_target, pdf_limit, env, &mut should_stop)?
+            let request = FetchRequest {
+                target: ParsedTarget::parse(&target)?,
+                output_dir,
+                include_pdf_index: !no_pdf_index,
+                pdf_limit: max_pdf_mib.unwrap_or(PdfByteLimit::DEFAULT),
+            };
+            let RunOutcome::Completed(compact_index) = app.fetch(&request, &mut should_stop)?
             else {
                 return Ok(());
             };
-            let staged =
-                stage_document_in_plan(&parsed_target, *extracted, &staging_plan, !no_pdf_index)?;
-            write_output_line_epipe_safe(stdout, &staged.compact_index)
+            write_output_line_epipe_safe(stdout, &compact_index)
         }
         CliCommand::SlicePdf {
             pdf_path,
             pages,
             output_dir,
         } => {
-            let slice =
-                slice_staged_pdf(&pdf_path, pages, output_dir.as_deref(), &env.staging_policy)?;
-            write_output_line_epipe_safe(stdout, &slice.summary)
+            let request = SlicePdfRequest {
+                pdf_path,
+                pages,
+                output_dir,
+            };
+            let summary = app.slice_pdf(&request)?;
+            write_output_line_epipe_safe(stdout, &summary)
         }
         CliCommand::Mcp => {
-            // Build a short-lived Tokio runtime and HTTP client per `fetch` tool call so idle
-            // HTTP/2 or keep-alive sockets are never left unpolled across blocking `stdin` reads.
-            let mut fetcher = |target: &ParsedTarget,
-                               pdf_limit: PdfByteLimit,
-                               stop: &mut dyn FnMut() -> bool|
-             -> Result<FetchOutcome, AdfontesError> {
-                fetch_target_interruptible(target, pdf_limit, env, stop)
-            };
-            serve_io_until(
-                stdin,
-                stdout,
-                &env.staging_policy,
-                &mut fetcher,
-                should_stop,
-            )
+            let mut tools = AppMcpTools(app);
+            serve_io_until(stdin, stdout, &mut tools, should_stop)
         }
+    }
+}
+
+struct AppMcpTools<'a>(&'a App);
+
+impl McpTools for AppMcpTools<'_> {
+    fn fetch(
+        &mut self,
+        request: &FetchRequest,
+        should_stop: &mut dyn FnMut() -> bool,
+    ) -> Result<RunOutcome<String>, AdfontesError> {
+        self.0.fetch(request, should_stop)
+    }
+
+    fn slice_pdf(&mut self, request: &SlicePdfRequest) -> Result<String, AdfontesError> {
+        self.0.slice_pdf(request)
     }
 }
 
@@ -271,73 +250,6 @@ fn cli_invalid_target_reason(error: AdfontesError) -> String {
         AdfontesError::InvalidTarget { reason, .. } => reason,
         other => other.to_string(),
     }
-}
-
-fn fetch_target_interruptible<F>(
-    target: &ParsedTarget,
-    pdf_limit: PdfByteLimit,
-    env: &CliEnv,
-    should_stop: &mut F,
-) -> Result<FetchOutcome, AdfontesError>
-where
-    F: FnMut() -> bool + ?Sized,
-{
-    if should_stop() {
-        return Ok(FetchOutcome::Interrupted);
-    }
-    let runtime = build_async_runtime()?;
-    let client = HttpClient::try_new(env.transport_config.clone())?;
-    let outcome = block_on_interruptible(
-        &runtime,
-        should_stop,
-        resolve_target(target, &client, &env.resolver_config, pdf_limit),
-    );
-    drop(client);
-    runtime.shutdown_background();
-    outcome.map(|maybe_doc| {
-        maybe_doc.map_or(FetchOutcome::Interrupted, |doc| {
-            FetchOutcome::Document(Box::new(doc))
-        })
-    })
-}
-
-fn build_async_runtime() -> Result<tokio::runtime::Runtime, AdfontesError> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .map_err(|source| AdfontesError::Io {
-            context: "initializing async HTTP runtime".to_owned(),
-            source,
-        })
-}
-
-fn block_on_interruptible<F, Fut, T>(
-    runtime: &tokio::runtime::Runtime,
-    should_stop: &mut F,
-    future: Fut,
-) -> Result<Option<T>, AdfontesError>
-where
-    F: FnMut() -> bool + ?Sized,
-    Fut: Future<Output = Result<T, AdfontesError>>,
-{
-    if should_stop() {
-        return Ok(None);
-    }
-    runtime.block_on(async move {
-        let mut pinned = std::pin::pin!(future);
-        loop {
-            tokio::select! {
-                biased;
-                outcome = &mut pinned => return outcome.map(Some),
-                () = tokio::time::sleep(INTERRUPT_POLL_INTERVAL) => {
-                    if should_stop() {
-                        return Ok(None);
-                    }
-                }
-            }
-        }
-    })
 }
 
 fn write_output_line_epipe_safe<W: Write>(writer: &mut W, text: &str) -> Result<(), AdfontesError> {
@@ -370,22 +282,19 @@ fn write_stderr_best_effort<W: Write>(writer: &mut W, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::io::{Cursor, Read};
     use std::net::TcpListener;
-    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::thread;
+    use std::time::Duration;
 
     use indoc::{formatdoc, indoc};
     use rstest::rstest;
     use serde_json::{Value, json};
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::stage::TestSandbox;
+    use crate::app::TestAppSandbox;
 
     struct FailingWriter {
         kind: io::ErrorKind,
@@ -401,24 +310,16 @@ mod tests {
         }
     }
 
-    fn test_env(sandbox: &Path) -> CliEnv {
-        CliEnv {
-            transport_config: TransportConfig::default(),
-            resolver_config: ResolverConfig::default(),
-            staging_policy: StagingPolicy::for_sandbox(sandbox),
-        }
-    }
-
     #[test]
     fn prints_version_cleanly() {
-        let sandbox = TestSandbox::new();
-        let env = test_env(sandbox.path());
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app();
         let mut version_stdout = Vec::new();
         let mut version_stderr = Vec::new();
 
         let code = run_from_args_with_io(
             ["adfontes", "--version"],
-            &env,
+            &app,
             Cursor::new(b""),
             &mut version_stdout,
             &mut version_stderr,
@@ -436,13 +337,13 @@ mod tests {
 
     #[test]
     fn uses_canonical_adfontes_bin_name_for_windows_argv0() {
-        let sandbox = TestSandbox::new();
-        let env = test_env(sandbox.path());
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app();
         let mut win_help = Vec::new();
 
         let win_code = run_from_args_with_io(
             [r"C:\bin\adfontes.exe", "--help"],
-            &env,
+            &app,
             Cursor::new(b""),
             &mut win_help,
             &mut Vec::new(),
@@ -459,13 +360,13 @@ mod tests {
 
     #[test]
     fn suppresses_broken_pipe_and_reports_non_pipe_stdout_errors() {
-        let sandbox = TestSandbox::new();
-        let env = test_env(sandbox.path());
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app();
         let mut io_stderr = Vec::new();
 
         let pipe_code = run_from_args_with_io(
             ["adfontes", "--help"],
-            &env,
+            &app,
             Cursor::new(b""),
             FailingWriter {
                 kind: io::ErrorKind::BrokenPipe,
@@ -475,7 +376,7 @@ mod tests {
         );
         let io_code = run_from_args_with_io(
             ["adfontes", "--help"],
-            &env,
+            &app,
             Cursor::new(b""),
             FailingWriter {
                 kind: io::ErrorKind::WriteZero,
@@ -491,14 +392,14 @@ mod tests {
 
     #[test]
     fn returns_exit_2_on_usage_error_and_exit_1_on_invalid_target() {
-        let sandbox = TestSandbox::new();
-        let env = test_env(sandbox.path());
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app();
         let mut usage_stderr = Vec::new();
         let mut target_stderr = Vec::new();
 
         let usage_code = run_from_args_with_io(
             ["adfontes", "unknown-cmd"],
-            &env,
+            &app,
             Cursor::new(b""),
             &mut Vec::new(),
             &mut usage_stderr,
@@ -506,7 +407,7 @@ mod tests {
         );
         let target_code = run_from_args_with_io(
             ["adfontes", "fetch", "ftp://example.org/file"],
-            &env,
+            &app,
             Cursor::new(b""),
             &mut Vec::new(),
             &mut target_stderr,
@@ -524,7 +425,7 @@ mod tests {
 
     #[test]
     fn dispatches_fetch_and_blocks_forbidden_output_dir_before_network() {
-        let sandbox = TestSandbox::new();
+        let sandbox = TestAppSandbox::new();
         let body = indoc! {"
             # CLI Article
 
@@ -532,33 +433,14 @@ mod tests {
 
             Full markdown body for end-to-end CLI verification with sufficient prose length to pass extraction cleanly.
         "};
-        let runtime = build_async_runtime().unwrap();
-        let server = runtime.block_on(async {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .and(path("/article.md"))
-                .respond_with(
-                    ResponseTemplate::new(200).set_body_raw(body, "text/markdown; charset=utf-8"),
-                )
-                .expect(1)
-                .mount(&server)
-                .await;
-            server
+        let server = LoopbackServerGuard::spawn(move |listener, shutdown| {
+            let _reader = serve_single_keepalive_markdown_response(&listener, &shutdown, body);
         });
-        let addr = *server.address();
-
-        let mut allowed_loopback_addrs = BTreeSet::new();
-        allowed_loopback_addrs.insert(addr);
-        let env = CliEnv {
-            transport_config: TransportConfig {
-                allowed_loopback_addrs,
-                ..TransportConfig::default()
-            },
-            resolver_config: ResolverConfig::default(),
-            staging_policy: StagingPolicy::for_sandbox(sandbox.path()),
-        };
-        let url = format!("{}/article.md", server.uri());
+        let addr = server.addr;
+        let app = sandbox.app_with_loopback(addr, Duration::from_secs(2));
+        let url = format!("http://{addr}/article.md");
         let fetch_dir = sandbox.path().join("fetched");
+        let mut blocked_stderr = Vec::new();
         let mut fetch_stdout = Vec::new();
 
         let blocked_dir = sandbox.path().join("home/.ssh/blocked");
@@ -570,10 +452,10 @@ mod tests {
                 "-o",
                 &blocked_dir.display().to_string(),
             ],
-            &env,
+            &app,
             Cursor::new(b""),
             &mut Vec::new(),
-            &mut Vec::new(),
+            &mut blocked_stderr,
             || false,
         );
         let fetch_code = run_from_args_with_io(
@@ -587,32 +469,34 @@ mod tests {
                 "--max-pdf-mib",
                 "150",
             ],
-            &env,
+            &app,
             Cursor::new(b""),
             &mut fetch_stdout,
             &mut Vec::new(),
             || false,
         );
-        let recorded = runtime.block_on(server.received_requests()).unwrap();
-        drop(server);
+        server.finish();
 
         assert_eq!(blocked_code, EXIT_ERROR);
+        assert!(
+            String::from_utf8(blocked_stderr)
+                .unwrap()
+                .contains("safety block:")
+        );
         assert_eq!(fetch_code, EXIT_OK);
         assert!(
             String::from_utf8(fetch_stdout)
                 .unwrap()
                 .contains("CLI Article")
         );
-        assert_eq!(recorded.len(), 1);
     }
 
     #[test]
     fn dispatches_slice_pdf_using_injected_io() {
-        let sandbox = TestSandbox::new();
-        let env = test_env(sandbox.path());
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app();
         let pdf_dir = sandbox.path().join("pdfs");
-        let pdf_path = env
-            .staging_policy
+        let pdf_path = sandbox
             .write_test_pdf(&pdf_dir, "doc.pdf", &["One", "Two", "Three"])
             .unwrap();
         let slice_out = sandbox.path().join("slices");
@@ -628,7 +512,7 @@ mod tests {
                 "-o",
                 &slice_out.display().to_string(),
             ],
-            &env,
+            &app,
             Cursor::new(b""),
             &mut slice_stdout,
             &mut Vec::new(),
@@ -645,13 +529,13 @@ mod tests {
 
     #[test]
     fn dispatches_mcp_using_injected_io() {
-        let sandbox = TestSandbox::new();
-        let env = test_env(sandbox.path());
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app();
         let mut mcp_stdout = Vec::new();
 
         let mcp_code = run_from_args_with_io(
             ["adfontes", "mcp"],
-            &env,
+            &app,
             Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"),
             &mut mcp_stdout,
             &mut Vec::new(),
@@ -667,58 +551,142 @@ mod tests {
     }
 
     #[test]
-    fn cancels_stalled_fetch_within_budget_when_one_shot_stop_trips() {
-        let sandbox = TestSandbox::new();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accepted_at = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
-        let server_accepted_at = Arc::clone(&accepted_at);
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let server = thread::spawn(move || {
-            if let Ok((_stream, _)) = listener.accept() {
-                *server_accepted_at.lock().unwrap() = Some(std::time::Instant::now());
-                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+    fn dispatches_mcp_slice_pdf_end_to_end() {
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app();
+        let pdf_path = sandbox
+            .write_test_pdf(
+                &sandbox.path().join("staged"),
+                "sample.pdf",
+                &[
+                    "Page 1 abstract with enough scholarly text to satisfy the readable text-layer threshold.",
+                    "Page 2 derivation with enough mathematical prose to satisfy the readable text-layer threshold.",
+                ],
+            )
+            .unwrap();
+        let init_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        });
+        let slice_call = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "slice_pdf",
+                "arguments": {
+                    "pdf_path": pdf_path.display().to_string(),
+                    "start_page": 2
+                }
             }
         });
+        let frames = formatdoc! {"
+            {init_frame}
+            {slice_call}
+        "};
+        let mut mcp_stdout = Vec::new();
 
-        let mut allowed_loopback_addrs = BTreeSet::new();
-        allowed_loopback_addrs.insert(addr);
-        let env = CliEnv {
-            transport_config: TransportConfig {
-                timeout: Duration::from_secs(2),
-                allowed_loopback_addrs,
-                ..TransportConfig::default()
-            },
-            resolver_config: ResolverConfig::default(),
-            staging_policy: StagingPolicy::for_sandbox(sandbox.path()),
-        };
-        let url = format!("http://{addr}/stalled.md");
-        let fired = std::sync::atomic::AtomicBool::new(false);
+        let exit_code = run_from_args_with_io(
+            ["adfontes", "mcp"],
+            &app,
+            Cursor::new(frames.as_bytes()),
+            &mut mcp_stdout,
+            &mut Vec::new(),
+            || false,
+        );
+        let replies: Vec<Value> = String::from_utf8(mcp_stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
+        let slice_text = replies[1]
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+
+        assert_eq!(exit_code, EXIT_OK);
+        assert_eq!(replies[1].pointer("/result/isError"), Some(&json!(false)));
+        assert!(slice_text.contains("SLICE_TEXT:"));
+        assert!(slice_text.contains("TEXT_LAYER: READABLE"));
+    }
+
+    #[test]
+    fn blocks_forbidden_mcp_fetch_dir_before_network_end_to_end() {
+        let sandbox = TestAppSandbox::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = sandbox.app_with_loopback(addr, Duration::from_secs(2));
+        let blocked_dir = sandbox.path().join("home/.ssh/blocked");
+        let init_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        });
+        let blocked_fetch = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": {
+                    "target": format!("http://{addr}/paper.md"),
+                    "output_dir": blocked_dir.display().to_string()
+                }
+            }
+        });
+        let frames = formatdoc! {"
+            {init_frame}
+            {blocked_fetch}
+        "};
+        let mut mcp_stdout = Vec::new();
+
+        let exit_code = run_from_args_with_io(
+            ["adfontes", "mcp"],
+            &app,
+            Cursor::new(frames.as_bytes()),
+            &mut mcp_stdout,
+            &mut Vec::new(),
+            || false,
+        );
+        let replies: Vec<Value> = String::from_utf8(mcp_stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
+        let blocked_text = replies[1]
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+
+        assert_eq!(exit_code, EXIT_OK);
+        assert_eq!(replies[1].pointer("/result/isError"), Some(&json!(true)));
+        assert!(blocked_text.contains("safety block:"));
+        assert!(matches!(
+            listener.accept(),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[test]
+    fn cancels_stalled_fetch_within_budget_when_one_shot_stop_trips() {
+        let mut harness = StalledLoopbackHarness::start();
+        let url = format!("http://{}/stalled.md", harness.addr);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
 
         let exit_code = run_from_args_with_io(
             ["adfontes", "fetch", &url],
-            &env,
+            &harness.app,
             Cursor::new(b""),
             &mut stdout,
             &mut stderr,
-            || {
-                let server_ready = accepted_at.lock().unwrap().is_some();
-                server_ready
-                    && !fired.load(Ordering::Relaxed)
-                    && fired
-                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
-            },
+            harness.one_shot_stop(),
         );
-        let cancel_elapsed = accepted_at
-            .lock()
-            .unwrap()
-            .expect("stalled test server must have accepted the client connection")
-            .elapsed();
-        let _ = release_tx.send(());
-        server.join().unwrap();
+        let cancel_elapsed = harness.finish();
 
         assert_eq!(exit_code, EXIT_OK);
         assert_eq!(stderr, b"");
@@ -726,6 +694,62 @@ mod tests {
         assert!(
             cancel_elapsed < Duration::from_millis(750),
             "cancellation took {cancel_elapsed:?}, expected < 750ms"
+        );
+    }
+
+    #[test]
+    fn cancels_stalled_mcp_fetch_within_budget_when_one_shot_stop_trips() {
+        let mut harness = StalledLoopbackHarness::start();
+        let init_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        });
+        let stalled_fetch = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": {
+                    "target": format!("http://{}/stalled.md", harness.addr)
+                }
+            }
+        });
+        let frames = formatdoc! {"
+            {init_frame}
+            {stalled_fetch}
+        "};
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let exit_code = run_from_args_with_io(
+            ["adfontes", "mcp"],
+            &harness.app,
+            Cursor::new(frames.as_bytes()),
+            &mut stdout,
+            &mut stderr,
+            harness.one_shot_stop(),
+        );
+        let cancel_elapsed = harness.finish();
+        let reply_ids: Vec<Option<Value>> = String::from_utf8(stdout)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line)
+                    .unwrap()
+                    .get("id")
+                    .cloned()
+            })
+            .collect();
+
+        assert_eq!(exit_code, EXIT_OK);
+        assert_eq!(stderr, b"");
+        assert_eq!(reply_ids, vec![Some(json!(1))]);
+        assert!(
+            cancel_elapsed < Duration::from_millis(750),
+            "MCP cancellation took {cancel_elapsed:?}, expected < 750ms"
         );
     }
 
@@ -780,13 +804,13 @@ mod tests {
         #[case] expected_flag: &str,
         #[case] forbidden_field: &str,
     ) {
-        let sandbox = TestSandbox::new();
-        let env = test_env(sandbox.path());
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app();
         let mut stderr = Vec::new();
 
         let exit_code = run_from_args_with_io(
             argv.iter().copied(),
-            &env,
+            &app,
             Cursor::new(b""),
             &mut Vec::new(),
             &mut stderr,
@@ -799,11 +823,133 @@ mod tests {
         assert!(!rendered.contains(forbidden_field));
     }
 
+    struct LoopbackServerGuard<T> {
+        addr: std::net::SocketAddr,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<thread::JoinHandle<T>>,
+    }
+
+    impl<T: Send + 'static> LoopbackServerGuard<T> {
+        fn spawn(
+            serve: impl FnOnce(TcpListener, Arc<std::sync::atomic::AtomicBool>) -> T + Send + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let server_shutdown = Arc::clone(&shutdown);
+            let handle = thread::spawn(move || serve(listener, server_shutdown));
+            Self {
+                addr,
+                shutdown,
+                handle: Some(handle),
+            }
+        }
+
+        fn wake_listener(&self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+        }
+
+        fn finish(mut self) -> T {
+            self.wake_listener();
+            self.handle.take().unwrap().join().unwrap()
+        }
+    }
+
+    impl<T> Drop for LoopbackServerGuard<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                self.shutdown.store(true, Ordering::SeqCst);
+                let _ = std::net::TcpStream::connect(self.addr);
+                let _ = handle.join();
+            }
+        }
+    }
+
+    struct StalledLoopbackHarness {
+        _sandbox: TestAppSandbox,
+        app: App,
+        addr: std::net::SocketAddr,
+        accepted_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+        release_tx: Option<std::sync::mpsc::Sender<()>>,
+        server: Option<LoopbackServerGuard<()>>,
+    }
+
+    impl StalledLoopbackHarness {
+        fn start() -> Self {
+            let sandbox = TestAppSandbox::new();
+            let accepted_at = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+            let server_accepted_at = Arc::clone(&accepted_at);
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let server = LoopbackServerGuard::spawn(move |listener, shutdown| {
+                if let Some(_stream) = accept_unless_shutdown(&listener, &shutdown) {
+                    *server_accepted_at.lock().unwrap() = Some(std::time::Instant::now());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                }
+            });
+            let addr = server.addr;
+            let app = sandbox.app_with_loopback(addr, Duration::from_secs(2));
+            Self {
+                _sandbox: sandbox,
+                app,
+                addr,
+                accepted_at,
+                release_tx: Some(release_tx),
+                server: Some(server),
+            }
+        }
+
+        fn one_shot_stop(&self) -> impl FnMut() -> bool + '_ {
+            let mut fired = false;
+            move || {
+                let server_ready = self.accepted_at.lock().unwrap().is_some();
+                if server_ready && !fired {
+                    fired = true;
+                    return true;
+                }
+                false
+            }
+        }
+
+        fn finish(&mut self) -> Duration {
+            let elapsed = self
+                .accepted_at
+                .lock()
+                .unwrap()
+                .expect("stalled test server must have accepted the client connection")
+                .elapsed();
+            if let Some(release_tx) = self.release_tx.take() {
+                let _ = release_tx.send(());
+            }
+            if let Some(server) = self.server.take() {
+                server.finish();
+            }
+            elapsed
+        }
+    }
+
+    impl Drop for StalledLoopbackHarness {
+        fn drop(&mut self) {
+            if let Some(release_tx) = self.release_tx.take() {
+                let _ = release_tx.send(());
+            }
+        }
+    }
+
+    fn accept_unless_shutdown(
+        listener: &TcpListener,
+        shutdown: &std::sync::atomic::AtomicBool,
+    ) -> Option<std::net::TcpStream> {
+        let (stream, _) = listener.accept().ok()?;
+        (!shutdown.load(Ordering::SeqCst)).then_some(stream)
+    }
+
     fn serve_single_keepalive_markdown_response(
         listener: &TcpListener,
+        shutdown: &std::sync::atomic::AtomicBool,
         body: &str,
-    ) -> io::BufReader<std::net::TcpStream> {
-        let (stream, _) = listener.accept().unwrap();
+    ) -> Option<io::BufReader<std::net::TcpStream>> {
+        let stream = accept_unless_shutdown(listener, shutdown)?;
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -828,31 +974,35 @@ mod tests {
         let stream = reader.get_mut();
         stream.write_all(response.as_bytes()).unwrap();
         stream.flush().unwrap();
-        reader
+        Some(reader)
     }
 
     fn serve_two_sequential_keepalive_responses(
         listener: &TcpListener,
+        shutdown: &std::sync::atomic::AtomicBool,
         first_body: &str,
         second_body: &str,
     ) -> bool {
-        let mut first_reader = serve_single_keepalive_markdown_response(listener, first_body);
+        let Some(mut first_reader) =
+            serve_single_keepalive_markdown_response(listener, shutdown, first_body)
+        else {
+            return false;
+        };
         // A retained `HttpClient` either leaves this keep-alive socket open or reuses it for
         // the second request, so reading past the first request does not observe immediate EOF.
         let mut probe = [0u8; 1];
         let first_closed_cleanly = matches!(first_reader.read(&mut probe), Ok(0));
         drop(first_reader);
         if first_closed_cleanly {
-            let _second_reader = serve_single_keepalive_markdown_response(listener, second_body);
+            let _second_reader =
+                serve_single_keepalive_markdown_response(listener, shutdown, second_body);
         }
         first_closed_cleanly
     }
 
     #[test]
     fn mcp_fetch_closes_http_pool_between_sequential_calls() {
-        let sandbox = TestSandbox::new();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let sandbox = TestAppSandbox::new();
         let first_body = indoc! {"
             # First MCP Paper
 
@@ -863,21 +1013,12 @@ mod tests {
 
             Substantial verbatim prose for the second sequential MCP fetch call after closing the first pool.
         "};
-        let server = thread::spawn(move || {
-            serve_two_sequential_keepalive_responses(&listener, first_body, second_body)
+        let server = LoopbackServerGuard::spawn(move |listener, shutdown| {
+            serve_two_sequential_keepalive_responses(&listener, &shutdown, first_body, second_body)
         });
+        let addr = server.addr;
 
-        let mut allowed_loopback_addrs = BTreeSet::new();
-        allowed_loopback_addrs.insert(addr);
-        let env = CliEnv {
-            transport_config: TransportConfig {
-                timeout: Duration::from_secs(2),
-                allowed_loopback_addrs,
-                ..TransportConfig::default()
-            },
-            resolver_config: ResolverConfig::default(),
-            staging_policy: StagingPolicy::for_sandbox(sandbox.path()),
-        };
+        let app = sandbox.app_with_loopback(addr, Duration::from_secs(2));
         let output_dir = sandbox.path().join("mcp_fetched");
         let first_url = format!("http://{addr}/first.md");
         let second_url = format!("http://{addr}/second.md");
@@ -920,13 +1061,13 @@ mod tests {
 
         let exit_code = run_from_args_with_io(
             ["adfontes", "mcp"],
-            &env,
+            &app,
             Cursor::new(frames.as_bytes()),
             &mut mcp_stdout,
             &mut Vec::new(),
             || false,
         );
-        let first_closed_cleanly = server.join().unwrap();
+        let first_closed_cleanly = server.finish();
         let replies: Vec<Value> = String::from_utf8(mcp_stdout)
             .unwrap()
             .lines()

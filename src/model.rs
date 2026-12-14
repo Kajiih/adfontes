@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -1381,6 +1382,40 @@ pub struct ExtractedDocument {
     pub payload: ExtractedPayload,
     /// Total upstream payload bytes fetched for the winning representation.
     pub raw_bytes_fetched: usize,
+}
+
+/// Outcome of an interruptible operation that may stop cleanly on a host signal (such as `SIGINT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum RunOutcome<T> {
+    /// Operation ran to completion and produced a value.
+    Completed(T),
+    /// Host stop signal tripped; callers should exit cleanly without emitting an error.
+    Interrupted,
+}
+
+/// Validated inputs for retrieving and staging a single primary source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchRequest {
+    /// Parsed scholarly identifier or HTTP(S) URL.
+    pub target: ParsedTarget,
+    /// Optional caller-requested staging directory (confined against staging policy).
+    pub output_dir: Option<PathBuf>,
+    /// Whether to write companion `<slug>.pages.md` for binary PDFs.
+    pub include_pdf_index: bool,
+    /// Per-request PDF download ceiling (`1..=256 MiB`).
+    pub pdf_limit: PdfByteLimit,
+}
+
+/// Validated inputs for slicing a page span from a local confined staged PDF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlicePdfRequest {
+    /// Path to the confined staged PDF file.
+    pub pdf_path: PathBuf,
+    /// Validated 1-indexed inclusive page span (`1..=8` pages).
+    pub pages: PageSpan,
+    /// Optional confined output directory (defaults to `pdf_path`'s parent directory).
+    pub output_dir: Option<PathBuf>,
 }
 
 /// Reclassifies a known scholarly landing/PDF URL into its canonical [`ScholarlyId`].

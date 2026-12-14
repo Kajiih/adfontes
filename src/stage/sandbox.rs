@@ -40,7 +40,7 @@ const DIR_OPEN_FLAGS: OFlags = OFlags::from_bits_retain(
 const FORBIDDEN_PATH_SEGMENTS: &[&str] = &[".git", ".jj", ".hg", ".ssh", ".gnupg", ".aws", ".kube"];
 const FORBIDDEN_HOME_ROOTS: &[&[&str]] = &[&[".agents"], &[".config"], &[".local"]];
 
-/// Boundary-parsed filesystem confinement and PDF slicing policy.
+/// Boundary-parsed filesystem confinement policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagingPolicy {
     /// Process temp directory (`std::env::temp_dir()`).
@@ -56,8 +56,6 @@ pub struct StagingPolicy {
     /// Additional operator-configured absolute forbidden path prefixes
     /// (`ADFONTES_FORBIDDEN_PATH_PREFIXES`).
     pub forbidden_path_prefixes: Vec<PathBuf>,
-    /// Disables local PDF slicing when `ADFONTES_DISABLE_PDF_SLICE` is truthy.
-    pub disable_pdf_slice: bool,
     /// Effective Unix UID verified against existing staging directories.
     pub effective_uid: u32,
 }
@@ -75,8 +73,6 @@ impl StagingPolicy {
         let extra_allowed_roots = split_path_list(std::env::var_os("ADFONTES_EXTRA_ALLOWED_ROOTS"));
         let forbidden_path_prefixes =
             split_path_list(std::env::var_os("ADFONTES_FORBIDDEN_PATH_PREFIXES"));
-        let disable_pdf_slice =
-            std::env::var("ADFONTES_DISABLE_PDF_SLICE").is_ok_and(|val| is_truthy_env(&val));
 
         Self {
             temp_dir: std::env::temp_dir(),
@@ -85,7 +81,6 @@ impl StagingPolicy {
             configured_staging_dir,
             extra_allowed_roots,
             forbidden_path_prefixes,
-            disable_pdf_slice,
             effective_uid: rustix::process::geteuid().as_raw(),
         }
     }
@@ -1391,14 +1386,7 @@ fn split_path_list(raw: Option<OsString>) -> Vec<PathBuf> {
     })
 }
 
-fn is_truthy_env(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
-/// Temporary staging directory wrapper for isolated unit and CLI tests.
+/// Temporary staging directory wrapper for isolated unit and application tests.
 #[cfg(test)]
 pub struct TestSandbox {
     _dir: tempfile::TempDir,
@@ -1433,6 +1421,23 @@ impl TestSandbox {
     pub fn policy(&self) -> StagingPolicy {
         StagingPolicy::for_sandbox(self.path())
     }
+
+    /// Writes a synthetic single-font PDF with `page_texts` inside `dir` under sandbox confinement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdfontesError`] if `dir` fails confinement or file creation fails.
+    pub fn write_test_pdf(
+        &self,
+        dir: &Path,
+        file_name: &str,
+        page_texts: &[&str],
+    ) -> Result<PathBuf, AdfontesError> {
+        let policy = self.policy();
+        let staging_dir = resolve_confined_staging_dir(Some(dir), &policy)?;
+        let bytes = crate::pdf::build_test_pdf(page_texts);
+        staging_dir.write_file_atomic(file_name, &bytes)
+    }
 }
 
 #[cfg(test)]
@@ -1444,7 +1449,7 @@ impl Default for TestSandbox {
 
 #[cfg(test)]
 impl StagingPolicy {
-    pub(crate) fn for_sandbox(root: &Path) -> Self {
+    fn for_sandbox(root: &Path) -> Self {
         Self {
             temp_dir: root.to_path_buf(),
             system_tmp_dir: PathBuf::from("/tmp"),
@@ -1452,20 +1457,8 @@ impl StagingPolicy {
             configured_staging_dir: None,
             extra_allowed_roots: Vec::new(),
             forbidden_path_prefixes: Vec::new(),
-            disable_pdf_slice: false,
             effective_uid: rustix::process::geteuid().as_raw(),
         }
-    }
-
-    pub(crate) fn write_test_pdf(
-        &self,
-        dir: &Path,
-        file_name: &str,
-        page_texts: &[&str],
-    ) -> Result<PathBuf, AdfontesError> {
-        let staging_dir = resolve_confined_staging_dir(Some(dir), self)?;
-        let bytes = crate::pdf::build_test_pdf(page_texts);
-        staging_dir.write_file_atomic(file_name, &bytes)
     }
 }
 
@@ -1504,7 +1497,6 @@ mod tests {
             configured_staging_dir: None,
             extra_allowed_roots: Vec::new(),
             forbidden_path_prefixes: Vec::new(),
-            disable_pdf_slice: false,
             effective_uid: rustix::process::geteuid().as_raw(),
         }
     }
