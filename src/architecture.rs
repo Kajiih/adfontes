@@ -161,9 +161,13 @@ define_architecture! {
     }),
     /// Keyless scholarly retrieval waterfalls and format dispatch (`resolve`).
     Resolve      => [Extract, Transport, Model] (owns_external: ["tokio"]) (modules: {
-        providers => [],
-        content   => [],
-        session   => [providers],
+        providers    => [],
+        content      => [],
+        config       => [],
+        session      => [providers],
+        http         => [providers, session],
+        repositories => [config, content, http, providers, session],
+        oa_pool      => [content, http, session],
     }),
     /// Confined filesystem staging, TOC/page indexing, PDF slicing, and compact manifests (`stage`).
     Stage        => [Extract, Pdf, Model] (owns_external: ["sha2", "rustix"]) (modules: {
