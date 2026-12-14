@@ -115,7 +115,11 @@ define_architecture! {
     /// Bounded pure-Rust gzip/deflate decompression and `tar` unpacking (`archive`).
     Archive      => [Model] (owns_external: ["flate2", "tar"]),
     /// SSRF-pinned async HTTP(S) client and charset decoder (`transport`).
-    Transport    => [Archive, Model] (owns_external: ["reqwest", "ipnet", "mime", "encoding_rs", "tokio"]),
+    Transport    => [Archive, Model] (owns_external: ["reqwest", "ipnet", "mime", "encoding_rs", "tokio"]) (modules: {
+        body  => [],
+        proxy => [],
+        ssrf  => [],
+    }),
     /// Pure-Rust PDF page indexing and lossless vector page slicing (`pdf`).
     Pdf          => [Model] (owns_external: ["lopdf"]) (modules: {
         object => [],
