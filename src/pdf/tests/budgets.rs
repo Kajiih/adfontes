@@ -9,11 +9,8 @@ use super::builder::{
     save_pdf_bytes,
 };
 use crate::model::{ExtractedPdfPage, IndexedPdfPage, PageSpan};
-use crate::pdf::text::{MAX_PDF_PAGE_DECOMPRESSED_BYTES, PdfExtractionBudget};
-use crate::pdf::{
-    MAX_INDEXED_PDF_PAGES, MAX_PDF_DOCUMENT_TEXT_BYTES, index_pdf_bytes,
-    index_pdf_bytes_with_budget, index_pdf_bytes_with_budgets, slice_pdf_bytes,
-};
+use crate::pdf::text::MAX_PDF_PAGE_DECOMPRESSED_BYTES;
+use crate::pdf::{IndexLimits, index_pdf_bytes, index_pdf_bytes_with_limits, slice_pdf_bytes};
 
 #[test]
 fn document_text_budget_marks_overflow_and_trailing_pages_unindexed_without_partial_truncation() {
@@ -24,8 +21,23 @@ fn document_text_budget_marks_overflow_and_trailing_pages_unindexed_without_part
         "Beta page exceeds remaining budget cleanly",
         "End",
     ]);
-    let indexed = index_pdf_bytes_with_budget(&pdf_bytes, MAX_INDEXED_PDF_PAGES, 25).unwrap();
-    let page_capped = index_pdf_bytes_with_budget(&pdf_bytes, 1, 1024).unwrap();
+    let indexed = index_pdf_bytes_with_limits(
+        &pdf_bytes,
+        IndexLimits {
+            document_text_bytes: 25,
+            ..IndexLimits::DEFAULT
+        },
+    )
+    .unwrap();
+    let page_capped = index_pdf_bytes_with_limits(
+        &pdf_bytes,
+        IndexLimits {
+            indexed_pages: 1,
+            document_text_bytes: 1024,
+            ..IndexLimits::DEFAULT
+        },
+    )
+    .unwrap();
 
     assert_eq!(extracted_pages(&indexed).len(), 1);
     assert!(matches!(indexed.pages[1], IndexedPdfPage::Unindexed(_)));
@@ -41,11 +53,12 @@ fn cuts_off_cumulative_indexing_decompression_gracefully_without_aborting() {
         "Page 3 body text for indexing",
     ]);
     // Budget enough for ~1 page content stream (~75 B) so page 1 indexes and pages 2..3 cut off.
-    let indexed = index_pdf_bytes_with_budgets(
+    let indexed = index_pdf_bytes_with_limits(
         &pdf_bytes,
-        MAX_INDEXED_PDF_PAGES,
-        MAX_PDF_DOCUMENT_TEXT_BYTES,
-        PdfExtractionBudget::with_total_limit(110),
+        IndexLimits {
+            total_decompressed_bytes: 110,
+            ..IndexLimits::DEFAULT
+        },
     )
     .unwrap();
 
@@ -117,19 +130,21 @@ fn deducts_partial_too_dense_bytes_without_charging_skipped_raw_streams() {
     let raw_bytes = build_huge_raw_stream_followed_by_clean_pdf();
 
     // 8 MiB budget: page 1 charges 5 MiB; page 2 needs 5 MiB > 3 MiB remaining -> exhausted.
-    let tight = index_pdf_bytes_with_budgets(
+    let tight = index_pdf_bytes_with_limits(
         &split_bytes,
-        MAX_INDEXED_PDF_PAGES,
-        MAX_PDF_DOCUMENT_TEXT_BYTES,
-        PdfExtractionBudget::with_total_limit(MAX_PDF_PAGE_DECOMPRESSED_BYTES),
+        IndexLimits {
+            total_decompressed_bytes: MAX_PDF_PAGE_DECOMPRESSED_BYTES,
+            ..IndexLimits::DEFAULT
+        },
     )
     .unwrap();
     // Tight 1 MiB budget on a single > 8 MiB uncompressed stream: skipped in O(1), zero charge!
-    let skipped_raw = index_pdf_bytes_with_budgets(
+    let skipped_raw = index_pdf_bytes_with_limits(
         &raw_bytes,
-        MAX_INDEXED_PDF_PAGES,
-        MAX_PDF_DOCUMENT_TEXT_BYTES,
-        PdfExtractionBudget::with_total_limit(1024 * 1024),
+        IndexLimits {
+            total_decompressed_bytes: 1024 * 1024,
+            ..IndexLimits::DEFAULT
+        },
     )
     .unwrap();
 
@@ -143,11 +158,12 @@ fn deducts_partial_too_dense_bytes_without_charging_skipped_raw_streams() {
 #[test]
 fn deducts_compressed_too_dense_streams_from_document_budget() {
     let dense_pdf = build_compressed_too_dense_pages_pdf();
-    let tight_dense = index_pdf_bytes_with_budgets(
+    let tight_dense = index_pdf_bytes_with_limits(
         &dense_pdf,
-        MAX_INDEXED_PDF_PAGES,
-        MAX_PDF_DOCUMENT_TEXT_BYTES,
-        PdfExtractionBudget::with_total_limit(MAX_PDF_PAGE_DECOMPRESSED_BYTES + 8192),
+        IndexLimits {
+            total_decompressed_bytes: MAX_PDF_PAGE_DECOMPRESSED_BYTES + 8192,
+            ..IndexLimits::DEFAULT
+        },
     )
     .unwrap();
 

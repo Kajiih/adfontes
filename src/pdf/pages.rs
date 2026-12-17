@@ -4,8 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
-use super::object::{MAX_PARENT_TREE_DEPTH, resolve_array};
-use crate::model::AdfontesError;
+use super::object::{DocumentLimitViolation, MAX_PARENT_TREE_DEPTH, resolve_array};
 
 pub(super) const KEY_PAGES: &[u8] = b"Pages";
 
@@ -18,7 +17,7 @@ const STRIPPED_PAGE_KEYS: &[&[u8]] = &[b"Annots", b"StructParents", b"B", b"AA"]
 
 pub(super) fn collect_document_pages(
     doc: &Document,
-) -> Result<BTreeMap<u32, ObjectId>, AdfontesError> {
+) -> Result<BTreeMap<u32, ObjectId>, DocumentLimitViolation> {
     let Ok(catalog) = doc.catalog() else {
         return Ok(BTreeMap::new());
     };
@@ -43,7 +42,9 @@ pub(super) fn collect_document_pages(
     while let Some(step) = stack.pop() {
         visited_steps = visited_steps.saturating_add(1);
         if visited_steps > MAX_PAGE_TREE_NODES {
-            return Err(page_tree_limit_error());
+            return Err(DocumentLimitViolation::PageTreeTooLarge {
+                limit: MAX_PAGE_TREE_NODES,
+            });
         }
         if !visited_nodes.insert(step.object_id) {
             continue;
@@ -60,7 +61,9 @@ pub(super) fn collect_document_pages(
                 let kids = resolve_array(doc, kids_obj);
                 let pending = visited_steps.saturating_add(stack.len());
                 if kids.len() > MAX_PAGE_TREE_NODES.saturating_sub(pending) {
-                    return Err(page_tree_limit_error());
+                    return Err(DocumentLimitViolation::PageTreeTooLarge {
+                        limit: MAX_PAGE_TREE_NODES,
+                    });
                 }
                 for kid in kids.iter().rev() {
                     if let Ok(kid_id) = kid.as_reference() {
@@ -74,10 +77,8 @@ pub(super) fn collect_document_pages(
             Ok(node) if node.get_type().is_ok_and(|kind| kind != KEY_PAGE) => {}
             Ok(_) | Err(_) => {
                 if pages.len() >= MAX_PDF_PAGES {
-                    return Err(AdfontesError::SafetyBlock {
-                        reason: format!(
-                            "PDF page count exceeded {MAX_PDF_PAGES}-page safety ceiling"
-                        ),
+                    return Err(DocumentLimitViolation::TooManyPages {
+                        limit: MAX_PDF_PAGES,
                     });
                 }
                 let page_number = u32::try_from(pages.len().saturating_add(1)).unwrap_or(u32::MAX);
@@ -131,14 +132,6 @@ struct PageTreeStep {
 fn is_pages_tree_node(node: &Dictionary) -> bool {
     node.get_type().ok() == Some(KEY_PAGES)
         || (node.get_type().ok() != Some(KEY_PAGE) && node.has(KEY_KIDS))
-}
-
-fn page_tree_limit_error() -> AdfontesError {
-    AdfontesError::SafetyBlock {
-        reason: format!(
-            "PDF page tree traversal exceeded {MAX_PAGE_TREE_NODES}-node safety ceiling"
-        ),
-    }
 }
 
 fn lookup_or_hoist_inherited_key(

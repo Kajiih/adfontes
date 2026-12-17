@@ -2,7 +2,7 @@
 
 use lopdf::{DecompressError, Document, Error as LopdfError, LoadOptions};
 
-use super::object::PDF_FORMAT_LABEL;
+use super::object::{DocumentLimitViolation, PDF_FORMAT_LABEL, PdfError};
 use crate::model::{AdfontesError, has_pdf_magic};
 
 const ENCRYPT_NAME: &[u8] = b"Encrypt";
@@ -10,12 +10,12 @@ const MAX_PDF_LOAD_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 /// Loads and validates a decrypted `lopdf::Document` from untrusted raw PDF bytes under `lopdf`'s
 /// per-stream decompression ceiling (`filter: None` preserves `lopdf`'s built-in xref recovery).
-pub(super) fn load_decrypted_pdf(bytes: &[u8]) -> Result<Document, AdfontesError> {
+pub(super) fn load_decrypted_pdf(bytes: &[u8]) -> Result<Document, PdfError> {
     if !has_pdf_magic(bytes) {
-        return Err(AdfontesError::Extraction {
+        return Err(PdfError::Other(AdfontesError::Extraction {
             format: PDF_FORMAT_LABEL,
             detail: "input bytes do not begin with `%PDF-` signature".to_owned(),
-        });
+        }));
     }
 
     let options = LoadOptions {
@@ -25,26 +25,25 @@ pub(super) fn load_decrypted_pdf(bytes: &[u8]) -> Result<Document, AdfontesError
     let doc =
         Document::load_mem_with_options(bytes, options).map_err(|pdf_error| match pdf_error {
             LopdfError::Decompress(DecompressError::MemoryLimitExceeded { limit }) => {
-                AdfontesError::SafetyBlock {
-                    reason: format!("PDF stream decompression exceeded {limit}-byte ceiling"),
-                }
+                DocumentLimitViolation::LoadStreamTooLarge { limit }.into()
             }
             LopdfError::Decompress(DecompressError::TooManyFilters { .. }) => {
-                AdfontesError::SafetyBlock {
-                    reason: format!("PDF stream filter chain violated load ceiling: {pdf_error}"),
+                DocumentLimitViolation::LoadTooManyFilters {
+                    detail: pdf_error.to_string(),
                 }
+                .into()
             }
-            other => AdfontesError::Extraction {
+            other => PdfError::Other(AdfontesError::Extraction {
                 format: PDF_FORMAT_LABEL,
                 detail: format!("failed to parse PDF: {other}"),
-            },
+            }),
         })?;
 
     if (doc.is_encrypted() || doc.trailer.has(ENCRYPT_NAME)) && doc.encryption_state.is_none() {
-        return Err(AdfontesError::Extraction {
+        return Err(PdfError::Other(AdfontesError::Extraction {
             format: PDF_FORMAT_LABEL,
             detail: "PDF is password-encrypted and cannot be opened".to_owned(),
-        });
+        }));
     }
     Ok(doc)
 }
@@ -99,7 +98,9 @@ mod tests {
 
         assert!(matches!(
             load_decrypted_pdf(&raw).unwrap_err(),
-            AdfontesError::SafetyBlock { .. }
+            PdfError::DocumentLimit(DocumentLimitViolation::LoadStreamTooLarge {
+                limit: MAX_PDF_LOAD_STREAM_BYTES
+            })
         ));
     }
 

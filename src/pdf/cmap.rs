@@ -8,10 +8,9 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
-use crate::model::AdfontesError;
+pub(super) const MAX_CMAP_TARGET_UTF16_UNITS: usize = 256;
 
 const MAX_CMAP_CODESPACE_RANGES: usize = 256;
-const MAX_CMAP_TARGET_UTF16_UNITS: usize = 256;
 const MAX_CMAP_CODE_BYTES: u8 = 4;
 const MAX_CMAP_CODE_HEX_DIGITS: usize = 8;
 const HEX_DIGITS_PER_OCTET: usize = 2;
@@ -21,6 +20,10 @@ const HEX_ALPHA_OFFSET: u8 = 10;
 const KEY_END_CODESPACE_RANGE: &[u8] = b"endcodespacerange";
 const KEY_END_BFCHAR: &[u8] = b"endbfchar";
 const KEY_END_BFRANGE: &[u8] = b"endbfrange";
+
+/// Error returned when a `bfchar` or `bfrange` target string exceeds [`MAX_CMAP_TARGET_UTF16_UNITS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CmapTargetTooLong;
 
 /// Bounded forward-only `/ToUnicode` mapping table.
 #[derive(Debug)]
@@ -34,8 +37,8 @@ impl ForwardToUnicodeCMap {
     /// `bfrange` definitions or building a reverse map.
     ///
     /// Returns `Ok(None)` when the stream defines no `bfchar` or `bfrange` mappings, or
-    /// `Err(AdfontesError::SafetyBlock)` if a target string exceeds [`MAX_CMAP_TARGET_UTF16_UNITS`].
-    pub(super) fn parse(data: &[u8], page_number: u32) -> Result<Option<Self>, AdfontesError> {
+    /// `Err(CmapTargetTooLong)` if a target string exceeds [`MAX_CMAP_TARGET_UTF16_UNITS`].
+    pub(super) fn parse(data: &[u8]) -> Result<Option<Self>, CmapTargetTooLong> {
         let mut lexer = CmapLexer::new(data);
         let mut codespace_ranges = Vec::new();
         let mut mappings: [BTreeMap<u32, RangeEntry>; MAX_CMAP_CODE_BYTES as usize] =
@@ -51,10 +54,10 @@ impl ForwardToUnicodeCMap {
                     parse_codespace_section(&mut lexer, &mut codespace_ranges);
                 }
                 b"beginbfchar" => {
-                    has_mappings |= parse_bfchar_section(&mut lexer, &mut mappings, page_number)?;
+                    has_mappings |= parse_bfchar_section(&mut lexer, &mut mappings)?;
                 }
                 b"beginbfrange" => {
-                    has_mappings |= parse_bfrange_section(&mut lexer, &mut mappings, page_number)?;
+                    has_mappings |= parse_bfrange_section(&mut lexer, &mut mappings)?;
                 }
                 _ => {}
             }
@@ -316,8 +319,7 @@ fn parse_codespace_section(lexer: &mut CmapLexer<'_>, out: &mut Vec<CodespaceRan
 fn parse_bfchar_section(
     lexer: &mut CmapLexer<'_>,
     mappings: &mut [BTreeMap<u32, RangeEntry>; MAX_CMAP_CODE_BYTES as usize],
-    page_number: u32,
-) -> Result<bool, AdfontesError> {
+) -> Result<bool, CmapTargetTooLong> {
     let mut inserted = false;
     while let Some(token) = lexer.next_token() {
         match token {
@@ -325,7 +327,7 @@ fn parse_bfchar_section(
             RawToken::Hex(src_hex) => match lexer.next_token() {
                 None | Some(RawToken::Word(KEY_END_BFCHAR)) => break,
                 Some(RawToken::Hex(dst_hex)) => {
-                    let units = parse_cmap_target(dst_hex, page_number)?;
+                    let units = parse_cmap_target(dst_hex)?;
                     if !units.is_empty()
                         && let Some(src) = parse_cmap_code(src_hex)
                     {
@@ -349,8 +351,7 @@ fn parse_bfchar_section(
 fn parse_bfrange_section(
     lexer: &mut CmapLexer<'_>,
     mappings: &mut [BTreeMap<u32, RangeEntry>; MAX_CMAP_CODE_BYTES as usize],
-    page_number: u32,
-) -> Result<bool, AdfontesError> {
+) -> Result<bool, CmapTargetTooLong> {
     let mut inserted = false;
     while let Some(token) = lexer.next_token() {
         match token {
@@ -367,7 +368,7 @@ fn parse_bfrange_section(
                 match lexer.next_token() {
                     None | Some(RawToken::Word(KEY_END_BFRANGE)) => break,
                     Some(RawToken::Hex(dst_hex)) => {
-                        let units = parse_cmap_target(dst_hex, page_number)?;
+                        let units = parse_cmap_target(dst_hex)?;
                         if !units.is_empty()
                             && let Some((start, end)) = bounds
                         {
@@ -381,7 +382,7 @@ fn parse_bfrange_section(
                         }
                     }
                     Some(RawToken::ArrayOpen) => {
-                        if let Some(target) = parse_bfrange_array(lexer, page_number)?
+                        if let Some(target) = parse_bfrange_array(lexer)?
                             && let Some((start, end)) = bounds
                         {
                             inserted |= insert_cmap_mapping(
@@ -402,10 +403,7 @@ fn parse_bfrange_section(
     Ok(inserted)
 }
 
-fn parse_bfrange_array(
-    lexer: &mut CmapLexer<'_>,
-    page_number: u32,
-) -> Result<Option<BfTarget>, AdfontesError> {
+fn parse_bfrange_array(lexer: &mut CmapLexer<'_>) -> Result<Option<BfTarget>, CmapTargetTooLong> {
     let mut targets = Vec::new();
     let mut valid = true;
     while let Some(token) = lexer.next_token() {
@@ -424,7 +422,7 @@ fn parse_bfrange_array(
                 return Ok(Some(target));
             }
             RawToken::Hex(hex) => {
-                let units = parse_cmap_target(hex, page_number)?;
+                let units = parse_cmap_target(hex)?;
                 if units.is_empty() {
                     valid = false;
                 } else if valid {
@@ -464,7 +462,7 @@ fn parse_cmap_code(hex: &[u8]) -> Option<CmapCode> {
     Some(CmapCode { value, len })
 }
 
-fn parse_cmap_target(hex: &[u8], page_number: u32) -> Result<Vec<u16>, AdfontesError> {
+fn parse_cmap_target(hex: &[u8]) -> Result<Vec<u16>, CmapTargetTooLong> {
     let mut units = Vec::new();
     let mut current_unit: u16 = 0;
     let mut unit_nibbles: usize = 0;
@@ -475,11 +473,7 @@ fn parse_cmap_target(hex: &[u8], page_number: u32) -> Result<Vec<u16>, AdfontesE
             unit_nibbles += 1;
             if unit_nibbles == HEX_DIGITS_PER_UTF16_UNIT {
                 if units.len() >= MAX_CMAP_TARGET_UTF16_UNITS {
-                    return Err(AdfontesError::SafetyBlock {
-                        reason: format!(
-                            "PDF page {page_number} font ToUnicode CMap target exceeded {MAX_CMAP_TARGET_UTF16_UNITS}-unit ceiling"
-                        ),
-                    });
+                    return Err(CmapTargetTooLong);
                 }
                 units.push(current_unit);
                 current_unit = 0;
@@ -668,9 +662,7 @@ mod tests {
                 "endbfrange",
             ],
         );
-        let cmap = ForwardToUnicodeCMap::parse(&cmap_bytes, 1)
-            .unwrap()
-            .unwrap();
+        let cmap = ForwardToUnicodeCMap::parse(&cmap_bytes).unwrap().unwrap();
         let mut out = String::new();
         let mut consumed = 0usize;
         cmap.decode_glyphs(&[0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 25], |_, len, text| {
@@ -697,9 +689,7 @@ mod tests {
                 "endbfchar",
             ],
         );
-        let cmap = ForwardToUnicodeCMap::parse(&cmap_bytes, 1)
-            .unwrap()
-            .unwrap();
+        let cmap = ForwardToUnicodeCMap::parse(&cmap_bytes).unwrap().unwrap();
 
         assert_eq!(
             decode_all(&cmap, &[0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x17]),
@@ -724,9 +714,7 @@ mod tests {
                 "endbfrange",
             ],
         );
-        let cmap = ForwardToUnicodeCMap::parse(&cmap_bytes, 1)
-            .unwrap()
-            .unwrap();
+        let cmap = ForwardToUnicodeCMap::parse(&cmap_bytes).unwrap().unwrap();
 
         assert_eq!(
             decode_all(&cmap, &[0x01, 0x02, 0x03, 0x10, 0x11, 0x20, 0x21]),
@@ -753,14 +741,14 @@ mod tests {
         let target_line = format!("<41> <{huge_target}>");
         let target_bomb = build_cmap("<00> <FF>", &["1 beginbfchar", &target_line, "endbfchar"]);
 
-        let capped = ForwardToUnicodeCMap::parse(many_codespace.as_bytes(), 1)
+        let capped = ForwardToUnicodeCMap::parse(many_codespace.as_bytes())
             .unwrap()
             .unwrap();
-        let target_error = ForwardToUnicodeCMap::parse(&target_bomb, 1).unwrap_err();
+        let target_error = ForwardToUnicodeCMap::parse(&target_bomb).unwrap_err();
 
         assert_eq!(capped.codespace_ranges.len(), MAX_CMAP_CODESPACE_RANGES);
         assert_eq!(decode_all(&capped, &[0x41]), "A");
-        assert!(matches!(target_error, AdfontesError::SafetyBlock { .. }));
+        assert_eq!(target_error, CmapTargetTooLong);
     }
 
     #[test]
@@ -768,9 +756,7 @@ mod tests {
         let fanout = "0041".repeat(16);
         let entry = format!("<41> <{fanout}>");
         let cmap_bytes = build_cmap("<00> <FF>", &["1 beginbfchar", &entry, "endbfchar"]);
-        let cmap = ForwardToUnicodeCMap::parse(&cmap_bytes, 1)
-            .unwrap()
-            .unwrap();
+        let cmap = ForwardToUnicodeCMap::parse(&cmap_bytes).unwrap().unwrap();
         let mut out = String::new();
         let mut consumed = 0usize;
         let mut truncated = false;

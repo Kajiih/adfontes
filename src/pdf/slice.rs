@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use lopdf::{Dictionary, Object};
 
 use super::load::load_decrypted_pdf;
-use super::object::PDF_FORMAT_LABEL;
+use super::object::{PDF_FORMAT_LABEL, PdfError};
 use super::pages::{
     KEY_PAGES, collect_document_pages, materialize_inherited_page_attributes,
     strip_cross_page_page_keys,
@@ -66,10 +66,17 @@ pub struct SlicedPdf {
 /// limits (enforcing the same fail-closed security boundary as [`super::index_pdf_bytes`]), or
 /// [`AdfontesError::Extraction`] if the PDF is malformed or user-password-encrypted.
 pub fn slice_pdf_bytes(raw_bytes: &[u8], span: PageSpan) -> Result<SlicedPdf, AdfontesError> {
+    slice_pdf_bytes_checked(raw_bytes, span).map_err(AdfontesError::from)
+}
+
+pub(super) fn slice_pdf_bytes_checked(
+    raw_bytes: &[u8],
+    span: PageSpan,
+) -> Result<SlicedPdf, PdfError> {
     let mut doc = load_decrypted_pdf(raw_bytes)?;
     let page_ids = collect_document_pages(&doc)?;
     let total_pages = u32::try_from(page_ids.len()).unwrap_or(u32::MAX);
-    let effective_span = span.clamp_to_total(total_pages)?;
+    let effective_span = span.clamp_to_total(total_pages).map_err(PdfError::Other)?;
 
     let mut extraction_budget = PdfExtractionBudget::new();
     let mut retained_ids = Vec::new();
@@ -79,7 +86,9 @@ pub fn slice_pdf_bytes(raw_bytes: &[u8], span: PageSpan) -> Result<SlicedPdf, Ad
             let Some(page_nz) = NonZeroU32::new(page_number) else {
                 continue;
             };
-            let raw_text = extraction_budget.extract_page_for_slice(&doc, page_number, page_id)?;
+            let raw_text = extraction_budget
+                .extract_page_for_slice(&doc, page_id)
+                .map_err(|violation| violation.on_page(page_number))?;
             let normalized = normalize_pdf_page_text(&raw_text, MAX_PDF_PAGE_TEXT_BYTES);
             page_texts.push(ExtractedPdfPage::new(page_nz, normalized));
             retained_ids.push(page_id);
@@ -128,11 +137,12 @@ pub fn slice_pdf_bytes(raw_bytes: &[u8], span: PageSpan) -> Result<SlicedPdf, Ad
     doc.renumber_objects();
 
     let mut out_bytes = Vec::new();
-    doc.save_to(&mut out_bytes)
-        .map_err(|io_error| AdfontesError::Extraction {
+    doc.save_to(&mut out_bytes).map_err(|io_error| {
+        PdfError::Other(AdfontesError::Extraction {
             format: PDF_FORMAT_LABEL,
             detail: format!("failed serializing sliced PDF: {io_error}"),
-        })?;
+        })
+    })?;
 
     Ok(SlicedPdf {
         total_pages,

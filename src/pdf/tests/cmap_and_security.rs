@@ -7,52 +7,72 @@ use super::builder::{
     build_cmap_bomb_pdf, build_helvetica_doc, build_to_unicode_cmap_bytes, extracted_page_text,
     extracted_pages, finish_single_page_pdf, save_pdf_bytes,
 };
-use crate::model::{AdfontesError, PageSpan};
+use crate::model::PageSpan;
+use crate::pdf::cmap::MAX_CMAP_TARGET_UTF16_UNITS;
 use crate::pdf::font::MAX_PDF_CMAP_BYTES;
-use crate::pdf::text::MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES;
-use crate::pdf::{index_pdf_bytes, slice_pdf_bytes};
+use crate::pdf::object::{PageLimitViolation, PdfError, PdfStreamKind};
+use crate::pdf::slice::slice_pdf_bytes_checked;
+use crate::pdf::text::{
+    MAX_CMAP_AMPLIFICATION_RATIO, MAX_PAGE_DECOMPRESSION_RATIO,
+    MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES, MAX_PDF_PAGE_DECOMPRESSED_BYTES,
+    MAX_PDF_PAGE_RAW_TEXT_BYTES,
+};
+use crate::pdf::{IndexLimits, index_pdf_bytes, index_pdf_bytes_with_limits, slice_pdf_bytes};
+
+const EXPECTED_AMPLIFICATION: PageLimitViolation = PageLimitViolation::TextAmplification {
+    max_ratio: MAX_CMAP_AMPLIFICATION_RATIO,
+    max_raw_bytes: MAX_PDF_PAGE_RAW_TEXT_BYTES,
+};
+const EXPECTED_CMAP_TOO_LARGE: PageLimitViolation = PageLimitViolation::CmapTooLarge {
+    limit: MAX_PDF_CMAP_BYTES,
+};
+
+fn index_page_violation(bytes: &[u8]) -> (u32, PageLimitViolation) {
+    match index_pdf_bytes_with_limits(bytes, IndexLimits::DEFAULT).unwrap_err() {
+        PdfError::PageLimit {
+            page_number,
+            violation,
+        } => (page_number, violation),
+        other => panic!("expected page limit violation, got {other:?}"),
+    }
+}
+
+fn slice_page_violation(bytes: &[u8]) -> (u32, PageLimitViolation) {
+    match slice_pdf_bytes_checked(bytes, PageSpan::new(1, 1).unwrap()).unwrap_err() {
+        PdfError::PageLimit {
+            page_number,
+            violation,
+        } => (page_number, violation),
+        other => panic!("expected page limit violation, got {other:?}"),
+    }
+}
 
 #[test]
 fn blocks_compressed_pdf_page_content_bomb() {
     let oversized_bomb =
         build_compressed_space_bomb_pdf(MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES + 4096);
+    let expected = PageLimitViolation::ContentDecompressionBomb {
+        stream_limit: MAX_PDF_PAGE_DECOMPRESSED_BYTES,
+        max_ratio: MAX_PAGE_DECOMPRESSION_RATIO,
+    };
 
-    let oversized_index_error = index_pdf_bytes(&oversized_bomb).unwrap_err();
-    let oversized_slice_error =
-        slice_pdf_bytes(&oversized_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
-
-    assert!(matches!(
-        oversized_index_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
-    assert!(matches!(
-        oversized_slice_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
+    assert_eq!(index_page_violation(&oversized_bomb), (1, expected));
+    assert_eq!(slice_page_violation(&oversized_bomb), (1, expected));
 }
 
 #[test]
 fn blocks_compressed_font_to_unicode_cmap_bomb() {
     let bytes = build_cmap_bomb_pdf();
 
-    assert!(matches!(
-        index_pdf_bytes(&bytes).unwrap_err(),
-        AdfontesError::SafetyBlock { .. }
-    ));
-    assert!(matches!(
-        slice_pdf_bytes(&bytes, PageSpan::new(1, 1).unwrap()).unwrap_err(),
-        AdfontesError::SafetyBlock { .. }
-    ));
+    assert_eq!(index_page_violation(&bytes), (1, EXPECTED_CMAP_TOO_LARGE));
+    assert_eq!(slice_page_violation(&bytes), (1, EXPECTED_CMAP_TOO_LARGE));
 }
 
 #[test]
 fn blocks_inherited_parent_font_chained_to_unicode_cmap_bomb() {
     let bytes = build_inherited_chained_cmap_bomb_pdf();
 
-    assert!(matches!(
-        index_pdf_bytes(&bytes).unwrap_err(),
-        AdfontesError::SafetyBlock { .. }
-    ));
+    assert_eq!(index_page_violation(&bytes), (1, EXPECTED_CMAP_TOO_LARGE));
 }
 
 #[test]
@@ -123,29 +143,22 @@ fn blocks_to_unicode_single_and_split_op_output_amplification_bombs() {
     );
     let split_op_bomb = build_custom_cmap_pdf(&fanout_cmap, false, 0, split_ops);
 
-    let single_index_error = index_pdf_bytes(&single_op_bomb).unwrap_err();
-    let single_slice_error =
-        slice_pdf_bytes(&single_op_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
-    let split_index_error = index_pdf_bytes(&split_op_bomb).unwrap_err();
-    let split_slice_error =
-        slice_pdf_bytes(&split_op_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
-
-    assert!(matches!(
-        single_index_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
-    assert!(matches!(
-        single_slice_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
-    assert!(matches!(
-        split_index_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
-    assert!(matches!(
-        split_slice_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
+    assert_eq!(
+        index_page_violation(&single_op_bomb),
+        (1, EXPECTED_AMPLIFICATION)
+    );
+    assert_eq!(
+        slice_page_violation(&single_op_bomb),
+        (1, EXPECTED_AMPLIFICATION)
+    );
+    assert_eq!(
+        index_page_violation(&split_op_bomb),
+        (1, EXPECTED_AMPLIFICATION)
+    );
+    assert_eq!(
+        slice_page_violation(&split_op_bomb),
+        (1, EXPECTED_AMPLIFICATION)
+    );
 }
 
 #[test]
@@ -185,19 +198,16 @@ fn blocks_empty_filter_array_fanout_bomb_and_ignores_invalid_hex_comment() {
     );
 
     let comment_indexed = index_pdf_bytes(&comment_pdf).unwrap();
-    let array_index_error = index_pdf_bytes(&filter_array_bomb).unwrap_err();
-    let array_slice_error =
-        slice_pdf_bytes(&filter_array_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
 
     assert_eq!(extracted_page_text(&comment_indexed, 0), "");
-    assert!(matches!(
-        array_index_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
-    assert!(matches!(
-        array_slice_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
+    assert_eq!(
+        index_page_violation(&filter_array_bomb),
+        (1, EXPECTED_AMPLIFICATION)
+    );
+    assert_eq!(
+        slice_page_violation(&filter_array_bomb),
+        (1, EXPECTED_AMPLIFICATION)
+    );
 }
 
 #[test]
@@ -220,29 +230,22 @@ fn blocks_oversized_empty_filter_and_129_hop_encoding_to_unicode_bombs() {
         single_font_tj_ops("F1", Object::string_literal("A".repeat(40_000))),
     );
 
-    let oversized_index_error = index_pdf_bytes(&oversized_bomb).unwrap_err();
-    let oversized_slice_error =
-        slice_pdf_bytes(&oversized_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
-    let chain_index_error = index_pdf_bytes(&encoding_chain_bomb).unwrap_err();
-    let chain_slice_error =
-        slice_pdf_bytes(&encoding_chain_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
-
-    assert!(matches!(
-        oversized_index_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
-    assert!(matches!(
-        oversized_slice_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
-    assert!(matches!(
-        chain_index_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
-    assert!(matches!(
-        chain_slice_error,
-        AdfontesError::SafetyBlock { .. }
-    ));
+    assert_eq!(
+        index_page_violation(&oversized_bomb),
+        (1, EXPECTED_CMAP_TOO_LARGE)
+    );
+    assert_eq!(
+        slice_page_violation(&oversized_bomb),
+        (1, EXPECTED_CMAP_TOO_LARGE)
+    );
+    assert_eq!(
+        index_page_violation(&encoding_chain_bomb),
+        (1, EXPECTED_AMPLIFICATION)
+    );
+    assert_eq!(
+        slice_page_violation(&encoding_chain_bomb),
+        (1, EXPECTED_AMPLIFICATION)
+    );
 }
 
 #[test]
@@ -290,18 +293,67 @@ fn extracts_to_unicode_ascii_ligatures_and_caches_shared_cmap_across_pages() {
 }
 
 #[test]
-fn blocks_disallowed_multi_filter_content_streams() {
+fn blocks_disallowed_multi_filter_content_and_font_streams() {
     let eod_pdf = build_multi_filter_content_pdf(b"RunLengthDecode", Some(0x80));
     let unknown_pdf = build_multi_filter_content_pdf(b"UnknownFilter", None);
+    let cmap_pdf = build_multi_filter_cmap_pdf();
+    let type1_pdf = build_multi_filter_type1_pdf();
 
-    assert!(matches!(
-        index_pdf_bytes(&eod_pdf).unwrap_err(),
-        AdfontesError::SafetyBlock { .. }
-    ));
-    assert!(matches!(
-        index_pdf_bytes(&unknown_pdf).unwrap_err(),
-        AdfontesError::SafetyBlock { .. }
-    ));
+    assert_eq!(
+        index_page_violation(&eod_pdf),
+        (
+            1,
+            PageLimitViolation::DisallowedFilterChain {
+                kind: PdfStreamKind::PageContent,
+            }
+        )
+    );
+    assert_eq!(
+        index_page_violation(&unknown_pdf),
+        (
+            1,
+            PageLimitViolation::DisallowedFilterChain {
+                kind: PdfStreamKind::PageContent,
+            }
+        )
+    );
+    assert_eq!(
+        index_page_violation(&cmap_pdf),
+        (
+            1,
+            PageLimitViolation::DisallowedFilterChain {
+                kind: PdfStreamKind::ToUnicodeCmap,
+            }
+        )
+    );
+    assert_eq!(
+        index_page_violation(&type1_pdf),
+        (
+            1,
+            PageLimitViolation::DisallowedFilterChain {
+                kind: PdfStreamKind::Type1FontFile,
+            }
+        )
+    );
+}
+
+#[test]
+fn blocks_oversized_to_unicode_cmap_target_through_index_and_slice() {
+    let huge_target = "0041".repeat(MAX_CMAP_TARGET_UTF16_UNITS + 1);
+    let entry = format!("<41> <{huge_target}>");
+    let cmap = build_to_unicode_cmap_bytes("<00> <FF>", &["1 beginbfchar", &entry, "endbfchar"]);
+    let bytes = build_custom_cmap_pdf(
+        &cmap,
+        false,
+        0,
+        single_font_tj_ops("F1", Object::string_literal("A".to_owned())),
+    );
+    let expected = PageLimitViolation::CmapTargetTooLong {
+        limit: MAX_CMAP_TARGET_UTF16_UNITS,
+    };
+
+    assert_eq!(index_page_violation(&bytes), (1, expected));
+    assert_eq!(slice_page_violation(&bytes), (1, expected));
 }
 
 fn build_compressed_space_bomb_pdf(payload_len: usize) -> Vec<u8> {
@@ -493,4 +545,62 @@ fn build_multi_filter_content_pdf(second_filter: &[u8], leading_sentinel: Option
     );
     let stream_id = doc.add_object(stream);
     finish_single_page_pdf(doc, resources_id, Object::Reference(stream_id))
+}
+
+fn build_multi_filter_cmap_pdf() -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let mut cmap = Stream::new(Dictionary::new(), b" ".to_vec());
+    cmap.dict.set(
+        "Filter",
+        Object::Array(vec![
+            Object::Name(b"FlateDecode".to_vec()),
+            Object::Name(b"FlateDecode".to_vec()),
+        ]),
+    );
+    let cmap_id = doc.add_object(cmap);
+    let font_id = doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"Font".to_vec())),
+        ("Subtype", Object::Name(b"Type1".to_vec())),
+        ("ToUnicode", Object::Reference(cmap_id)),
+    ]));
+    let resources_id = doc.add_object(Dictionary::from_iter([(
+        "Font",
+        Object::Dictionary(Dictionary::from_iter([("F1", Object::Reference(font_id))])),
+    )]));
+    let content_id = doc.add_object(Stream::new(
+        Dictionary::new(),
+        b"BT /F1 12 Tf (A) Tj ET".to_vec(),
+    ));
+    finish_single_page_pdf(doc, resources_id, Object::Reference(content_id))
+}
+
+fn build_multi_filter_type1_pdf() -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let mut font_file = Stream::new(Dictionary::new(), b" ".to_vec());
+    font_file.dict.set(
+        "Filter",
+        Object::Array(vec![
+            Object::Name(b"FlateDecode".to_vec()),
+            Object::Name(b"FlateDecode".to_vec()),
+        ]),
+    );
+    let font_file_id = doc.add_object(font_file);
+    let descriptor_id = doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"FontDescriptor".to_vec())),
+        ("FontFile", Object::Reference(font_file_id)),
+    ]));
+    let font_id = doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"Font".to_vec())),
+        ("Subtype", Object::Name(b"Type1".to_vec())),
+        ("FontDescriptor", Object::Reference(descriptor_id)),
+    ]));
+    let resources_id = doc.add_object(Dictionary::from_iter([(
+        "Font",
+        Object::Dictionary(Dictionary::from_iter([("F1", Object::Reference(font_id))])),
+    )]));
+    let content_id = doc.add_object(Stream::new(
+        Dictionary::new(),
+        b"BT /F1 12 Tf (A) Tj ET".to_vec(),
+    ));
+    finish_single_page_pdf(doc, resources_id, Object::Reference(content_id))
 }

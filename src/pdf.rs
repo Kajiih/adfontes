@@ -23,11 +23,13 @@ mod text;
 use std::num::NonZeroU32;
 
 use self::load::load_decrypted_pdf;
+use self::object::PdfError;
 use self::outline::extract_outlines;
 use self::pages::collect_document_pages;
 pub use self::slice::slice_pdf_bytes;
 use self::text::{
-    MAX_PDF_PAGE_TEXT_BYTES, PageExtractionOutcome, PdfExtractionBudget, normalize_pdf_page_text,
+    MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES, MAX_PDF_PAGE_TEXT_BYTES, PageExtractionOutcome,
+    PdfExtractionBudget, normalize_pdf_page_text,
 };
 use crate::model::{AdfontesError, ExtractedPdfPage, IndexedPdf, IndexedPdfPage};
 
@@ -45,7 +47,7 @@ const MAX_INDEXED_PDF_PAGES: usize = 250;
 /// Returns [`AdfontesError::SafetyBlock`] if a PDF decompression bomb exceeds memory budgets, or
 /// [`AdfontesError::Extraction`] if `bytes` is not a readable PDF or requires a user password.
 pub fn index_pdf_bytes(bytes: &[u8]) -> Result<IndexedPdf, AdfontesError> {
-    index_pdf_bytes_with_budget(bytes, MAX_INDEXED_PDF_PAGES, MAX_PDF_DOCUMENT_TEXT_BYTES)
+    index_pdf_bytes_with_limits(bytes, IndexLimits::DEFAULT).map_err(AdfontesError::from)
 }
 
 /// Builds a synthetic multi-page PDF with `page_texts` for cross-module tests.
@@ -69,30 +71,30 @@ pub fn build_test_encrypted_pdf() -> Vec<u8> {
     tests::builder::build_encrypted_pdf()
 }
 
-fn index_pdf_bytes_with_budget(
-    bytes: &[u8],
-    max_indexed_pages: usize,
-    max_document_text_bytes: usize,
-) -> Result<IndexedPdf, AdfontesError> {
-    index_pdf_bytes_with_budgets(
-        bytes,
-        max_indexed_pages,
-        max_document_text_bytes,
-        PdfExtractionBudget::new(),
-    )
+/// Per-document indexing caps applied by [`index_pdf_bytes_with_limits`].
+#[derive(Debug, Clone, Copy)]
+struct IndexLimits {
+    indexed_pages: usize,
+    document_text_bytes: usize,
+    total_decompressed_bytes: usize,
 }
 
-fn index_pdf_bytes_with_budgets(
-    bytes: &[u8],
-    max_indexed_pages: usize,
-    max_document_text_bytes: usize,
-    mut extraction_budget: PdfExtractionBudget,
-) -> Result<IndexedPdf, AdfontesError> {
+impl IndexLimits {
+    const DEFAULT: Self = Self {
+        indexed_pages: MAX_INDEXED_PDF_PAGES,
+        document_text_bytes: MAX_PDF_DOCUMENT_TEXT_BYTES,
+        total_decompressed_bytes: MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES,
+    };
+}
+
+fn index_pdf_bytes_with_limits(bytes: &[u8], limits: IndexLimits) -> Result<IndexedPdf, PdfError> {
     let doc = load_decrypted_pdf(bytes)?;
     let page_ids = collect_document_pages(&doc)?;
     let outlines = extract_outlines(&doc, &page_ids);
 
-    let mut remaining_text_bytes = max_document_text_bytes;
+    let mut extraction_budget =
+        PdfExtractionBudget::with_total_limit(limits.total_decompressed_bytes);
+    let mut remaining_text_bytes = limits.document_text_bytes;
     let mut decompression_exhausted = false;
     let mut pages = Vec::with_capacity(page_ids.len());
 
@@ -100,11 +102,14 @@ fn index_pdf_bytes_with_budgets(
         let Some(page_nz) = NonZeroU32::new(page_number) else {
             continue;
         };
-        if index >= max_indexed_pages || remaining_text_bytes == 0 || decompression_exhausted {
+        if index >= limits.indexed_pages || remaining_text_bytes == 0 || decompression_exhausted {
             pages.push(IndexedPdfPage::Unindexed(page_nz));
             continue;
         }
-        let raw_text = match extraction_budget.extract_page_for_index(&doc, page_number, page_id)? {
+        let raw_text = match extraction_budget
+            .extract_page_for_index(&doc, page_id)
+            .map_err(|violation| violation.on_page(page_number))?
+        {
             PageExtractionOutcome::Extracted(text) => text,
             PageExtractionOutcome::PageTooDense => {
                 pages.push(IndexedPdfPage::Unindexed(page_nz));
