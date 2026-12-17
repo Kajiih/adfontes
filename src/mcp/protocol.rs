@@ -1,17 +1,23 @@
-//! Bounded newline-delimited JSON-RPC 2.0 stdio transport, handshake, and session state machine.
+//! MCP stdio session state machine and method dispatcher.
+//!
+//! Layers MCP `2025-11-25` and `2025-06-18` handshake semantics and tool dispatch over the
+//! MCP-profile JSON-RPC 2.0 framing in [`super::jsonrpc`] and tool catalog in [`super::tools`].
 
-use std::io::{self, BufRead, Write};
+use std::io::{BufRead, Write};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::tools::{McpTools, ToolCallOutcome, build_tools_list_result, dispatch_tool_call};
+use super::jsonrpc::{
+    ErrorId, Incoming, Params, Request, Response, RpcError, WriteOutcome, parse_object_params,
+    read_message, write_response,
+};
+use super::tools::{McpTools, ToolCallOutcome, build_tool_definitions, dispatch_tool_call};
 use crate::model::{AdfontesError, RunOutcome};
 
 const PROTOCOL_V2025_11_25: &str = "2025-11-25";
 const PROTOCOL_V2025_06_18: &str = "2025-06-18";
 
-const JSONRPC_VERSION: &str = "2.0";
 const SERVER_NAME: &str = "adfontes";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SERVER_DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
@@ -21,25 +27,17 @@ const METHOD_PING: &str = "ping";
 const METHOD_LIST_TOOLS: &str = "tools/list";
 const METHOD_CALL_TOOL: &str = "tools/call";
 
-const FIELD_JSONRPC: &str = "jsonrpc";
-const FIELD_ID: &str = "id";
-const FIELD_METHOD: &str = "method";
-const FIELD_PARAMS: &str = "params";
 const FIELD_ARGUMENTS: &str = "arguments";
-
-const ERROR_PARSE: i64 = -32700;
-const ERROR_INVALID_REQUEST: i64 = -32600;
-const ERROR_METHOD_NOT_FOUND: i64 = -32601;
-const ERROR_INVALID_PARAMS: i64 = -32602;
+const FIELD_TOOLS: &str = "tools";
 
 const MESSAGE_NOT_INITIALIZED: &str = "Server is not initialized; send `initialize` first";
+const MESSAGE_ALREADY_INITIALIZED: &str = "MCP session is already initialized";
 
-const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
-
-/// Runs the stdio MCP server loop while consulting `should_stop` whenever a read is interrupted by
-/// a signal (`io::ErrorKind::Interrupted`) or during retrieval polling inside `tools`.
+/// Runs the stdio MCP server loop while consulting `should_stop` before each read, whenever a read
+/// is interrupted by a signal (`io::ErrorKind::Interrupted`), or during retrieval polling inside
+/// `tools`.
 ///
-/// If `should_stop` returns `true` on `EINTR` or `tools.fetch` returns
+/// If `should_stop` returns `true` before a read or on `EINTR`, or `tools.fetch` returns
 /// [`RunOutcome::Interrupted`] (for example, on a pending Python `SIGINT`), the server returns
 /// `Ok(())` cleanly without writing an error frame; if `should_stop` returns `false` on `EINTR`
 /// (for example, `SIGWINCH` or `SIGCHLD`), the read is retried.
@@ -59,212 +57,134 @@ where
     T: McpTools + ?Sized,
     S: FnMut() -> bool,
 {
-    let mut session = McpSession {
-        negotiated_version: None,
-        tools,
-        should_stop: &mut should_stop,
-    };
+    let mut session = McpSession::new();
 
     loop {
-        if (session.should_stop)() {
+        let Some(incoming) = read_message(&mut reader, &mut should_stop)? else {
+            return Ok(());
+        };
+        let RunOutcome::Completed(maybe_reply) = session.handle(incoming, tools, &mut should_stop)
+        else {
+            return Ok(());
+        };
+        if let Some(reply) = maybe_reply
+            && write_response(&mut writer, reply)? == WriteOutcome::BrokenPipe
+        {
             return Ok(());
         }
-        match read_bounded_line(
-            &mut reader,
-            MAX_JSONRPC_LINE_BYTES,
-            &mut *session.should_stop,
-        )? {
-            BoundedLine::Eof | BoundedLine::InterruptedStop => return Ok(()),
-            BoundedLine::TooLong => {
-                let response = jsonrpc_error(
-                    &Value::Null,
-                    ERROR_INVALID_REQUEST,
-                    "JSON-RPC frame exceeds 1 MiB safety ceiling",
-                );
-                if !write_json_line(&mut writer, &response)? {
-                    return Ok(());
-                }
-            }
-            BoundedLine::Line(raw_bytes) => {
-                let trimmed = trim_json_whitespace(&raw_bytes);
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let RunOutcome::Completed(maybe_reply) = session.handle_raw_frame(trimmed) else {
-                    return Ok(());
-                };
-                if let Some(reply) = maybe_reply
-                    && !write_json_line(&mut writer, &reply)?
-                {
-                    return Ok(());
-                }
-            }
-        }
     }
 }
 
-struct McpSession<'a, T: ?Sized, S> {
+struct McpSession {
     negotiated_version: Option<ProtocolVersion>,
-    tools: &'a mut T,
-    should_stop: &'a mut S,
 }
 
-impl<T, S> McpSession<'_, T, S>
-where
-    T: McpTools + ?Sized,
-    S: FnMut() -> bool,
-{
-    fn handle_raw_frame(&mut self, frame_bytes: &[u8]) -> RunOutcome<Option<Value>> {
-        let parsed: Value = match serde_json::from_slice(frame_bytes) {
-            Ok(value) => value,
-            Err(parse_error) => {
-                return RunOutcome::Completed(Some(jsonrpc_error(
-                    &Value::Null,
-                    ERROR_PARSE,
-                    &format!("Parse error: {parse_error}"),
-                )));
+impl McpSession {
+    const fn new() -> Self {
+        Self {
+            negotiated_version: None,
+        }
+    }
+
+    fn handle<T, S>(
+        &mut self,
+        incoming: Incoming,
+        tools: &mut T,
+        should_stop: &mut S,
+    ) -> RunOutcome<Option<Response>>
+    where
+        T: McpTools + ?Sized,
+        S: FnMut() -> bool,
+    {
+        match incoming {
+            // Notifications (absent `id` key) must never receive a response.
+            Incoming::Notification => RunOutcome::Completed(None),
+            Incoming::FrameError { id, error } => {
+                let error_id = id.map_or(ErrorId::Null, ErrorId::Request);
+                RunOutcome::Completed(Some(Response::Error {
+                    id: error_id,
+                    error,
+                }))
             }
-        };
-
-        match parsed {
-            Value::Object(object) => self.handle_single_object(&object),
-            Value::Array(_) => RunOutcome::Completed(Some(jsonrpc_error(
-                &Value::Null,
-                ERROR_INVALID_REQUEST,
-                "JSON-RPC batch requests are not supported",
-            ))),
-            _ => RunOutcome::Completed(Some(jsonrpc_error(
-                &Value::Null,
-                ERROR_INVALID_REQUEST,
-                "JSON-RPC message must be an object",
-            ))),
+            Incoming::Request(request) => {
+                let Request { id, method, params } = request;
+                match self.dispatch_request(&method, &params, tools, should_stop) {
+                    Ok(result) => RunOutcome::Completed(Some(Response::Result { id, result })),
+                    Err(RequestStop::Error(error)) => {
+                        RunOutcome::Completed(Some(Response::Error {
+                            id: ErrorId::Request(id),
+                            error,
+                        }))
+                    }
+                    Err(RequestStop::Interrupted) => RunOutcome::Interrupted,
+                }
+            }
         }
     }
 
-    fn handle_single_object(&mut self, object: &Map<String, Value>) -> RunOutcome<Option<Value>> {
-        let call = match parse_jsonrpc_call(object) {
-            Ok(parsed) => parsed,
-            Err(error_value) => return RunOutcome::Completed(Some(error_value)),
-        };
-
-        // Notifications (absent `id` key) must never receive a response.
-        let Some(request_id) = call.id else {
-            return RunOutcome::Completed(None);
-        };
-
-        let response = match call.method {
-            METHOD_INITIALIZE => self.handle_initialize(&request_id, call.params),
-            METHOD_PING => handle_ping(&request_id, call.params),
-            METHOD_LIST_TOOLS => self.handle_tools_list(&request_id, call.params),
-            METHOD_CALL_TOOL => match self.handle_tools_call(&request_id, call.params) {
-                RunOutcome::Completed(reply) => reply,
-                RunOutcome::Interrupted => return RunOutcome::Interrupted,
-            },
-            other => jsonrpc_error(
-                &request_id,
-                ERROR_METHOD_NOT_FOUND,
-                &format!("Method not found: {other}"),
-            ),
-        };
-        RunOutcome::Completed(Some(response))
+    fn dispatch_request<T, S>(
+        &mut self,
+        method: &str,
+        params: &Params,
+        tools: &mut T,
+        should_stop: &mut S,
+    ) -> Result<Map<String, Value>, RequestStop>
+    where
+        T: McpTools + ?Sized,
+        S: FnMut() -> bool,
+    {
+        match method {
+            METHOD_INITIALIZE => Ok(self.handle_initialize(params)?),
+            METHOD_PING => Ok(handle_ping(params)?),
+            METHOD_LIST_TOOLS | METHOD_CALL_TOOL if self.negotiated_version.is_none() => {
+                Err(RpcError::invalid_request(MESSAGE_NOT_INITIALIZED).into())
+            }
+            METHOD_LIST_TOOLS => Ok(list_tools(params)?),
+            METHOD_CALL_TOOL => {
+                call_tool(params.require_object(METHOD_CALL_TOOL)?, tools, should_stop)
+            }
+            other => Err(RpcError::method_not_found(other).into()),
+        }
     }
 
-    fn handle_initialize(&mut self, request_id: &Value, params: Option<&Value>) -> Value {
+    fn handle_initialize(&mut self, params: &Params) -> Result<Map<String, Value>, RpcError> {
         if self.negotiated_version.is_some() {
-            return jsonrpc_error(
-                request_id,
-                ERROR_INVALID_REQUEST,
-                "MCP session is already initialized",
-            );
+            return Err(RpcError::invalid_request(MESSAGE_ALREADY_INITIALIZED));
         }
 
-        let parsed: InitializeParams<'_> =
-            match parse_optional_object_params(params, METHOD_INITIALIZE) {
-                Ok(val) => val,
-                Err(detail) => return jsonrpc_error(request_id, ERROR_INVALID_PARAMS, &detail),
-            };
-
+        let parsed: InitializeParams<'_> = params.parse_optional_object(METHOD_INITIALIZE)?;
         let negotiated = ProtocolVersion::negotiate(parsed.protocol_version);
         self.negotiated_version = Some(negotiated);
 
-        jsonrpc_result(
-            request_id,
-            &json!({
-                "protocolVersion": negotiated.as_str(),
-                "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": {
+        Ok(Map::from_iter([
+            (
+                "protocolVersion".to_owned(),
+                Value::String(negotiated.as_str().to_owned()),
+            ),
+            (
+                "capabilities".to_owned(),
+                json!({ FIELD_TOOLS: { "listChanged": false } }),
+            ),
+            (
+                "serverInfo".to_owned(),
+                json!({
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION,
                     "description": SERVER_DESCRIPTION,
-                },
-            }),
-        )
+                }),
+            ),
+        ]))
     }
+}
 
-    fn handle_tools_list(&self, request_id: &Value, params: Option<&Value>) -> Value {
-        if self.negotiated_version.is_none() {
-            return jsonrpc_error(request_id, ERROR_INVALID_REQUEST, MESSAGE_NOT_INITIALIZED);
-        }
-        if let Err(detail) = parse_optional_object_params::<EmptyParams>(params, METHOD_LIST_TOOLS)
-        {
-            return jsonrpc_error(request_id, ERROR_INVALID_PARAMS, &detail);
-        }
-        jsonrpc_result(request_id, &build_tools_list_result())
-    }
+enum RequestStop {
+    Error(RpcError),
+    Interrupted,
+}
 
-    fn handle_tools_call(
-        &mut self,
-        request_id: &Value,
-        params: Option<&Value>,
-    ) -> RunOutcome<Value> {
-        if self.negotiated_version.is_none() {
-            return RunOutcome::Completed(jsonrpc_error(
-                request_id,
-                ERROR_INVALID_REQUEST,
-                MESSAGE_NOT_INITIALIZED,
-            ));
-        }
-        let Some(call_params) = params.and_then(Value::as_object) else {
-            return RunOutcome::Completed(jsonrpc_error(
-                request_id,
-                ERROR_INVALID_PARAMS,
-                &format!("`{METHOD_CALL_TOOL}` `params` must be an object"),
-            ));
-        };
-        let parsed = match ToolsCallParams::deserialize(call_params) {
-            Ok(valid) => valid,
-            Err(error) => {
-                return RunOutcome::Completed(jsonrpc_error(
-                    request_id,
-                    ERROR_INVALID_PARAMS,
-                    &format!("Invalid `{METHOD_CALL_TOOL}` params: {error}"),
-                ));
-            }
-        };
-        let empty_arguments = Map::new();
-        let arguments = match call_params.get(FIELD_ARGUMENTS) {
-            None => &empty_arguments,
-            Some(Value::Object(map)) => map,
-            Some(_) => {
-                return RunOutcome::Completed(jsonrpc_error(
-                    request_id,
-                    ERROR_INVALID_PARAMS,
-                    &format!("`{METHOD_CALL_TOOL}` `{FIELD_ARGUMENTS}` must be an object"),
-                ));
-            }
-        };
-
-        match dispatch_tool_call(parsed.name, arguments, self.tools, &mut *self.should_stop) {
-            ToolCallOutcome::Result(result) => {
-                RunOutcome::Completed(jsonrpc_result(request_id, &result))
-            }
-            ToolCallOutcome::UnknownTool => RunOutcome::Completed(jsonrpc_error(
-                request_id,
-                ERROR_INVALID_PARAMS,
-                &format!("Unknown tool: {}", parsed.name),
-            )),
-            ToolCallOutcome::Interrupted => RunOutcome::Interrupted,
-        }
+impl From<RpcError> for RequestStop {
+    fn from(error: RpcError) -> Self {
+        Self::Error(error)
     }
 }
 
@@ -290,159 +210,48 @@ impl ProtocolVersion {
     }
 }
 
-enum BoundedLine {
-    Eof,
-    InterruptedStop,
-    Line(Vec<u8>),
-    TooLong,
+fn handle_ping(params: &Params) -> Result<Map<String, Value>, RpcError> {
+    let _: EmptyParams = params.parse_optional_object(METHOD_PING)?;
+    Ok(Map::new())
 }
 
-fn read_bounded_line<R, F>(
-    reader: &mut R,
-    max_bytes: usize,
-    should_stop: &mut F,
-) -> Result<BoundedLine, AdfontesError>
+fn list_tools(params: &Params) -> Result<Map<String, Value>, RpcError> {
+    let _: EmptyParams = params.parse_optional_object(METHOD_LIST_TOOLS)?;
+    Ok(Map::from_iter([(
+        FIELD_TOOLS.to_owned(),
+        Value::Array(build_tool_definitions()),
+    )]))
+}
+
+fn call_tool<T, S>(
+    call_params: &Map<String, Value>,
+    tools: &mut T,
+    should_stop: &mut S,
+) -> Result<Map<String, Value>, RequestStop>
 where
-    R: BufRead,
-    F: FnMut() -> bool,
+    T: McpTools + ?Sized,
+    S: FnMut() -> bool,
 {
-    let mut line = Vec::new();
-    let mut exceeded = false;
-
-    loop {
-        let available = match reader.fill_buf() {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                if should_stop() {
-                    return Ok(BoundedLine::InterruptedStop);
-                }
-                continue;
-            }
-            Err(source) => {
-                return Err(AdfontesError::Io {
-                    context: "reading MCP request frame".to_owned(),
-                    source,
-                });
-            }
-        };
-        if available.is_empty() {
-            if exceeded {
-                return Ok(BoundedLine::TooLong);
-            }
-            if line.is_empty() {
-                return Ok(BoundedLine::Eof);
-            }
-            return Ok(BoundedLine::Line(line));
+    let parsed: ToolsCallParams<'_> = parse_object_params(call_params, METHOD_CALL_TOOL)?;
+    let empty_arguments = Map::new();
+    let arguments = match call_params.get(FIELD_ARGUMENTS) {
+        None => &empty_arguments,
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(RpcError::invalid_params(format!(
+                "`{METHOD_CALL_TOOL}` `{FIELD_ARGUMENTS}` must be an object"
+            ))
+            .into());
         }
-
-        let newline_offset = available.iter().position(|&byte| byte == b'\n');
-        let chunk_len = newline_offset.map_or(available.len(), |offset| offset + 1);
-        let chunk = available.get(..chunk_len).unwrap_or_default();
-
-        if !exceeded {
-            if line.len() + chunk.len() > max_bytes {
-                exceeded = true;
-                line.clear();
-            } else {
-                line.extend_from_slice(chunk);
-            }
-        }
-
-        reader.consume(chunk_len);
-        if newline_offset.is_some() {
-            return Ok(if exceeded {
-                BoundedLine::TooLong
-            } else {
-                BoundedLine::Line(line)
-            });
-        }
-    }
-}
-
-struct JsonRpcCall<'a> {
-    id: Option<Value>,
-    method: &'a str,
-    params: Option<&'a Value>,
-}
-
-fn parse_jsonrpc_call(object: &Map<String, Value>) -> Result<JsonRpcCall<'_>, Value> {
-    let validated_id = match object.get(FIELD_ID) {
-        Some(raw_id) => {
-            if !is_valid_jsonrpc_id(raw_id) {
-                return Err(jsonrpc_error(
-                    &Value::Null,
-                    ERROR_INVALID_REQUEST,
-                    "JSON-RPC `id` must be a string or integer",
-                ));
-            }
-            Some(raw_id.clone())
-        }
-        None => None,
     };
 
-    if object.get(FIELD_JSONRPC).and_then(Value::as_str) != Some(JSONRPC_VERSION) {
-        return Err(jsonrpc_error(
-            validated_id.as_ref().unwrap_or(&Value::Null),
-            ERROR_INVALID_REQUEST,
-            "JSON-RPC `jsonrpc` field must be \"2.0\"",
-        ));
+    match dispatch_tool_call(parsed.name, arguments, tools, should_stop) {
+        ToolCallOutcome::Result(result) => Ok(result),
+        ToolCallOutcome::UnknownTool => {
+            Err(RpcError::invalid_params(format!("Unknown tool: {}", parsed.name)).into())
+        }
+        ToolCallOutcome::Interrupted => Err(RequestStop::Interrupted),
     }
-
-    let Some(method) = object.get(FIELD_METHOD).and_then(Value::as_str) else {
-        return Err(jsonrpc_error(
-            validated_id.as_ref().unwrap_or(&Value::Null),
-            ERROR_INVALID_REQUEST,
-            "JSON-RPC `method` field must be a string",
-        ));
-    };
-
-    // JSON-RPC 2.0 §4.2: when present, `params` must be a structured value (Object or Array).
-    let params = object.get(FIELD_PARAMS);
-    if let Some(raw_params) = params
-        && !matches!(raw_params, Value::Object(_) | Value::Array(_))
-    {
-        return Err(jsonrpc_error(
-            validated_id.as_ref().unwrap_or(&Value::Null),
-            ERROR_INVALID_REQUEST,
-            "JSON-RPC `params` must be an object or array when present",
-        ));
-    }
-
-    Ok(JsonRpcCall {
-        id: validated_id,
-        method,
-        params,
-    })
-}
-
-fn is_valid_jsonrpc_id(value: &Value) -> bool {
-    match value {
-        Value::String(_) => true,
-        Value::Number(number) => number.is_i64() || number.is_u64(),
-        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => false,
-    }
-}
-
-fn handle_ping(request_id: &Value, params: Option<&Value>) -> Value {
-    if let Err(detail) = parse_optional_object_params::<EmptyParams>(params, METHOD_PING) {
-        return jsonrpc_error(request_id, ERROR_INVALID_PARAMS, &detail);
-    }
-    jsonrpc_result(request_id, &json!({}))
-}
-
-fn parse_optional_object_params<'a, T>(params: Option<&'a Value>, method: &str) -> Result<T, String>
-where
-    T: Default + Deserialize<'a>,
-{
-    let Some(value) = params else {
-        return Ok(T::default());
-    };
-    let Some(object) = value.as_object() else {
-        return Err(format!(
-            "`{method}` `params` must be an object when present"
-        ));
-    };
-    T::deserialize(object).map_err(|error| format!("Invalid `{method}` params: {error}"))
 }
 
 #[derive(Default, Deserialize)]
@@ -459,70 +268,16 @@ struct ToolsCallParams<'a> {
     name: &'a str,
 }
 
-fn jsonrpc_result(request_id: &Value, result: &Value) -> Value {
-    json!({
-        FIELD_JSONRPC: JSONRPC_VERSION,
-        FIELD_ID: request_id,
-        "result": result
-    })
-}
-
-fn jsonrpc_error(request_id: &Value, code: i64, message: &str) -> Value {
-    json!({
-        FIELD_JSONRPC: JSONRPC_VERSION,
-        FIELD_ID: request_id,
-        "error": {
-            "code": code,
-            "message": message
-        }
-    })
-}
-
-fn write_json_line<W: Write>(writer: &mut W, payload: &Value) -> Result<bool, AdfontesError> {
-    let mut encoded =
-        serde_json::to_string(payload).map_err(|error| AdfontesError::Extraction {
-            format: "mcp-jsonrpc",
-            detail: error.to_string(),
-        })?;
-    encoded.push('\n');
-    match writer
-        .write_all(encoded.as_bytes())
-        .and_then(|()| writer.flush())
-    {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
-        Err(source) => Err(AdfontesError::Io {
-            context: "writing MCP response frame".to_owned(),
-            source,
-        }),
-    }
-}
-
-fn trim_json_whitespace(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|&byte| !is_rfc8259_whitespace(byte))
-        .unwrap_or(bytes.len());
-    let end = bytes
-        .iter()
-        .rposition(|&byte| !is_rfc8259_whitespace(byte))
-        .map_or(start, |idx| idx + 1);
-    bytes.get(start..end).unwrap_or_default()
-}
-
-const fn is_rfc8259_whitespace(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::io::{Cursor, Read};
+    use std::io::{self, Cursor, Read};
     use std::path::PathBuf;
 
     use indoc::{formatdoc, indoc};
     use rstest::rstest;
 
+    use super::super::jsonrpc::MAX_JSONRPC_LINE_BYTES;
     use super::*;
     use crate::model::{FetchRequest, PageSpan, ParsedTarget, PdfByteLimit, SlicePdfRequest};
 

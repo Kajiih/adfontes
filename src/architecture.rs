@@ -181,8 +181,9 @@ define_architecture! {
     }),
     /// Newline-delimited JSON-RPC 2.0 stdio MCP protocol server exposing `fetch` and `slice_pdf` (`mcp`).
     Mcp          => [Model] (owns_external: ["serde"]) (modules: {
+        jsonrpc  => [],
         tools    => [],
-        protocol => [tools],
+        protocol => [jsonrpc, tools],
     }),
     /// Process configuration, interruptible async retrieval runtime, and `fetch`/`slice_pdf` orchestration (`app`).
     App          => [Resolve, Transport, Stage, Model] (owns_external: ["tokio"]),

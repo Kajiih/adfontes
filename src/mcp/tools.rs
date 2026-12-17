@@ -25,7 +25,6 @@ const ARG_END_PAGE: &str = "end_page";
 
 const FIELD_NAME: &str = "name";
 const FIELD_TITLE: &str = "title";
-const FIELD_TOOLS: &str = "tools";
 const FIELD_TYPE: &str = "type";
 const FIELD_TEXT: &str = "text";
 const FIELD_DESCRIPTION: &str = "description";
@@ -59,62 +58,60 @@ pub trait McpTools {
 }
 
 pub(super) enum ToolCallOutcome {
-    Result(Value),
+    Result(Map<String, Value>),
     UnknownTool,
     Interrupted,
 }
 
-pub(super) fn build_tools_list_result() -> Value {
-    json!({
-        FIELD_TOOLS: [
-            tool_definition(
-                TOOL_FETCH,
-                "Retrieve full-text academic papers, specifications, or articles via keyless open-access waterfalls, stage normalized Markdown or PDF (with companion extracted text when a text layer is present) locally, and return a compact (<= 3,600 B) provenance header and line/page Table of Contents for read_file.",
-                &[ARG_TARGET],
-                &json!({
-                    ARG_TARGET: string_property(
-                        "arXiv ID/URL, DOI, PMCID, PMID, IETF RFC, or http(s):// URL.",
-                    ),
-                    ARG_OUTPUT_DIR: string_property(
-                        "Optional confined staging directory inside temp, ADFONTES_EXTRA_ALLOWED_ROOTS, or ADFONTES_STAGING_DIR.",
-                    ),
-                    ARG_INCLUDE_PDF_INDEX: bool_property(
-                        true,
-                        "When the retrieved document is a PDF, write a companion <slug>.pages.md page map.",
-                    ),
-                    ARG_MAX_PDF_MIB: bounded_int_property(
-                        1,
-                        MAX_ALLOWED_PDF_MIB,
-                        DEFAULT_MAX_PDF_MIB,
-                        "Optional maximum PDF size in MiB (1..=256, default 100).",
-                    ),
-                }),
-                "Fetch Literature",
-                true,
-            ),
-            tool_definition(
-                TOOL_SLICE_PDF,
-                "Extract a lossless 1..=8-page vector PDF slice (plus companion extracted Markdown text when a text layer is present) from a staged PDF file so text-only and multimodal agents can inspect target pages, equations, plots, or tables without attaching the entire PDF.",
-                &[ARG_PDF_PATH, ARG_START_PAGE],
-                &json!({
-                    ARG_PDF_PATH: string_property(
-                        "Absolute path to a confined staged PDF file.",
-                    ),
-                    ARG_START_PAGE: positive_int_property(
-                        "1-indexed first page to extract.",
-                    ),
-                    ARG_END_PAGE: positive_int_property(
-                        "Optional 1-indexed inclusive last page (defaults to start_page; maximum span 8 pages).",
-                    ),
-                    ARG_OUTPUT_DIR: string_property(
-                        "Optional confined output directory (defaults to pdf_path's directory).",
-                    ),
-                }),
-                "Slice Staged PDF",
-                false,
-            ),
-        ]
-    })
+pub(super) fn build_tool_definitions() -> Vec<Value> {
+    vec![
+        tool_definition(
+            TOOL_FETCH,
+            "Retrieve full-text academic papers, specifications, or articles via keyless open-access waterfalls, stage normalized Markdown or PDF (with companion extracted text when a text layer is present) locally, and return a compact (<= 3,600 B) provenance header and line/page Table of Contents for read_file.",
+            &[ARG_TARGET],
+            &json!({
+                ARG_TARGET: string_property(
+                    "arXiv ID/URL, DOI, PMCID, PMID, IETF RFC, or http(s):// URL.",
+                ),
+                ARG_OUTPUT_DIR: string_property(
+                    "Optional confined staging directory inside temp, ADFONTES_EXTRA_ALLOWED_ROOTS, or ADFONTES_STAGING_DIR.",
+                ),
+                ARG_INCLUDE_PDF_INDEX: bool_property(
+                    true,
+                    "When the retrieved document is a PDF, write a companion <slug>.pages.md page map.",
+                ),
+                ARG_MAX_PDF_MIB: bounded_int_property(
+                    1,
+                    MAX_ALLOWED_PDF_MIB,
+                    DEFAULT_MAX_PDF_MIB,
+                    "Optional maximum PDF size in MiB (1..=256, default 100).",
+                ),
+            }),
+            "Fetch Literature",
+            true,
+        ),
+        tool_definition(
+            TOOL_SLICE_PDF,
+            "Extract a lossless 1..=8-page vector PDF slice (plus companion extracted Markdown text when a text layer is present) from a staged PDF file so text-only and multimodal agents can inspect target pages, equations, plots, or tables without attaching the entire PDF.",
+            &[ARG_PDF_PATH, ARG_START_PAGE],
+            &json!({
+                ARG_PDF_PATH: string_property(
+                    "Absolute path to a confined staged PDF file.",
+                ),
+                ARG_START_PAGE: positive_int_property(
+                    "1-indexed first page to extract.",
+                ),
+                ARG_END_PAGE: positive_int_property(
+                    "Optional 1-indexed inclusive last page (defaults to start_page; maximum span 8 pages).",
+                ),
+                ARG_OUTPUT_DIR: string_property(
+                    "Optional confined output directory (defaults to pdf_path's directory).",
+                ),
+            }),
+            "Slice Staged PDF",
+            false,
+        ),
+    ]
 }
 
 pub(super) fn dispatch_tool_call<T, S>(
@@ -162,7 +159,7 @@ where
     }
 }
 
-fn execute_slice_pdf_tool<T>(arguments: &Map<String, Value>, tools: &mut T) -> Value
+fn execute_slice_pdf_tool<T>(arguments: &Map<String, Value>, tools: &mut T) -> Map<String, Value>
 where
     T: McpTools + ?Sized,
 {
@@ -241,11 +238,14 @@ where
     tools.slice_pdf(&request)
 }
 
-fn tool_text_result(text: &str, is_error: bool) -> Value {
-    json!({
-        "content": [{ FIELD_TYPE: CONTENT_TYPE_TEXT, FIELD_TEXT: text }],
-        "isError": is_error,
-    })
+fn tool_text_result(text: &str, is_error: bool) -> Map<String, Value> {
+    Map::from_iter([
+        (
+            "content".to_owned(),
+            json!([{ FIELD_TYPE: CONTENT_TYPE_TEXT, FIELD_TEXT: text }]),
+        ),
+        ("isError".to_owned(), Value::Bool(is_error)),
+    ])
 }
 
 fn tool_definition(

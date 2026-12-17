@@ -10,6 +10,7 @@
 
 architecture_component!(Mcp);
 
+mod jsonrpc;
 mod protocol;
 mod tools;
 
