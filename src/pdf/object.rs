@@ -1,5 +1,6 @@
-//! Shared `lopdf::Object` dereferencing, numeric conversion, typed limit violations,
-//! decompression budget accounting, and bounded stream-decoding helpers for the `Pdf` component.
+//! Shared `lopdf::Object` dereferencing, numeric conversion, typed limit violations, extraction
+//! stop outcomes, decompression budget accounting, and bounded stream-decoding helpers for the
+//! `Pdf` component.
 
 use std::borrow::Cow;
 
@@ -160,6 +161,59 @@ impl From<PdfError> for AdfontesError {
     }
 }
 
+/// Early-stop outcome for per-page PDF extraction under decompression and safety bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExtractStop {
+    /// Page exceeded its per-page content ceiling without tripping the bomb ratio; skip this
+    /// page and continue indexing subsequent pages.
+    PageTooDense,
+    /// Cumulative whole-document decompression budget was reached; mark trailing pages unindexed
+    /// without aborting indexing.
+    BudgetExhausted,
+    /// Stream or `CMap` tripped a fail-closed safety ceiling on the current page.
+    Limit(PageLimitViolation),
+}
+
+impl From<PageLimitViolation> for ExtractStop {
+    fn from(violation: PageLimitViolation) -> Self {
+        Self::Limit(violation)
+    }
+}
+
+/// Internal result type for per-page PDF extraction.
+pub(super) type ExtractResult<T> = Result<T, ExtractStop>;
+
+/// Per-stream ceiling policy applied by [`DecompressionBudget::decode_stream`].
+#[derive(Debug, Clone, Copy)]
+pub(super) enum StreamCap {
+    /// Hard per-object ceiling checked even when `remaining < limit` so an oversized `/ToUnicode`
+    /// `CMap` still fails closed before budget exhaustion masks it.
+    Hard(usize),
+    /// Soft per-object ceiling clamped to `remaining`; over-cap streams return
+    /// [`StreamDecode::OverLocalCap`] after charging any probed compressed bytes.
+    Soft(usize),
+    /// Soft per-page ceiling clamped to `remaining`, failing closed with
+    /// [`PageLimitViolation::ContentDecompressionBomb`] when a filtered stream exceeds the clamped
+    /// limit at `>= min_bomb_bytes` and `> max_ratio` times its raw compressed length.
+    SoftWithBombRatio {
+        limit: usize,
+        min_bomb_bytes: usize,
+        max_ratio: usize,
+    },
+}
+
+/// Outcome of [`DecompressionBudget::decode_stream`] after filter validation and budget charging.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StreamDecode<'a> {
+    /// Stream decoded (or borrowed directly when unfiltered) and charged against the budget.
+    Decoded(Cow<'a, [u8]>),
+    /// Stream used an unsupported single filter or failed inside the decoder (already charged).
+    Skipped,
+    /// Stream exceeded its per-stream ceiling without exhausting the document budget (for
+    /// [`StreamCap::Hard`], charging is skipped so the caller can abort).
+    OverLocalCap,
+}
+
 /// Cumulative whole-document decompression allowance shared across page content and font stream
 /// decoders.
 #[derive(Clone, Copy)]
@@ -173,19 +227,92 @@ impl DecompressionBudget {
         Self { remaining: limit }
     }
 
-    /// Returns the remaining decompression allowance in bytes.
-    pub(super) const fn remaining(self) -> usize {
-        self.remaining
-    }
-
     /// Returns `true` when zero allowance remains.
     pub(super) const fn is_exhausted(self) -> bool {
         self.remaining == 0
     }
 
-    /// Deducts `bytes` for a decoded or probed payload; zeroes the budget and returns `false` if
-    /// `bytes` exceeds the remaining allowance.
-    pub(super) const fn charge(&mut self, bytes: usize) -> bool {
+    /// Validates `stream`'s filter chain, decodes it under `cap`, and charges work against this
+    /// whole-document budget.
+    pub(super) fn decode_stream<'a>(
+        &mut self,
+        stream: &'a Stream,
+        kind: PdfStreamKind,
+        cap: StreamCap,
+    ) -> ExtractResult<StreamDecode<'a>> {
+        let (local_cap, decode_limit, bomb_check, is_hard) = match cap {
+            StreamCap::Hard(limit) => (limit, limit, None, true),
+            StreamCap::Soft(limit) => (limit, limit.min(self.remaining), None, false),
+            StreamCap::SoftWithBombRatio {
+                limit,
+                min_bomb_bytes,
+                max_ratio,
+            } => (
+                limit,
+                limit.min(self.remaining),
+                Some((min_bomb_bytes, max_ratio)),
+                false,
+            ),
+        };
+        // Check `local_cap` before `is_exhausted()` so callers treat a full per-page ceiling as
+        // `PageTooDense` rather than `BudgetExhausted` when both reach zero simultaneously.
+        if local_cap == 0 {
+            return Ok(StreamDecode::OverLocalCap);
+        }
+        if self.is_exhausted() {
+            return Err(ExtractStop::BudgetExhausted);
+        }
+
+        match decode_stream_bounded(stream, decode_limit) {
+            BoundedStreamDecode::Decoded {
+                bytes,
+                bytes_charged,
+            } => {
+                if !self.charge(bytes_charged) {
+                    return Err(ExtractStop::BudgetExhausted);
+                }
+                Ok(StreamDecode::Decoded(bytes))
+            }
+            BoundedStreamDecode::DecompressionLimitExceeded { probed_bytes } => {
+                if is_hard {
+                    return Ok(StreamDecode::OverLocalCap);
+                }
+                if let Some((min_bomb_bytes, max_ratio)) = bomb_check
+                    && probed_bytes >= min_bomb_bytes
+                    && probed_bytes > stream.content.len().saturating_mul(max_ratio)
+                {
+                    return Err(PageLimitViolation::ContentDecompressionBomb {
+                        stream_limit: decode_limit,
+                        max_ratio,
+                    }
+                    .into());
+                }
+                if !self.charge_error(probed_bytes) {
+                    return Err(ExtractStop::BudgetExhausted);
+                }
+                Ok(StreamDecode::OverLocalCap)
+            }
+            BoundedStreamDecode::RawLimitExceeded { raw_bytes } => {
+                if is_hard || raw_bytes > local_cap {
+                    return Ok(StreamDecode::OverLocalCap);
+                }
+                let _ = self.charge(raw_bytes);
+                Err(ExtractStop::BudgetExhausted)
+            }
+            BoundedStreamDecode::DisallowedFilterChain => {
+                Err(PageLimitViolation::DisallowedFilterChain { kind }.into())
+            }
+            BoundedStreamDecode::UnsupportedFilter => Ok(StreamDecode::Skipped),
+            BoundedStreamDecode::DecodeError { bytes_charged } => {
+                if !self.charge_error(bytes_charged) {
+                    return Err(ExtractStop::BudgetExhausted);
+                }
+                Ok(StreamDecode::Skipped)
+            }
+        }
+    }
+
+    const fn charge(&mut self, bytes: usize) -> bool {
         if bytes > self.remaining {
             self.remaining = 0;
             return false;
@@ -194,78 +321,9 @@ impl DecompressionBudget {
         true
     }
 
-    /// Deducts `bytes` after a decode error or cap hit; returns `false` when the remaining
-    /// allowance reaches zero.
-    pub(super) const fn charge_error(&mut self, bytes: usize) -> bool {
+    const fn charge_error(&mut self, bytes: usize) -> bool {
         self.remaining = self.remaining.saturating_sub(bytes);
         self.remaining > 0
-    }
-}
-
-/// Outcome of decoding a PDF stream under an explicit output byte ceiling and strict filter-chain
-/// validation.
-pub(super) enum BoundedStreamDecode<'a> {
-    /// Stream decoded (or borrowed directly when unfiltered) within `limit`.
-    Decoded {
-        bytes: Cow<'a, [u8]>,
-        bytes_charged: usize,
-    },
-    /// Filtered stream exceeded `limit` bytes during decompression.
-    DecompressionLimitExceeded { probed_bytes: usize },
-    /// Unfiltered stream exceeded `limit` bytes in an O(1) length check without copying.
-    RawLimitExceeded { raw_bytes: usize },
-    /// Single unsupported filter (for example `/Crypt` or an image codec).
-    UnsupportedFilter,
-    /// Disallowed multi-filter chain (anything other than `[ASCIIHex|ASCII85, Decompressor]`).
-    DisallowedFilterChain,
-    /// Validated compressed stream failed inside the decoder.
-    DecodeError { bytes_charged: usize },
-}
-
-/// Validates a stream's `/Filter` pipeline up front and decodes it within `limit` bytes.
-///
-/// Unfiltered streams borrow `&stream.content` without copying and still honor `limit`. Filtered
-/// streams allow only single supported filters and ISO 32000-1 ASCII-armor + decompressor pairs
-/// (`[ASCIIHexDecode|ASCII85Decode, FlateDecode|BrotliDecode|LZWDecode|RunLengthDecode]`).
-pub(super) fn decode_stream_bounded(stream: &Stream, limit: usize) -> BoundedStreamDecode<'_> {
-    let filters = match stream.filters() {
-        Ok(filters) if !filters.is_empty() => filters,
-        _ => {
-            if stream.content.len() > limit {
-                return BoundedStreamDecode::RawLimitExceeded {
-                    raw_bytes: stream.content.len(),
-                };
-            }
-            return BoundedStreamDecode::Decoded {
-                bytes: Cow::Borrowed(&stream.content),
-                bytes_charged: stream.content.len(),
-            };
-        }
-    };
-
-    match classify_filter_chain(&filters) {
-        FilterChainPolicy::Allowed => {}
-        FilterChainPolicy::UnsupportedSingle => return BoundedStreamDecode::UnsupportedFilter,
-        FilterChainPolicy::DisallowedChain => return BoundedStreamDecode::DisallowedFilterChain,
-    }
-
-    let min_work = stream.content.len().min(limit);
-    match stream.get_plain_content_with_limit(limit) {
-        Ok(bytes) => {
-            let bytes_charged = bytes.len().max(min_work);
-            BoundedStreamDecode::Decoded {
-                bytes: Cow::Owned(bytes),
-                bytes_charged,
-            }
-        }
-        Err(LopdfError::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
-            BoundedStreamDecode::DecompressionLimitExceeded {
-                probed_bytes: limit.saturating_add(1),
-            }
-        }
-        Err(_) => BoundedStreamDecode::DecodeError {
-            bytes_charged: min_work,
-        },
     }
 }
 
@@ -312,6 +370,66 @@ pub(super) fn resolve_array<'a>(doc: &'a Document, obj: &'a Object) -> &'a [Obje
                 _ => &[],
             }),
         _ => &[],
+    }
+}
+
+enum BoundedStreamDecode<'a> {
+    Decoded {
+        bytes: Cow<'a, [u8]>,
+        bytes_charged: usize,
+    },
+    DecompressionLimitExceeded {
+        probed_bytes: usize,
+    },
+    RawLimitExceeded {
+        raw_bytes: usize,
+    },
+    UnsupportedFilter,
+    DisallowedFilterChain,
+    DecodeError {
+        bytes_charged: usize,
+    },
+}
+
+fn decode_stream_bounded(stream: &Stream, limit: usize) -> BoundedStreamDecode<'_> {
+    let filters = match stream.filters() {
+        Ok(filters) if !filters.is_empty() => filters,
+        _ => {
+            if stream.content.len() > limit {
+                return BoundedStreamDecode::RawLimitExceeded {
+                    raw_bytes: stream.content.len(),
+                };
+            }
+            return BoundedStreamDecode::Decoded {
+                bytes: Cow::Borrowed(&stream.content),
+                bytes_charged: stream.content.len(),
+            };
+        }
+    };
+
+    match classify_filter_chain(&filters) {
+        FilterChainPolicy::Allowed => {}
+        FilterChainPolicy::UnsupportedSingle => return BoundedStreamDecode::UnsupportedFilter,
+        FilterChainPolicy::DisallowedChain => return BoundedStreamDecode::DisallowedFilterChain,
+    }
+
+    let min_work = stream.content.len().min(limit);
+    match stream.get_plain_content_with_limit(limit) {
+        Ok(bytes) => {
+            let bytes_charged = bytes.len().max(min_work);
+            BoundedStreamDecode::Decoded {
+                bytes: Cow::Owned(bytes),
+                bytes_charged,
+            }
+        }
+        Err(LopdfError::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
+            BoundedStreamDecode::DecompressionLimitExceeded {
+                probed_bytes: limit.saturating_add(1),
+            }
+        }
+        Err(_) => BoundedStreamDecode::DecodeError {
+            bytes_charged: min_work,
+        },
     }
 }
 
@@ -424,5 +542,78 @@ mod tests {
         assert!(
             matches!(converted, AdfontesError::SafetyBlock { ref reason } if reason == expected_reason)
         );
+    }
+
+    #[test]
+    fn decode_stream_honors_exact_last_byte_zero_local_cap_and_clamped_bomb_limit() {
+        let exact_stream = Stream::new(Dictionary::new(), b"abcd".to_vec());
+        let mut exact_budget = DecompressionBudget::new(4);
+        let exact_outcome = exact_budget
+            .decode_stream(
+                &exact_stream,
+                PdfStreamKind::PageContent,
+                StreamCap::Soft(16),
+            )
+            .unwrap();
+        let after_exact = exact_budget
+            .decode_stream(
+                &exact_stream,
+                PdfStreamKind::PageContent,
+                StreamCap::Soft(16),
+            )
+            .unwrap_err();
+
+        let mut zero_cap_budget = DecompressionBudget::new(16);
+        let zero_cap_outcome = zero_cap_budget
+            .decode_stream(
+                &exact_stream,
+                PdfStreamKind::PageContent,
+                StreamCap::Soft(0),
+            )
+            .unwrap();
+
+        let mut bomb_stream = Stream::new(Dictionary::new(), vec![b' '; 4 * 1024]);
+        bomb_stream.compress().unwrap();
+        let mut tight_budget = DecompressionBudget::new(1024);
+        let bomb_error = tight_budget
+            .decode_stream(
+                &bomb_stream,
+                PdfStreamKind::PageContent,
+                StreamCap::SoftWithBombRatio {
+                    limit: 8 * 1024,
+                    min_bomb_bytes: 512,
+                    max_ratio: 16,
+                },
+            )
+            .unwrap_err();
+
+        assert_eq!(exact_outcome, StreamDecode::Decoded(Cow::Borrowed(b"abcd")));
+        assert_eq!(after_exact, ExtractStop::BudgetExhausted);
+        assert_eq!(zero_cap_outcome, StreamDecode::OverLocalCap);
+        assert_eq!(
+            bomb_error,
+            ExtractStop::Limit(PageLimitViolation::ContentDecompressionBomb {
+                stream_limit: 1024,
+                max_ratio: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn decode_stream_hard_cap_within_limit_exhausts_budget_and_zero_cap_precedes_exhaustion() {
+        let stream = Stream::new(Dictionary::new(), b"abcdefgh".to_vec());
+        let mut hard_budget = DecompressionBudget::new(4);
+        let hard_outcome = hard_budget
+            .decode_stream(&stream, PdfStreamKind::ToUnicodeCmap, StreamCap::Hard(16))
+            .unwrap_err();
+
+        let mut exhausted_budget = DecompressionBudget::new(0);
+        let zero_cap_outcome = exhausted_budget
+            .decode_stream(&stream, PdfStreamKind::PageContent, StreamCap::Soft(0))
+            .unwrap();
+
+        assert_eq!(hard_outcome, ExtractStop::BudgetExhausted);
+        assert!(hard_budget.is_exhausted());
+        assert_eq!(zero_cap_outcome, StreamDecode::OverLocalCap);
     }
 }

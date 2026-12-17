@@ -23,13 +23,13 @@ mod text;
 use std::num::NonZeroU32;
 
 use self::load::load_decrypted_pdf;
-use self::object::PdfError;
+use self::object::{ExtractStop, PdfError};
 use self::outline::extract_outlines;
 use self::pages::collect_document_pages;
 pub use self::slice::slice_pdf_bytes;
 use self::text::{
-    MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES, MAX_PDF_PAGE_TEXT_BYTES, PageExtractionOutcome,
-    PdfExtractionBudget, normalize_pdf_page_text,
+    MAX_PDF_INDEX_TOTAL_DECOMPRESSED_BYTES, MAX_PDF_PAGE_TEXT_BYTES, PdfExtractionBudget,
+    normalize_pdf_page_text,
 };
 use crate::model::{AdfontesError, ExtractedPdfPage, IndexedPdf, IndexedPdfPage};
 
@@ -106,20 +106,18 @@ fn index_pdf_bytes_with_limits(bytes: &[u8], limits: IndexLimits) -> Result<Inde
             pages.push(IndexedPdfPage::Unindexed(page_nz));
             continue;
         }
-        let raw_text = match extraction_budget
-            .extract_page_for_index(&doc, page_id)
-            .map_err(|violation| violation.on_page(page_number))?
-        {
-            PageExtractionOutcome::Extracted(text) => text,
-            PageExtractionOutcome::PageTooDense => {
+        let raw_text = match extraction_budget.extract_page(&doc, page_id) {
+            Ok(text) => text,
+            Err(ExtractStop::PageTooDense) => {
                 pages.push(IndexedPdfPage::Unindexed(page_nz));
                 continue;
             }
-            PageExtractionOutcome::BudgetExhausted => {
+            Err(ExtractStop::BudgetExhausted) => {
                 decompression_exhausted = true;
                 pages.push(IndexedPdfPage::Unindexed(page_nz));
                 continue;
             }
+            Err(ExtractStop::Limit(violation)) => return Err(violation.on_page(page_number)),
         };
         let normalized = normalize_pdf_page_text(&raw_text, MAX_PDF_PAGE_TEXT_BYTES);
         if normalized.len() > remaining_text_bytes {

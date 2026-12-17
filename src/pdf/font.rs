@@ -19,8 +19,8 @@ use self::encoding::{
 use self::metrics::{FontMetrics, MAX_DOC_FONT_WIDTH_WORK, parse_font_metrics};
 use super::cmap::{CmapTargetTooLong, ForwardToUnicodeCMap, MAX_CMAP_TARGET_UTF16_UNITS};
 use super::object::{
-    BoundedStreamDecode, DecompressionBudget, MAX_PARENT_TREE_DEPTH, PageLimitViolation,
-    PdfStreamKind, decode_stream_bounded, resolve_dictionary,
+    DecompressionBudget, ExtractResult, MAX_PARENT_TREE_DEPTH, PageLimitViolation, PdfStreamKind,
+    StreamCap, StreamDecode, resolve_dictionary,
 };
 
 pub(super) const MAX_PDF_CMAP_BYTES: usize = 1024 * 1024;
@@ -35,14 +35,6 @@ const MAX_TYPE1_FONTFILE_BYTES: usize = 256 * 1024;
 const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_PAGE_FONTS: usize = 256;
 const MAX_PAGE_FONT_SLOTS: usize = 1_024;
-
-/// Outcome of a PDF font/encoding load bounded by a whole-document [`DecompressionBudget`].
-pub(super) enum Budgeted<T> {
-    /// Load completed cleanly within the remaining decompression budget.
-    Ready(T),
-    /// Load exhausted the remaining whole-document decompression budget.
-    Exhausted,
-}
 
 /// Reusable per-document caches and work budgets for resolved page fonts, shared `/ToUnicode`
 /// `CMap`s, and shared Type 1 `/FontFile` builtin encoding tables.
@@ -68,16 +60,17 @@ impl FontCache {
 
     /// Resolves up to [`MAX_PAGE_FONTS`] fonts referenced by `page_id`.
     ///
-    /// Returns [`Budgeted::Exhausted`] when loading a `/ToUnicode` `CMap` or Type 1 `/FontFile`
-    /// exhausts `doc_budget`, allowing the caller to cut off whole-document indexing cleanly.
-    /// Per-`CMap` (`1 MiB`) and disallowed multi-filter stream violations fail closed as
-    /// [`PageLimitViolation`].
+    /// Returns [`super::object::ExtractStop::BudgetExhausted`] when loading a `/ToUnicode` `CMap`
+    /// or Type 1 `/FontFile` exhausts `doc_budget`, allowing the caller to cut off whole-document
+    /// indexing cleanly. Per-`CMap` (`1 MiB`), oversized `CMap` target, and disallowed
+    /// multi-filter stream violations fail closed inside [`super::object::ExtractStop::Limit`]
+    /// carrying a [`PageLimitViolation`].
     pub(super) fn resolve_page_fonts<'a>(
         &mut self,
         doc: &'a Document,
         page_id: ObjectId,
         doc_budget: &mut DecompressionBudget,
-    ) -> Result<Budgeted<BTreeMap<&'a [u8], PageFont>>, PageLimitViolation> {
+    ) -> ExtractResult<BTreeMap<&'a [u8], PageFont>> {
         let mut fonts_by_name: BTreeMap<&'a [u8], PageFont> = BTreeMap::new();
 
         for entry in collect_page_fonts(doc, page_id) {
@@ -90,10 +83,7 @@ impl FontCache {
                 continue;
             }
 
-            let Budgeted::Ready(resolved) = self.build_page_font(doc, entry.dict, doc_budget)?
-            else {
-                return Ok(Budgeted::Exhausted);
-            };
+            let resolved = self.build_page_font(doc, entry.dict, doc_budget)?;
             if let Some(object_id) = entry.object_id
                 && self.fonts.len() < MAX_CACHE_ENTRIES
             {
@@ -104,7 +94,7 @@ impl FontCache {
             }
         }
 
-        Ok(Budgeted::Ready(fonts_by_name))
+        Ok(fonts_by_name)
     }
 
     fn build_page_font(
@@ -112,37 +102,30 @@ impl FontCache {
         doc: &Document,
         font: &Dictionary,
         doc_budget: &mut DecompressionBudget,
-    ) -> Result<Budgeted<Option<PageFont>>, PageLimitViolation> {
-        if let Ok(to_unicode_raw) = font.get(KEY_TO_UNICODE) {
-            match self.load_to_unicode_cmap(doc, to_unicode_raw, doc_budget)? {
-                Budgeted::Ready(Some(cmap)) => {
-                    let metrics = Rc::new(parse_font_metrics(
-                        doc,
-                        font,
-                        &mut self.remaining_width_work,
-                    ));
-                    return Ok(Budgeted::Ready(Some(PageFont {
-                        encoding: PageFontEncoding::ToUnicode(cmap),
-                        metrics,
-                    })));
-                }
-                Budgeted::Ready(None) => {}
-                Budgeted::Exhausted => return Ok(Budgeted::Exhausted),
-            }
+    ) -> ExtractResult<Option<PageFont>> {
+        if let Ok(to_unicode_raw) = font.get(KEY_TO_UNICODE)
+            && let Some(cmap) = self.load_to_unicode_cmap(doc, to_unicode_raw, doc_budget)?
+        {
+            let metrics = Rc::new(parse_font_metrics(
+                doc,
+                font,
+                &mut self.remaining_width_work,
+            ));
+            return Ok(Some(PageFont {
+                encoding: PageFontEncoding::ToUnicode(cmap),
+                metrics,
+            }));
         }
 
-        match self.resolve_non_cmap_encoding(doc, font, doc_budget)? {
-            Budgeted::Ready(Some(encoding)) => {
-                let metrics = Rc::new(parse_font_metrics(
-                    doc,
-                    font,
-                    &mut self.remaining_width_work,
-                ));
-                Ok(Budgeted::Ready(Some(PageFont { encoding, metrics })))
-            }
-            Budgeted::Ready(None) => Ok(Budgeted::Ready(None)),
-            Budgeted::Exhausted => Ok(Budgeted::Exhausted),
-        }
+        let Some(encoding) = self.resolve_non_cmap_encoding(doc, font, doc_budget)? else {
+            return Ok(None);
+        };
+        let metrics = Rc::new(parse_font_metrics(
+            doc,
+            font,
+            &mut self.remaining_width_work,
+        ));
+        Ok(Some(PageFont { encoding, metrics }))
     }
 
     fn load_to_unicode_cmap(
@@ -150,53 +133,35 @@ impl FontCache {
         doc: &Document,
         to_unicode_raw: &Object,
         doc_budget: &mut DecompressionBudget,
-    ) -> Result<Budgeted<Option<Rc<ForwardToUnicodeCMap>>>, PageLimitViolation> {
+    ) -> ExtractResult<Option<Rc<ForwardToUnicodeCMap>>> {
         let Ok((resolved_id, resolved_object)) = doc.dereference(to_unicode_raw) else {
-            return Ok(Budgeted::Ready(None));
+            return Ok(None);
         };
         let Object::Stream(stream) = resolved_object else {
-            return Ok(Budgeted::Ready(None));
+            return Ok(None);
         };
         if let Some(cmap_id) = resolved_id
             && let Some(cached) = self.cmaps.get(&cmap_id)
         {
-            return Ok(Budgeted::Ready(cached.as_ref().map(Rc::clone)));
-        }
-        if doc_budget.is_exhausted() {
-            return Ok(Budgeted::Exhausted);
+            return Ok(cached.as_ref().map(Rc::clone));
         }
 
-        let parsed = match decode_stream_bounded(stream, MAX_PDF_CMAP_BYTES) {
-            BoundedStreamDecode::Decoded {
-                bytes,
-                bytes_charged,
-            } => {
-                if !doc_budget.charge(bytes_charged) {
-                    return Ok(Budgeted::Exhausted);
-                }
-                ForwardToUnicodeCMap::parse(&bytes)
-                    .map_err(|CmapTargetTooLong| PageLimitViolation::CmapTargetTooLong {
-                        limit: MAX_CMAP_TARGET_UTF16_UNITS,
-                    })?
-                    .map(Rc::new)
-            }
-            BoundedStreamDecode::DecompressionLimitExceeded { .. }
-            | BoundedStreamDecode::RawLimitExceeded { .. } => {
+        let parsed = match doc_budget.decode_stream(
+            stream,
+            PdfStreamKind::ToUnicodeCmap,
+            StreamCap::Hard(MAX_PDF_CMAP_BYTES),
+        )? {
+            StreamDecode::Decoded(bytes) => ForwardToUnicodeCMap::parse(&bytes)
+                .map_err(|CmapTargetTooLong| PageLimitViolation::CmapTargetTooLong {
+                    limit: MAX_CMAP_TARGET_UTF16_UNITS,
+                })?
+                .map(Rc::new),
+            StreamDecode::Skipped => None,
+            StreamDecode::OverLocalCap => {
                 return Err(PageLimitViolation::CmapTooLarge {
                     limit: MAX_PDF_CMAP_BYTES,
-                });
-            }
-            BoundedStreamDecode::DisallowedFilterChain => {
-                return Err(PageLimitViolation::DisallowedFilterChain {
-                    kind: PdfStreamKind::ToUnicodeCmap,
-                });
-            }
-            BoundedStreamDecode::UnsupportedFilter => None,
-            BoundedStreamDecode::DecodeError { bytes_charged } => {
-                if !doc_budget.charge_error(bytes_charged) {
-                    return Ok(Budgeted::Exhausted);
                 }
-                None
+                .into());
             }
         };
 
@@ -205,7 +170,7 @@ impl FontCache {
         {
             self.cmaps.insert(cmap_id, parsed.as_ref().map(Rc::clone));
         }
-        Ok(Budgeted::Ready(parsed))
+        Ok(parsed)
     }
 
     fn resolve_non_cmap_encoding(
@@ -213,11 +178,11 @@ impl FontCache {
         doc: &Document,
         font: &Dictionary,
         doc_budget: &mut DecompressionBudget,
-    ) -> Result<Budgeted<Option<PageFontEncoding>>, PageLimitViolation> {
+    ) -> ExtractResult<Option<PageFontEncoding>> {
         if let Ok(kind) = font.get_type()
             && kind != KEY_FONT
         {
-            return Ok(Budgeted::Ready(None));
+            return Ok(None);
         }
         let is_composite = font
             .get(KEY_SUBTYPE)
@@ -227,33 +192,28 @@ impl FontCache {
 
         let Ok(encoding_raw) = font.get(KEY_ENCODING) else {
             if is_composite {
-                return Ok(Budgeted::Ready(None));
+                return Ok(None);
             }
-            return match self.load_type1_builtin_encoding(doc, font, doc_budget)? {
-                Budgeted::Ready(Some(type1_table)) => Ok(Budgeted::Ready(Some(
-                    PageFontEncoding::OneByte(type1_table),
-                ))),
-                Budgeted::Ready(None) => Ok(Budgeted::Ready(Some(PageFontEncoding::OneByte(
-                    standard_one_byte_table(),
-                )))),
-                Budgeted::Exhausted => Ok(Budgeted::Exhausted),
-            };
+            let table = self
+                .load_type1_builtin_encoding(doc, font, doc_budget)?
+                .unwrap_or_else(standard_one_byte_table);
+            return Ok(Some(PageFontEncoding::OneByte(table)));
         };
 
         let Ok((_, encoding_object)) = doc.dereference(encoding_raw) else {
-            return Ok(Budgeted::Ready(default_simple_encoding(is_composite)));
+            return Ok(default_simple_encoding(is_composite));
         };
 
         match encoding_object {
-            Object::Name(name) => Ok(Budgeted::Ready(resolve_named_encoding(name, is_composite))),
+            Object::Name(name) => Ok(resolve_named_encoding(name, is_composite)),
             Object::Dictionary(encoding_table) => {
                 if is_composite {
-                    return Ok(Budgeted::Ready(None));
+                    return Ok(None);
                 }
                 if let Ok(kind) = encoding_table.get_type()
                     && kind != KEY_ENCODING
                 {
-                    return Ok(Budgeted::Ready(default_simple_encoding(false)));
+                    return Ok(default_simple_encoding(false));
                 }
                 let base_table = if let Some(table) = encoding_table
                     .get(b"BaseEncoding")
@@ -263,12 +223,8 @@ impl FontCache {
                 {
                     table
                 } else {
-                    let Budgeted::Ready(type1_base) =
-                        self.load_type1_builtin_encoding(doc, font, doc_budget)?
-                    else {
-                        return Ok(Budgeted::Exhausted);
-                    };
-                    type1_base.unwrap_or_else(standard_one_byte_table)
+                    self.load_type1_builtin_encoding(doc, font, doc_budget)?
+                        .unwrap_or_else(standard_one_byte_table)
                 };
                 let resolved_table = match parse_encoding_differences(
                     doc,
@@ -278,11 +234,9 @@ impl FontCache {
                     Some(overrides) => Arc::new(base_table.with_overrides(overrides)),
                     None => base_table,
                 };
-                Ok(Budgeted::Ready(Some(PageFontEncoding::OneByte(
-                    resolved_table,
-                ))))
+                Ok(Some(PageFontEncoding::OneByte(resolved_table)))
             }
-            _ => Ok(Budgeted::Ready(default_simple_encoding(is_composite))),
+            _ => Ok(default_simple_encoding(is_composite)),
         }
     }
 
@@ -291,73 +245,43 @@ impl FontCache {
         doc: &Document,
         font: &Dictionary,
         doc_budget: &mut DecompressionBudget,
-    ) -> Result<Budgeted<Option<Arc<ByteGlyphTable>>>, PageLimitViolation> {
+    ) -> ExtractResult<Option<Arc<ByteGlyphTable>>> {
         let Some(subtype) = font
             .get(KEY_SUBTYPE)
             .ok()
             .and_then(|obj| obj.as_name().ok())
         else {
-            return Ok(Budgeted::Ready(None));
+            return Ok(None);
         };
         if subtype != b"Type1" && subtype != b"MMType1" {
-            return Ok(Budgeted::Ready(None));
+            return Ok(None);
         }
         let Some(descriptor) = font
             .get(KEY_FONT_DESCRIPTOR)
             .ok()
             .and_then(|obj| resolve_dictionary(doc, obj))
         else {
-            return Ok(Budgeted::Ready(None));
+            return Ok(None);
         };
         let Ok(font_file_ref) = descriptor.get(b"FontFile") else {
-            return Ok(Budgeted::Ready(None));
+            return Ok(None);
         };
         let Ok((resolved_id, Object::Stream(stream))) = doc.dereference(font_file_ref) else {
-            return Ok(Budgeted::Ready(None));
+            return Ok(None);
         };
         if let Some(file_id) = resolved_id
             && let Some(cached) = self.type1_encodings.get(&file_id)
         {
-            return Ok(Budgeted::Ready(cached.as_ref().map(Arc::clone)));
+            return Ok(cached.as_ref().map(Arc::clone));
         }
 
-        let limit = doc_budget.remaining().min(MAX_TYPE1_FONTFILE_BYTES);
-        if limit == 0 {
-            return Ok(Budgeted::Exhausted);
-        }
-        let parsed = match decode_stream_bounded(stream, limit) {
-            BoundedStreamDecode::Decoded {
-                bytes,
-                bytes_charged,
-            } => {
-                let _ = doc_budget.charge(bytes_charged);
-                parse_type1_encoding_header(&bytes).map(Arc::new)
-            }
-            BoundedStreamDecode::DecompressionLimitExceeded { probed_bytes } => {
-                if !doc_budget.charge_error(probed_bytes) {
-                    return Ok(Budgeted::Exhausted);
-                }
-                None
-            }
-            BoundedStreamDecode::RawLimitExceeded { raw_bytes } => {
-                if raw_bytes <= MAX_TYPE1_FONTFILE_BYTES {
-                    let _ = doc_budget.charge(raw_bytes);
-                    return Ok(Budgeted::Exhausted);
-                }
-                None
-            }
-            BoundedStreamDecode::DisallowedFilterChain => {
-                return Err(PageLimitViolation::DisallowedFilterChain {
-                    kind: PdfStreamKind::Type1FontFile,
-                });
-            }
-            BoundedStreamDecode::UnsupportedFilter => None,
-            BoundedStreamDecode::DecodeError { bytes_charged } => {
-                if !doc_budget.charge_error(bytes_charged) {
-                    return Ok(Budgeted::Exhausted);
-                }
-                None
-            }
+        let parsed = match doc_budget.decode_stream(
+            stream,
+            PdfStreamKind::Type1FontFile,
+            StreamCap::Soft(MAX_TYPE1_FONTFILE_BYTES),
+        )? {
+            StreamDecode::Decoded(bytes) => parse_type1_encoding_header(&bytes).map(Arc::new),
+            StreamDecode::Skipped | StreamDecode::OverLocalCap => None,
         };
         if let Some(file_id) = resolved_id
             && self.type1_encodings.len() < MAX_CACHE_ENTRIES
@@ -365,7 +289,7 @@ impl FontCache {
             self.type1_encodings
                 .insert(file_id, parsed.as_ref().map(Arc::clone));
         }
-        Ok(Budgeted::Ready(parsed))
+        Ok(parsed)
     }
 }
 

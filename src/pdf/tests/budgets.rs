@@ -5,10 +5,12 @@ use std::num::NonZeroU32;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use super::builder::{
-    build_helvetica_doc, build_inherited_multipage_pdf, extracted_pages, finish_single_page_pdf,
-    save_pdf_bytes,
+    build_cmap_bomb_pdf, build_helvetica_doc, build_inherited_multipage_pdf, extracted_pages,
+    finish_single_page_pdf, save_pdf_bytes,
 };
 use crate::model::{ExtractedPdfPage, IndexedPdfPage, PageSpan};
+use crate::pdf::font::MAX_PDF_CMAP_BYTES;
+use crate::pdf::object::{PageLimitViolation, PdfError};
 use crate::pdf::text::MAX_PDF_PAGE_DECOMPRESSED_BYTES;
 use crate::pdf::{IndexLimits, index_pdf_bytes, index_pdf_bytes_with_limits, slice_pdf_bytes};
 
@@ -185,6 +187,29 @@ fn bounds_page_font_slots_and_repeated_direct_cid_w_work_across_pages() {
     assert_eq!(texts, vec!["OK"; 10]);
 }
 
+#[test]
+fn oversized_cmap_still_fails_closed_when_remaining_budget_is_below_cmap_cap() {
+    let bytes = build_cmap_bomb_pdf();
+    let error = index_pdf_bytes_with_limits(
+        &bytes,
+        IndexLimits {
+            total_decompressed_bytes: MAX_PDF_CMAP_BYTES / 2,
+            ..IndexLimits::DEFAULT
+        },
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        PdfError::PageLimit {
+            page_number: 1,
+            violation: PageLimitViolation::CmapTooLarge {
+                limit: MAX_PDF_CMAP_BYTES
+            },
+        }
+    ));
+}
+
 fn build_dense_middle_page_pdf() -> Vec<u8> {
     let (mut doc, resources_id) = build_helvetica_doc();
     let stream_p1 = doc.add_object(Stream::new(
@@ -203,7 +228,7 @@ fn build_dense_middle_page_pdf() -> Vec<u8> {
 fn build_dense_multi_stream_trailing_compressed_pdf() -> Vec<u8> {
     let (mut doc, resources_id) = build_helvetica_doc();
     // First stream leaves only 4 KiB of headroom; second stream is a small legitimate 8 KiB
-    // highly-compressible stream (< 1 MiB) that must be treated as `TooDense`, not `SafetyBlock`.
+    // highly-compressible stream (< 1 MiB) that must be treated as `PageTooDense`, not `SafetyBlock`.
     let dense_first = vec![b' '; MAX_PDF_PAGE_DECOMPRESSED_BYTES - 4096];
     let stream_first = doc.add_object(Stream::new(Dictionary::new(), dense_first));
     let mut trailing_stream = Stream::new(Dictionary::new(), vec![b' '; 8192]);
@@ -291,7 +316,7 @@ fn build_huge_raw_stream_followed_by_clean_pdf() -> Vec<u8> {
 
 fn build_compressed_too_dense_pages_pdf() -> Vec<u8> {
     let (mut doc_dense, resources_dense) = build_helvetica_doc();
-    // ~8x compressed payload (> 8 MiB decompressed, well below 64x bomb ratio) hits TooDense.
+    // ~8x compressed payload (> 8 MiB decompressed, well below 64x bomb ratio) hits PageTooDense.
     let dense_bytes =
         build_low_ratio_compressible_bytes(1024 * 1024, MAX_PDF_PAGE_DECOMPRESSED_BYTES + 4096);
     let mut compressed_dense = Stream::new(Dictionary::new(), dense_bytes);
