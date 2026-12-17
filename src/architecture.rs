@@ -159,7 +159,7 @@ define_architecture! {
         tex      => [markdown],
     }),
     /// Keyless scholarly retrieval waterfalls and format dispatch (`resolve`).
-    Resolve      => [Extract, Transport, Model] (owns_external: ["tokio"]) (modules: {
+    Resolve      => [Extract, Pdf, Transport, Model] (owns_external: ["tokio"]) (modules: {
         providers    => [],
         content      => [],
         config       => [],

@@ -27,7 +27,7 @@ pub use self::sandbox::{StagingPolicy, ValidatedStagingPlan, validate_staging_di
 use crate::model::{
     AdfontesError, ExtractedDocument, ExtractedPayload, PageSpan, ParsedTarget, WorkMetadata,
 };
-use crate::pdf::{index_pdf_bytes, slice_pdf_bytes};
+use crate::pdf::slice_pdf_bytes;
 
 /// Final staged result returned by the `Stage` pipeline to `App`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,17 +64,17 @@ impl ValidatedStagingPlan {
     /// with per-file atomic (`0600`) writes and builds its bounded (`<= 3,600 B`) navigation
     /// manifest.
     ///
-    /// For PDF payloads, validates, indexes, and prepares any companion `<slug>.extracted.md` text
-    /// file in memory before creating directories or writing files, removes any stale companion
-    /// `<slug>.extracted.md` when re-staging a scanned PDF over an earlier readable copy, and
-    /// removes any stale `<slug>.pages.md` when `include_pdf_index` is `false`.
+    /// For PDF payloads (already validated and indexed during resolution), prepares any companion
+    /// `<slug>.extracted.md` text file and [`crate::model::PdfIndex`] in memory and drops raw
+    /// extracted page text before creating directories or writing files, removes any stale
+    /// companion `<slug>.extracted.md` when re-staging a scanned PDF over an earlier readable copy,
+    /// and removes any stale `<slug>.pages.md` when `include_pdf_index` is `false`.
     ///
     /// # Errors
     ///
     /// Returns [`AdfontesError::SafetyBlock`] if directory materialization detects a symlink/UID
-    /// violation or if a PDF exceeds decompression or `CMap` bounds, [`AdfontesError::Extraction`]
-    /// if PDF indexing fails, or [`AdfontesError::Io`] on local filesystem write or stale-file
-    /// cleanup failures.
+    /// violation, or [`AdfontesError::Io`] on local filesystem write or stale-file cleanup
+    /// failures.
     pub fn stage_document(
         &self,
         target: &ParsedTarget,
@@ -101,12 +101,11 @@ impl ValidatedStagingPlan {
             }
             ExtractedPayload::Pdf {
                 bytes,
+                indexed,
                 fallback_skips,
             } => {
-                // Validate, index, and prepare companion Markdown in memory before creating
-                // directories or writing any files to disk so corrupt, encrypted, or bomb PDFs
-                // never touch disk.
-                let indexed = index_pdf_bytes(&bytes)?;
+                // Prepare companion Markdown and compact page index in memory (dropping extracted
+                // page text via `build_pdf_index`) before materializing directories or writing.
                 let prepared_text =
                     prepare_indexed_pdf_text(doc.metadata.title.as_deref(), &indexed);
                 let pdf_index = build_pdf_index(indexed);
@@ -265,11 +264,25 @@ mod tests {
         ExtractedPdfPage, IndexedPdf, IndexedPdfPage, PdfIndex, PdfOutlineEntry, PdfPageSummary,
         PdfPageText, TextFormat, WorkMetadata,
     };
-    use crate::pdf::{build_test_cmap_bomb_pdf, build_test_pdf};
+    use crate::pdf::{build_test_cmap_bomb_pdf, build_test_pdf, index_pdf_bytes};
 
     fn assert_owner_only_file(path: &Path) {
         let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    fn pdf_doc(bytes: Vec<u8>, metadata: WorkMetadata) -> ExtractedDocument {
+        let indexed = index_pdf_bytes(&bytes).unwrap();
+        let raw_bytes_fetched = bytes.len();
+        ExtractedDocument {
+            metadata,
+            payload: ExtractedPayload::Pdf {
+                bytes,
+                indexed,
+                fallback_skips: Vec::new(),
+            },
+            raw_bytes_fetched,
+        }
     }
 
     fn stage_document(
@@ -294,14 +307,7 @@ mod tests {
         let pdf_bytes =
             build_test_pdf(&["1 Introduction", "2 Method", "3 Derivation", "4 Conclusion"]);
         let target = ParsedTarget::parse("2409.13740v1").unwrap();
-        let doc = ExtractedDocument {
-            metadata: WorkMetadata::default(),
-            payload: ExtractedPayload::Pdf {
-                bytes: pdf_bytes.clone(),
-                fallback_skips: Vec::new(),
-            },
-            raw_bytes_fetched: pdf_bytes.len(),
-        };
+        let doc = pdf_doc(pdf_bytes, WorkMetadata::default());
 
         let staged = stage_document(&target, doc, Some(&out_dir), true, &policy).unwrap();
         let StagedOutcome::Pdf {
@@ -342,14 +348,7 @@ mod tests {
         .unwrap();
         let staged_a = stage_document(
             &target_a,
-            ExtractedDocument {
-                metadata: WorkMetadata::default(),
-                payload: ExtractedPayload::Pdf {
-                    bytes: pdf_bytes.clone(),
-                    fallback_skips: Vec::new(),
-                },
-                raw_bytes_fetched: pdf_bytes.len(),
-            },
+            pdf_doc(pdf_bytes.clone(), WorkMetadata::default()),
             Some(&out_dir),
             false,
             &policy,
@@ -357,14 +356,7 @@ mod tests {
         .unwrap();
         let staged_b = stage_document(
             &target_b,
-            ExtractedDocument {
-                metadata: WorkMetadata::default(),
-                payload: ExtractedPayload::Pdf {
-                    bytes: pdf_bytes.clone(),
-                    fallback_skips: Vec::new(),
-                },
-                raw_bytes_fetched: pdf_bytes.len(),
-            },
+            pdf_doc(pdf_bytes, WorkMetadata::default()),
             Some(&out_dir),
             false,
             &policy,
@@ -397,26 +389,6 @@ mod tests {
         );
         assert!(slice_a.slice_pdf_path.is_file());
         assert!(slice_b.slice_pdf_path.is_file());
-    }
-
-    #[test]
-    fn corrupt_pdf_leaves_no_persisted_file_in_staging_dir() {
-        let sandbox = TestSandbox::new();
-        let policy = sandbox.policy();
-        let out_dir = sandbox.path().join("corrupt-pdf");
-        let doc = ExtractedDocument {
-            metadata: WorkMetadata::default(),
-            payload: ExtractedPayload::Pdf {
-                bytes: b"%PDF-1.5\nnot actually a valid pdf".to_vec(),
-                fallback_skips: Vec::new(),
-            },
-            raw_bytes_fetched: 33,
-        };
-        let target = ParsedTarget::parse("https://example.org/broken.pdf").unwrap();
-
-        let failure = stage_document(&target, doc, Some(&out_dir), true, &policy).unwrap_err();
-        assert!(matches!(failure, AdfontesError::Extraction { .. }));
-        assert!(!out_dir.exists());
     }
 
     #[test]
@@ -463,17 +435,13 @@ mod tests {
         let page2 = "2. Modeling a test with uncertain sensitivity and specificity in hierarchical studies.";
         let pdf_bytes = build_test_pdf(&[page1, page2]);
         let target = ParsedTarget::parse("0710.5005").unwrap();
-        let doc = ExtractedDocument {
-            metadata: WorkMetadata {
+        let doc = pdf_doc(
+            pdf_bytes,
+            WorkMetadata {
                 title: Some("Preprint Study".to_owned()),
                 ..WorkMetadata::default()
             },
-            payload: ExtractedPayload::Pdf {
-                bytes: pdf_bytes.clone(),
-                fallback_skips: Vec::new(),
-            },
-            raw_bytes_fetched: pdf_bytes.len(),
-        };
+        );
 
         let staged = stage_document(&target, doc, Some(&out_dir), true, &policy).unwrap();
         let StagedOutcome::Pdf {
@@ -508,14 +476,7 @@ mod tests {
         let policy = sandbox.policy();
         let pdf_bytes = build_test_pdf(&["   ", ""]);
         let target = ParsedTarget::parse("https://example.org/scan.pdf").unwrap();
-        let doc = ExtractedDocument {
-            metadata: WorkMetadata::default(),
-            payload: ExtractedPayload::Pdf {
-                bytes: pdf_bytes.clone(),
-                fallback_skips: Vec::new(),
-            },
-            raw_bytes_fetched: pdf_bytes.len(),
-        };
+        let doc = pdf_doc(pdf_bytes, WorkMetadata::default());
 
         let staged = stage_document(&target, doc, Some(&out_dir), true, &policy).unwrap();
         let StagedOutcome::Pdf { text_summary, .. } = staged.outcome else {
@@ -548,14 +509,7 @@ mod tests {
 
         let first = stage_document(
             &target,
-            ExtractedDocument {
-                metadata: WorkMetadata::default(),
-                payload: ExtractedPayload::Pdf {
-                    bytes: readable_pdf.clone(),
-                    fallback_skips: Vec::new(),
-                },
-                raw_bytes_fetched: readable_pdf.len(),
-            },
+            pdf_doc(readable_pdf, WorkMetadata::default()),
             Some(&out_dir),
             false,
             &policy,
@@ -572,14 +526,7 @@ mod tests {
 
         let second = stage_document(
             &target,
-            ExtractedDocument {
-                metadata: WorkMetadata::default(),
-                payload: ExtractedPayload::Pdf {
-                    bytes: scanned_pdf.clone(),
-                    fallback_skips: Vec::new(),
-                },
-                raw_bytes_fetched: scanned_pdf.len(),
-            },
+            pdf_doc(scanned_pdf, WorkMetadata::default()),
             Some(&out_dir),
             false,
             &policy,
@@ -612,14 +559,7 @@ mod tests {
         let target = ParsedTarget::parse("2409.13740v1").unwrap();
         let staged = stage_document(
             &target,
-            ExtractedDocument {
-                metadata: WorkMetadata::default(),
-                payload: ExtractedPayload::Pdf {
-                    bytes: pdf_bytes.clone(),
-                    fallback_skips: Vec::new(),
-                },
-                raw_bytes_fetched: pdf_bytes.len(),
-            },
+            pdf_doc(pdf_bytes, WorkMetadata::default()),
             Some(&out_dir),
             false,
             &policy,
@@ -665,14 +605,7 @@ mod tests {
         let target = ParsedTarget::parse("https://example.org/scan-slice.pdf").unwrap();
         let staged = stage_document(
             &target,
-            ExtractedDocument {
-                metadata: WorkMetadata::default(),
-                payload: ExtractedPayload::Pdf {
-                    bytes: pdf_bytes.clone(),
-                    fallback_skips: Vec::new(),
-                },
-                raw_bytes_fetched: pdf_bytes.len(),
-            },
+            pdf_doc(pdf_bytes, WorkMetadata::default()),
             Some(&out_dir),
             false,
             &policy,
@@ -742,14 +675,7 @@ mod tests {
 
         let first = stage_document(
             &target,
-            ExtractedDocument {
-                metadata: WorkMetadata::default(),
-                payload: ExtractedPayload::Pdf {
-                    bytes: readable_pdf.clone(),
-                    fallback_skips: Vec::new(),
-                },
-                raw_bytes_fetched: readable_pdf.len(),
-            },
+            pdf_doc(readable_pdf, WorkMetadata::default()),
             Some(&out_dir),
             false,
             &policy,
@@ -772,14 +698,7 @@ mod tests {
 
         let _ = stage_document(
             &target,
-            ExtractedDocument {
-                metadata: WorkMetadata::default(),
-                payload: ExtractedPayload::Pdf {
-                    bytes: scanned_pdf.clone(),
-                    fallback_skips: Vec::new(),
-                },
-                raw_bytes_fetched: scanned_pdf.len(),
-            },
+            pdf_doc(scanned_pdf, WorkMetadata::default()),
             Some(&out_dir),
             false,
             &policy,
@@ -809,14 +728,7 @@ mod tests {
 
         let first = stage_document(
             &target,
-            ExtractedDocument {
-                metadata: WorkMetadata::default(),
-                payload: ExtractedPayload::Pdf {
-                    bytes: pdf_bytes.clone(),
-                    fallback_skips: Vec::new(),
-                },
-                raw_bytes_fetched: pdf_bytes.len(),
-            },
+            pdf_doc(pdf_bytes.clone(), WorkMetadata::default()),
             Some(&out_dir),
             true,
             &policy,
@@ -833,14 +745,7 @@ mod tests {
 
         let second = stage_document(
             &target,
-            ExtractedDocument {
-                metadata: WorkMetadata::default(),
-                payload: ExtractedPayload::Pdf {
-                    bytes: pdf_bytes.clone(),
-                    fallback_skips: Vec::new(),
-                },
-                raw_bytes_fetched: pdf_bytes.len(),
-            },
+            pdf_doc(pdf_bytes, WorkMetadata::default()),
             Some(&out_dir),
             false,
             &policy,

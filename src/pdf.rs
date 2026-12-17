@@ -62,6 +62,13 @@ pub fn build_test_cmap_bomb_pdf() -> Vec<u8> {
     tests::builder::build_cmap_bomb_pdf()
 }
 
+/// Builds a synthetic password-encrypted PDF with an inline `/Encrypt` dictionary for tests.
+#[cfg(test)]
+#[must_use]
+pub fn build_test_encrypted_pdf() -> Vec<u8> {
+    tests::builder::build_encrypted_pdf()
+}
+
 fn index_pdf_bytes_with_budget(
     bytes: &[u8],
     max_indexed_pages: usize,

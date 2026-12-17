@@ -15,6 +15,7 @@ use super::{MockResolverEnv, front_only_jats, http_client_for, resolver_config_f
 use crate::model::{
     AdfontesError, ExtractedPayload, ParsedTarget, PdfByteLimit, TextFormat, UnavailableReason,
 };
+use crate::pdf::build_test_pdf;
 use crate::resolve::resolve_target;
 
 #[tokio::test(flavor = "current_thread")]
@@ -335,10 +336,10 @@ async fn landing_pool_recovers_open_access_html_and_pdf_across_distinct_candidat
         .await;
     Mock::given(method("GET"))
         .and(path("/repo/paper.pdf"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            b"%PDF-1.7\n%mock-landing-pdf\n".as_slice(),
-            "application/pdf",
-        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(build_test_pdf(&["mock-landing-pdf"]), "application/pdf"),
+        )
         .mount(env.server())
         .await;
 

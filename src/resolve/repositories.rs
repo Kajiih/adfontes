@@ -20,6 +20,7 @@ use crate::model::{
     AdfontesError, ArxivId, Doi, HttpUrl, PmcId, Pmid, RfcNumber, ScholarlyId, TextFormat,
     WorkMetadata,
 };
+use crate::pdf::index_pdf_bytes;
 
 pub(super) const ENDPOINT_ARXIV_HTML: &str = "arxiv-html";
 pub(super) const ENDPOINT_AR5IV: &str = "ar5iv";
@@ -214,14 +215,27 @@ async fn try_arxiv_source_endpoint(
     {
         if is_pdf_response(&resp) {
             let raw_bytes_fetched = resp.body.len();
-            session.record_structured_skip(ENDPOINT_ARXIV_SRC, "PDF-only archive");
-            session.record_deferred_fallback(DeferredFallback::Pdf(ResolvedPdf {
-                origin: origin.clone(),
-                bytes: resp.body,
-                source_url: resp.final_url,
-                raw_bytes_fetched,
-            }));
-            cached_pdf = true;
+            match index_pdf_bytes(&resp.body) {
+                Ok(indexed) => {
+                    session.record_structured_skip(ENDPOINT_ARXIV_SRC, "PDF-only archive");
+                    session.record_deferred_fallback(DeferredFallback::Pdf(ResolvedPdf {
+                        origin: origin.clone(),
+                        bytes: resp.body,
+                        indexed,
+                        source_url: resp.final_url,
+                        raw_bytes_fetched,
+                    }));
+                    cached_pdf = true;
+                }
+                Err(error) => {
+                    let recoverable = error.into_recoverable()?;
+                    session.mark_upstream_error();
+                    session.record_structured_skip(
+                        ENDPOINT_ARXIV_SRC,
+                        concise_error_detail(&recoverable),
+                    );
+                }
+            }
         } else {
             match extract_arxiv_source_archive(&resp.body) {
                 Ok(extracted) if extracted.markdown.len() >= MIN_FULLTEXT_CHARS => {

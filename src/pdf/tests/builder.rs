@@ -127,6 +127,29 @@ pub(in crate::pdf) fn build_inherited_multipage_pdf(page_texts: &[&str]) -> Vec<
     save_pdf_bytes(&mut doc)
 }
 
+/// Builds a synthetic password-encrypted PDF with an inline `/Encrypt` trailer dictionary.
+pub(in crate::pdf) fn build_encrypted_pdf() -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"Pages".to_vec())),
+        ("Kids", Object::Array(vec![])),
+        ("Count", Object::Integer(0)),
+    ]));
+    let catalog = doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"Catalog".to_vec())),
+        ("Pages", Object::Reference(pages_id)),
+    ]));
+    doc.trailer.set("Root", Object::Reference(catalog));
+    doc.trailer.set(
+        "Encrypt",
+        Object::Dictionary(Dictionary::from_iter([
+            ("Filter", Object::Name(b"Standard".to_vec())),
+            ("V", Object::Integer(2)),
+        ])),
+    );
+    save_pdf_bytes(&mut doc)
+}
+
 /// Builds a synthetic PDF containing a compressed `/ToUnicode` `CMap` bomb.
 pub(in crate::pdf) fn build_cmap_bomb_pdf() -> Vec<u8> {
     let mut doc = Document::with_version("1.5");

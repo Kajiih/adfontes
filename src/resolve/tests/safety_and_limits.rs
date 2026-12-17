@@ -13,6 +13,7 @@ use crate::model::{
     AdfontesError, ExtractedPayload, ParsedTarget, PayloadSizeLimit, PdfByteLimit, TextFormat,
     UnavailableReason,
 };
+use crate::pdf::{build_test_cmap_bomb_pdf, build_test_encrypted_pdf, build_test_pdf};
 use crate::resolve::resolve_target;
 use crate::resolve::session::MAX_WATERFALL_HTTP_REQUESTS;
 use crate::transport::{HttpClient, TransportConfig};
@@ -152,11 +153,11 @@ async fn waterfall_skips_oversized_oa_pdf_mirror_and_uses_next_mirror() {
         .respond_with(ResponseTemplate::new(200).set_body_raw(oversized_pdf, "application/pdf"))
         .mount(env.server())
         .await;
+    let compact_pdf = build_test_pdf(&["compact-mirror-bytes"]);
     Mock::given(method("GET"))
         .and(path("/compact.pdf"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw(b"%PDF-1.5\ncompact-mirror-bytes", "application/pdf"),
+            ResponseTemplate::new(200).set_body_raw(compact_pdf.clone(), "application/pdf"),
         )
         .mount(env.server())
         .await;
@@ -173,7 +174,7 @@ async fn waterfall_skips_oversized_oa_pdf_mirror_and_uses_next_mirror() {
 
     assert!(matches!(
         doi_doc.payload,
-        ExtractedPayload::Pdf { ref bytes, .. } if bytes == b"%PDF-1.5\ncompact-mirror-bytes"
+        ExtractedPayload::Pdf { ref bytes, .. } if bytes == &compact_pdf
     ));
     assert!(matches!(
         direct_failure,
@@ -203,8 +204,10 @@ async fn scholarly_waterfalls_surface_payload_too_large_when_only_oa_pdf_exceeds
         </feed>
     "#};
     let env = MockResolverEnv::start().await;
-    let mut oversized_pdf = b"%PDF-1.7\n".to_vec();
-    oversized_pdf.resize(1_048_577, b'0');
+    let oversized_body = "x".repeat(1_048_576);
+    let oversized_pdf = build_test_pdf(&[&oversized_body]);
+    let oversized_len = oversized_pdf.len();
+    let oversized_len_u64 = u64::try_from(oversized_len).unwrap();
     Mock::given(method("GET"))
         .and(path_regex("^/api/query"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(atom, "application/xml"))
@@ -257,10 +260,10 @@ async fn scholarly_waterfalls_surface_payload_too_large_when_only_oa_pdf_exceeds
     assert!(matches!(
         error,
         AdfontesError::PayloadTooLarge {
-            declared_bytes: Some(1_048_577),
+            declared_bytes: Some(declared),
             limit: PayloadSizeLimit::Pdf(limit),
             ..
-        } if limit == one_mib
+        } if declared == oversized_len_u64 && limit == one_mib
     ));
     assert!(
         error
@@ -269,7 +272,7 @@ async fn scholarly_waterfalls_surface_payload_too_large_when_only_oa_pdf_exceeds
     );
     assert!(matches!(
         retried.payload,
-        ExtractedPayload::Pdf { ref bytes, .. } if bytes.len() == 1_048_577
+        ExtractedPayload::Pdf { ref bytes, .. } if bytes.len() == oversized_len
     ));
 }
 
@@ -515,7 +518,7 @@ async fn arxiv_atom_and_tex_safety_blocks_abort_without_fallback() {
         .and(path("/pdf/2409.13741.pdf"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_raw(b"%PDF-1.7\n%fallback-pdf".as_slice(), "application/pdf"),
+                .set_body_raw(build_test_pdf(&["fallback-pdf"]), "application/pdf"),
         )
         .mount(env.server())
         .await;
@@ -765,7 +768,7 @@ async fn arxiv_falls_back_to_pdf_on_unamplified_oversized_tex_and_blocks_bomb() 
         .and(path_regex(r"^/pdf/2409\.1375[01]\.pdf$"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_raw(b"%PDF-1.7\n%fallback-pdf".as_slice(), "application/pdf"),
+                .set_body_raw(build_test_pdf(&["fallback-pdf"]), "application/pdf"),
         )
         .mount(env.server())
         .await;
@@ -789,6 +792,295 @@ async fn arxiv_falls_back_to_pdf_on_unamplified_oversized_tex_and_blocks_bomb() 
         bomb_error,
         AdfontesError::SafetyBlock { ref reason } if reason.contains("8x amplification limit")
     ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_url_rejects_corrupt_and_bomb_pdfs() {
+    let env = MockResolverEnv::start().await;
+    Mock::given(method("GET"))
+        .and(path("/corrupt.pdf"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(b"%PDF-1.7\nnot valid".as_slice(), "application/pdf"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/bomb.pdf"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(build_test_cmap_bomb_pdf(), "application/pdf"),
+        )
+        .mount(env.server())
+        .await;
+
+    let corrupt_error = env
+        .resolve(&format!("{}/corrupt.pdf", env.uri()))
+        .await
+        .unwrap_err();
+    let bomb_error = env
+        .resolve(&format!("{}/bomb.pdf", env.uri()))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(corrupt_error, AdfontesError::Extraction { .. }));
+    assert!(matches!(bomb_error, AdfontesError::SafetyBlock { .. }));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn oa_pdf_pool_skips_unreadable_pdfs_and_reports_corrupt_only_as_unavailable() {
+    let env = MockResolverEnv::start().await;
+    let valid_pdf = build_test_pdf(&["Recovered mirror body text"]);
+    env.mount_json(&[
+        (
+            "/openalex/works/https://doi.org/10.1000/unreadable-mirrors",
+            json!({
+                "title": "Mirror Recovery",
+                "locations": [
+                    { "is_oa": true, "pdf_url": format!("{}/corrupt.pdf", env.uri()) },
+                    { "is_oa": true, "pdf_url": format!("{}/encrypted.pdf", env.uri()) },
+                    { "is_oa": true, "pdf_url": format!("{}/valid.pdf", env.uri()) }
+                ]
+            }),
+        ),
+        (
+            "/openalex/works/https://doi.org/10.1000/corrupt-only-pdf",
+            json!({
+                "title": "Only Corrupt PDF",
+                "locations": [
+                    { "is_oa": true, "pdf_url": format!("{}/corrupt.pdf", env.uri()) }
+                ]
+            }),
+        ),
+    ])
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/corrupt.pdf"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(b"%PDF-1.7\nnot valid".as_slice(), "application/pdf"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/encrypted.pdf"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(build_test_encrypted_pdf(), "application/pdf"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/valid.pdf"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(valid_pdf.clone(), "application/pdf"))
+        .mount(env.server())
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(10)
+        .mount(env.server())
+        .await;
+
+    let recovered = env.resolve("10.1000/unreadable-mirrors").await.unwrap();
+    let only_corrupt = env.resolve("10.1000/corrupt-only-pdf").await.unwrap();
+
+    assert!(matches!(
+        recovered.payload,
+        ExtractedPayload::Pdf { ref bytes, .. } if bytes == &valid_pdf
+    ));
+    assert!(matches!(
+        only_corrupt.payload,
+        ExtractedPayload::MetadataOnly {
+            reason: UnavailableReason::UpstreamUnavailable { ref detail }
+        } if detail.contains("oa-pdf:") && detail.contains("failed to parse PDF")
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn oa_pdf_pool_aborts_fail_closed_on_cmap_bomb() {
+    let env = MockResolverEnv::start().await;
+    env.mount_json(&[(
+        "/openalex/works/https://doi.org/10.1000/bomb-mirror",
+        json!({
+            "title": "Bomb Mirror",
+            "locations": [
+                { "is_oa": true, "pdf_url": format!("{}/bomb.pdf", env.uri()) },
+                { "is_oa": true, "pdf_url": format!("{}/unreached.pdf", env.uri()) }
+            ]
+        }),
+    )])
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/bomb.pdf"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(build_test_cmap_bomb_pdf(), "application/pdf"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/unreached.pdf"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(build_test_pdf(&["ok"]), "application/pdf"),
+        )
+        .expect(0)
+        .mount(env.server())
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(10)
+        .mount(env.server())
+        .await;
+
+    let error = env.resolve("10.1000/bomb-mirror").await.unwrap_err();
+    env.verify().await;
+
+    assert!(matches!(error, AdfontesError::SafetyBlock { .. }));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn arxiv_corrupt_src_pdf_falls_back_to_pdf_endpoint_and_bomb_aborts() {
+    let env = MockResolverEnv::start().await;
+    let valid_pdf = build_test_pdf(&["Valid arXiv PDF fallback"]);
+    env.mount_json(&[(
+        "/openalex/works/https://doi.org/10.1000/corrupt-arxiv-alias",
+        json!({
+            "title": "Corrupt Alias Src",
+            "locations": [
+                { "is_oa": true, "landing_page_url": "https://arxiv.org/abs/2401.11113" }
+            ]
+        }),
+    )])
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/src/2401.11111"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(b"%PDF-1.7\ncorrupt-src".as_slice(), "application/pdf"),
+        )
+        .expect(1)
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pdf/2401.11111.pdf"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(valid_pdf.clone(), "application/pdf"))
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/src/2401.11112"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(build_test_cmap_bomb_pdf(), "application/pdf"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pdf/2401.11112.pdf"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(build_test_pdf(&["ok"]), "application/pdf"),
+        )
+        .expect(0)
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/src/2401.11113"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(b"%PDF-1.7\ncorrupt-alias-src".as_slice(), "application/pdf"),
+        )
+        .expect(1)
+        .mount(env.server())
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(10)
+        .mount(env.server())
+        .await;
+
+    let recovered = env.resolve("2401.11111").await.unwrap();
+    let bomb_error = env.resolve("2401.11112").await.unwrap_err();
+    let alias_only = env.resolve("10.1000/corrupt-arxiv-alias").await.unwrap();
+    env.verify().await;
+
+    assert!(matches!(
+        recovered.payload,
+        ExtractedPayload::Pdf { ref bytes, .. } if bytes == &valid_pdf
+    ));
+    assert!(matches!(bomb_error, AdfontesError::SafetyBlock { .. }));
+    assert!(matches!(
+        alias_only.payload,
+        ExtractedPayload::MetadataOnly {
+            reason: UnavailableReason::UpstreamUnavailable { ref detail }
+        } if detail.contains("src:") && detail.contains("failed to parse PDF")
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn oa_landing_skips_corrupt_pdf_and_aborts_on_bomb() {
+    let env = MockResolverEnv::start().await;
+    let valid_pdf = build_test_pdf(&["Valid landing PDF"]);
+    env.mount_json(&[
+        (
+            "/openalex/works/https://doi.org/10.1000/landing-corrupt-pdf",
+            json!({
+                "title": "Landing Corrupt PDF",
+                "locations": [
+                    { "is_oa": true, "landing_page_url": format!("{}/landing-bad", env.uri()) },
+                    { "is_oa": true, "landing_page_url": format!("{}/landing-ok", env.uri()) }
+                ]
+            }),
+        ),
+        (
+            "/openalex/works/https://doi.org/10.1000/landing-bomb-pdf",
+            json!({
+                "title": "Landing Bomb PDF",
+                "locations": [
+                    { "is_oa": true, "landing_page_url": format!("{}/landing-bomb", env.uri()) },
+                    { "is_oa": true, "landing_page_url": format!("{}/landing-never", env.uri()) }
+                ]
+            }),
+        ),
+    ])
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/landing-bad"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(b"%PDF-1.7\ncorrupt-landing".as_slice(), "application/pdf"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/landing-ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(valid_pdf.clone(), "application/pdf"))
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/landing-bomb"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(build_test_cmap_bomb_pdf(), "application/pdf"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/landing-never"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(build_test_pdf(&["ok"]), "application/pdf"),
+        )
+        .expect(0)
+        .mount(env.server())
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(10)
+        .mount(env.server())
+        .await;
+
+    let recovered = env.resolve("10.1000/landing-corrupt-pdf").await.unwrap();
+    let bomb_error = env.resolve("10.1000/landing-bomb-pdf").await.unwrap_err();
+    env.verify().await;
+
+    assert!(matches!(
+        recovered.payload,
+        ExtractedPayload::Pdf { ref bytes, .. } if bytes == &valid_pdf
+    ));
+    assert!(matches!(bomb_error, AdfontesError::SafetyBlock { .. }));
 }
 
 fn over_limit_xml(root: &str) -> String {

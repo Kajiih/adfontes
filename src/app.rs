@@ -305,10 +305,64 @@ impl TestAppSandbox {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::num::NonZeroU32;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
     use rstest::rstest;
 
     use super::*;
-    use crate::model::{ExtractedPayload, PageSpan, WorkMetadata};
+    use crate::model::{
+        ExtractedPayload, ExtractedPdfPage, IndexedPdf, IndexedPdfPage, PageSpan, WorkMetadata,
+    };
+
+    #[test]
+    fn corrupt_direct_pdf_leaves_no_persisted_file_in_staging_dir() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = b"%PDF-1.5\nnot actually a valid pdf";
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_in_server = Arc::clone(&accepted);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepted_in_server.store(true, Ordering::Release);
+            let mut request_buf = [0u8; 1024];
+            let _ = stream.read(&mut request_buf);
+            let content_length = format!("Content-Length: {}", body.len());
+            let response = [
+                "HTTP/1.1 200 OK",
+                "Content-Type: application/pdf",
+                content_length.as_str(),
+                "Connection: close",
+                "",
+                "",
+            ]
+            .join("\r\n");
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body);
+        });
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app_with_loopback(addr, Duration::from_secs(5));
+        let out_dir = sandbox.path().join("corrupt-pdf");
+        let request = FetchRequest {
+            target: ParsedTarget::parse(&format!("http://{addr}/broken.pdf")).unwrap(),
+            output_dir: Some(out_dir.clone()),
+            include_pdf_index: true,
+            pdf_limit: PdfByteLimit::DEFAULT,
+        };
+
+        let failure = app.fetch(&request, &mut || false).unwrap_err();
+        let reached_server = accepted.load(Ordering::Acquire);
+        let _ = (!reached_server).then(|| TcpStream::connect(addr));
+        server.join().unwrap();
+
+        assert!(reached_server);
+        assert!(matches!(failure, AdfontesError::Extraction { .. }));
+        assert!(!out_dir.exists());
+    }
 
     #[test]
     fn fetch_rejects_forbidden_output_dir_before_invoking_retriever() {
@@ -362,17 +416,27 @@ mod tests {
     fn fetch_stages_pdf_with_companion_extracted_text_and_readable_layer() {
         let sandbox = TestAppSandbox::new();
         let app = sandbox.app();
+        let page_texts = [
+            "Page 1 abstract with enough scholarly text to satisfy the readable text-layer threshold.",
+            "Page 2 derivation with enough mathematical prose to satisfy the readable text-layer threshold.",
+        ];
         let seed_pdf_path = sandbox
-            .write_test_pdf(
-                &sandbox.path().join("seed"),
-                "sample.pdf",
-                &[
-                    "Page 1 abstract with enough scholarly text to satisfy the readable text-layer threshold.",
-                    "Page 2 derivation with enough mathematical prose to satisfy the readable text-layer threshold.",
-                ],
-            )
+            .write_test_pdf(&sandbox.path().join("seed"), "sample.pdf", &page_texts)
             .unwrap();
         let pdf_bytes = std::fs::read(&seed_pdf_path).unwrap();
+        let indexed = IndexedPdf {
+            outlines: Vec::new(),
+            pages: vec![
+                IndexedPdfPage::Extracted(ExtractedPdfPage::new(
+                    NonZeroU32::new(1).unwrap(),
+                    page_texts[0].to_owned(),
+                )),
+                IndexedPdfPage::Extracted(ExtractedPdfPage::new(
+                    NonZeroU32::new(2).unwrap(),
+                    page_texts[1].to_owned(),
+                )),
+            ],
+        };
         let request = FetchRequest {
             target: ParsedTarget::parse("https://example.org/preprint.pdf").unwrap(),
             output_dir: Some(sandbox.path().join("fetched")),
@@ -389,6 +453,7 @@ mod tests {
                     },
                     payload: ExtractedPayload::Pdf {
                         bytes: pdf_bytes.clone(),
+                        indexed,
                         fallback_skips: Vec::new(),
                     },
                     raw_bytes_fetched: pdf_bytes.len(),

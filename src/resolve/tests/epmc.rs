@@ -9,6 +9,7 @@ use super::{MockResolverEnv, front_only_jats};
 use crate::model::{
     AdfontesError, ExtractedPayload, PdfByteLimit, ScholarlyId, TextFormat, UnavailableReason,
 };
+use crate::pdf::build_test_pdf;
 use crate::resolve::http::ResolveBudget;
 use crate::resolve::repositories::ENDPOINT_EPMC_XML;
 use crate::resolve::resolve_work;
@@ -76,7 +77,7 @@ async fn pmcid_follows_europe_pmc_doi_to_open_access_pdf_when_jats_body_restrict
         .and(path("/oa/rssc.pdf"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_raw(b"%PDF-1.7\n%mock-pdf\n".as_slice(), "application/pdf"),
+                .set_body_raw(build_test_pdf(&["mock-pdf"]), "application/pdf"),
         )
         .mount(env.server())
         .await;
@@ -147,7 +148,7 @@ async fn pmcid_prefers_discovered_arxiv_structured_text_over_europe_pmc_pdf() {
         .and(path("/epmc/paper.pdf"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_raw(b"%PDF-1.7\n%should-not-win\n".as_slice(), "application/pdf"),
+                .set_body_raw(build_test_pdf(&["should-not-win"]), "application/pdf"),
         )
         .expect(0)
         .mount(env.server())
@@ -318,7 +319,7 @@ async fn pmcid_and_doi_achieve_identical_pdf_recovery_without_redundant_epmc_sea
         .and(path("/oa/rssc.pdf"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_raw(b"%PDF-1.7\n%mock-pdf\n".as_slice(), "application/pdf"),
+                .set_body_raw(build_test_pdf(&["mock-pdf"]), "application/pdf"),
         )
         .mount(env.server())
         .await;

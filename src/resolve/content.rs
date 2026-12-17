@@ -11,6 +11,7 @@ use crate::model::{
     AdfontesError, ExtractedDocument, ExtractedPayload, HttpUrl, RecoverableError, TextFormat,
     UnavailableReason, WorkMetadata, has_pdf_magic, is_pdf_media_type, starts_with_pdf_magic,
 };
+use crate::pdf::index_pdf_bytes;
 use crate::transport::HttpResponse;
 
 pub(super) const MIME_PLAIN_TEXT: &str = "text/plain";
@@ -49,21 +50,14 @@ const NON_BODY_SECTION_HEADINGS: &[&str] = &[
     "about this article",
 ];
 
-/// Extracted content from an open-access landing page HTTP 200 response.
+/// Extracted substantive full text from an open-access landing page HTTP 200 response.
 #[derive(Debug)]
-pub(super) enum LandingExtraction {
-    FullText {
-        format: TextFormat,
-        title: Option<String>,
-        markdown: String,
-        source_url: HttpUrl,
-        raw_bytes_fetched: usize,
-    },
-    Pdf {
-        bytes: Vec<u8>,
-        source_url: HttpUrl,
-        raw_bytes_fetched: usize,
-    },
+pub(super) struct LandingFullText {
+    pub(super) format: TextFormat,
+    pub(super) title: Option<String>,
+    pub(super) markdown: String,
+    pub(super) source_url: HttpUrl,
+    pub(super) raw_bytes_fetched: usize,
 }
 
 /// Outcome of extracting HTML full text from an `arXiv` / `ar5iv` HTML endpoint.
@@ -98,10 +92,12 @@ pub(super) fn dispatch_http_response(
     };
 
     if is_pdf_response(&response) {
+        let indexed = index_pdf_bytes(&response.body)?;
         return Ok(ExtractedDocument {
             metadata,
             payload: ExtractedPayload::Pdf {
                 bytes: response.body,
+                indexed,
                 fallback_skips: Vec::new(),
             },
             raw_bytes_fetched: raw_len,
@@ -181,23 +177,15 @@ pub(super) fn dispatch_http_response(
     })
 }
 
-/// Extracts substantive full text or PDF bytes from an open-access landing response.
+/// Extracts substantive HTML or Markdown full text from a non-PDF open-access landing response.
 pub(super) fn extract_oa_landing_response(
     resp: HttpResponse,
-) -> Result<Option<LandingExtraction>, AdfontesError> {
-    if is_pdf_response(&resp) {
-        let raw_bytes_fetched = resp.body.len();
-        return Ok(Some(LandingExtraction::Pdf {
-            bytes: resp.body,
-            source_url: resp.final_url,
-            raw_bytes_fetched,
-        }));
-    }
+) -> Result<Option<LandingFullText>, AdfontesError> {
     let mime = resp.mime_type();
     if is_markdown_mime(&mime) {
         let markdown = normalize_markdown_spacing(&resp.decode_text());
         if markdown.len() >= MIN_FULLTEXT_CHARS {
-            return Ok(Some(LandingExtraction::FullText {
+            return Ok(Some(LandingFullText {
                 format: TextFormat::Markdown,
                 title: None,
                 markdown,
@@ -208,7 +196,7 @@ pub(super) fn extract_oa_landing_response(
     } else if is_html_mime(&mime) {
         let extracted = extract_html_to_markdown(&resp.decode_text())?;
         if is_substantive_oa_html(&extracted.markdown) {
-            return Ok(Some(LandingExtraction::FullText {
+            return Ok(Some(LandingFullText {
                 format: TextFormat::Html,
                 title: extracted.title,
                 markdown: extracted.markdown,
@@ -522,7 +510,7 @@ mod tests {
         assert!(extract_oa_landing_response(paywall_resp).unwrap().is_none());
         assert!(matches!(
             extract_oa_landing_response(full_resp).unwrap(),
-            Some(LandingExtraction::FullText {
+            Some(LandingFullText {
                 format: TextFormat::Html,
                 ..
             })

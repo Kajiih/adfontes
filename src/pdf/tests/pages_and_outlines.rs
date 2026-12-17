@@ -5,8 +5,8 @@ use std::num::NonZeroU32;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 
 use super::builder::{
-    build_helvetica_doc, build_inherited_multipage_pdf, extracted_page_text, extracted_pages,
-    save_pdf_bytes,
+    build_encrypted_pdf, build_helvetica_doc, build_inherited_multipage_pdf, extracted_page_text,
+    extracted_pages, save_pdf_bytes,
 };
 use crate::model::{AdfontesError, ExtractedPdfPage, PageSpan, PdfOutlineEntry};
 use crate::pdf::{index_pdf_bytes, slice_pdf_bytes};
@@ -48,25 +48,7 @@ fn rejects_non_pdf_bytes() {
 
 #[test]
 fn rejects_inline_encrypt_dictionary() {
-    let mut doc = Document::with_version("1.5");
-    let pages_id = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Pages".to_vec())),
-        ("Kids", Object::Array(vec![])),
-        ("Count", Object::Integer(0)),
-    ]));
-    let catalog = doc.add_object(Dictionary::from_iter([
-        ("Type", Object::Name(b"Catalog".to_vec())),
-        ("Pages", Object::Reference(pages_id)),
-    ]));
-    doc.trailer.set("Root", Object::Reference(catalog));
-    doc.trailer.set(
-        "Encrypt",
-        Object::Dictionary(Dictionary::from_iter([
-            ("Filter", Object::Name(b"Standard".to_vec())),
-            ("V", Object::Integer(2)),
-        ])),
-    );
-    let bytes = save_pdf_bytes(&mut doc);
+    let bytes = build_encrypted_pdf();
 
     assert!(matches!(
         index_pdf_bytes(&bytes).unwrap_err(),

@@ -411,8 +411,10 @@ pub enum ExtractedPayload {
     },
     /// Open-access PDF binary when structured digital text is unavailable.
     Pdf {
-        /// Validated `%PDF-` document bytes.
+        /// Validated and indexed `%PDF-` document bytes.
         bytes: Vec<u8>,
+        /// Single-list structural index and extracted page text produced once during resolution.
+        indexed: IndexedPdf,
         /// Structured full-text endpoints skipped before falling back to PDF.
         fallback_skips: Vec<FallbackSkip>,
     },

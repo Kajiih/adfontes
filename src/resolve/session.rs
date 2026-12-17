@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use super::providers::{DiscoveryParts, ProviderDiscovery};
 use crate::model::{
-    ExtractedDocument, ExtractedPayload, FallbackSkip, HttpUrl, PdfByteLimit, ScholarlyId,
-    ScholarlyIdKey, TextFormat, UnavailableReason, WorkMetadata, classify_known_scholarly_url,
+    ExtractedDocument, ExtractedPayload, FallbackSkip, HttpUrl, IndexedPdf, PdfByteLimit,
+    ScholarlyId, ScholarlyIdKey, TextFormat, UnavailableReason, WorkMetadata,
+    classify_known_scholarly_url,
 };
 
 const MAX_RECLASSIFICATION_DEPTH: u8 = 3;
@@ -64,11 +65,12 @@ pub(super) struct ResolvedText {
     pub(super) raw_bytes_fetched: usize,
 }
 
-/// Verified binary PDF payload ready to finalize against caller metadata.
+/// Validated and indexed binary PDF payload ready to finalize against caller metadata.
 #[derive(Debug)]
 pub(super) struct ResolvedPdf {
     pub(super) origin: ScholarlyId,
     pub(super) bytes: Vec<u8>,
+    pub(super) indexed: IndexedPdf,
     pub(super) source_url: HttpUrl,
     pub(super) raw_bytes_fetched: usize,
 }
@@ -389,6 +391,7 @@ impl WorkResolution {
             metadata: self.metadata,
             payload: ExtractedPayload::Pdf {
                 bytes: resolved.bytes,
+                indexed: resolved.indexed,
                 fallback_skips: self.trace.into_fallback_skips(),
             },
             raw_bytes_fetched: resolved.raw_bytes_fetched,
@@ -733,6 +736,7 @@ mod tests {
         let doc = session.finish_pdf(ResolvedPdf {
             origin: same_doi_lower,
             bytes: b"%PDF-1.7\n".to_vec(),
+            indexed: IndexedPdf::default(),
             source_url: HttpUrl::parse("https://journal.example.org/paper.pdf").unwrap(),
             raw_bytes_fetched: 9,
         });
@@ -830,12 +834,14 @@ mod tests {
         session.record_deferred_fallback(DeferredFallback::Pdf(ResolvedPdf {
             origin: caller.clone(),
             bytes: b"%PDF-1.7\nfirst".to_vec(),
+            indexed: IndexedPdf::default(),
             source_url: HttpUrl::parse("https://mirror.example.org/first.pdf").unwrap(),
             raw_bytes_fetched: 14,
         }));
         session.record_deferred_fallback(DeferredFallback::Pdf(ResolvedPdf {
             origin: caller.clone(),
             bytes: b"%PDF-1.7\nsecond".to_vec(),
+            indexed: IndexedPdf::default(),
             source_url: HttpUrl::parse("https://mirror.example.org/second.pdf").unwrap(),
             raw_bytes_fetched: 15,
         }));
@@ -896,6 +902,7 @@ mod tests {
         let doc = session.finish_pdf(ResolvedPdf {
             origin: arxiv,
             bytes: b"%PDF-1.7\n".to_vec(),
+            indexed: IndexedPdf::default(),
             source_url: HttpUrl::parse("https://arxiv.org/pdf/0710.5005.pdf").unwrap(),
             raw_bytes_fetched: 9,
         });

@@ -7,6 +7,7 @@ use wiremock::{Mock, ResponseTemplate};
 
 use super::{MockResolverEnv, front_only_jats};
 use crate::model::{ExtractedPayload, HttpUrl, TextFormat, UnavailableReason};
+use crate::pdf::build_test_pdf;
 use crate::resolve::repositories::{ENDPOINT_AR5IV, ENDPOINT_ARXIV_HTML, ENDPOINT_ARXIV_SRC};
 
 #[tokio::test(flavor = "current_thread")]
@@ -85,7 +86,7 @@ async fn pdf_only_arxiv_follows_atom_doi_to_pmcid_jats_before_falling_back_to_ca
         .and(path_regex(r"^/src/2401\.00099"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_raw(b"%PDF-1.7\n%pdf-only-src\n".as_slice(), "application/pdf"),
+                .set_body_raw(build_test_pdf(&["pdf-only-src"]), "application/pdf"),
         )
         .mount(env.server())
         .await;
@@ -126,7 +127,7 @@ async fn pdf_only_arxiv_reuses_cached_src_pdf_without_refetching_pdf_endpoint() 
         .and(path_regex(r"^/src/0710\.5005"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_raw(b"%PDF-1.7\n%cached-src-pdf\n".as_slice(), "application/pdf"),
+                .set_body_raw(build_test_pdf(&["cached-src-pdf"]), "application/pdf"),
         )
         .expect(1)
         .mount(env.server())

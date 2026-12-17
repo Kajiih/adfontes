@@ -1,7 +1,7 @@
 //! Open-access PDF and landing-page candidate pool traversal.
 
 use super::content::{
-    LandingExtraction, extract_oa_landing_response, is_arxiv_abs_url, is_pdf_response,
+    LandingFullText, extract_oa_landing_response, is_arxiv_abs_url, is_pdf_response,
 };
 use super::http::{
     ACCEPT_PDF, ACCEPT_WEB_PREFERRED, BudgetError, Endpoint, FailureChannel, HTTP_OK,
@@ -14,11 +14,13 @@ use super::session::{
 use crate::model::{
     AdfontesError, PayloadSizeLimit, RecoverableError, ScholarlyId, classify_known_scholarly_url,
 };
+use crate::pdf::index_pdf_bytes;
 use crate::transport::HttpResponse;
 
 const ENDPOINT_OA_PDF: &str = "oa-pdf";
 const ENDPOINT_OA_LANDING: &str = "oa-landing";
 
+#[derive(Debug)]
 pub(super) enum LandingPoolOutcome {
     FullText(ResolvedText),
     Pdf(ResolvedPdf),
@@ -41,13 +43,10 @@ pub(super) async fn try_oa_pdf_pool(
             continue;
         };
         if is_pdf_response(&resp) {
-            let raw_bytes_fetched = resp.body.len();
-            return Ok(Some(ResolvedPdf {
-                origin: candidate.origin,
-                bytes: resp.body,
-                source_url: resp.final_url,
-                raw_bytes_fetched,
-            }));
+            if let Some(resolved) = try_index_oa_pdf(resp, candidate.origin, session)? {
+                return Ok(Some(resolved));
+            }
+            continue;
         }
         session.record_endpoint_failure(ENDPOINT_OA_PDF, "not a PDF");
     }
@@ -147,19 +146,14 @@ fn extract_non_stub_landing(
     if resp.status != HTTP_OK {
         return Ok(None);
     }
+    if is_pdf_response(&resp) {
+        return Ok(try_index_oa_pdf(resp, origin, session)?.map(DeferredFallback::Pdf));
+    }
     if skip_html {
-        return Ok(is_pdf_response(&resp).then(|| {
-            let raw_bytes_fetched = resp.body.len();
-            DeferredFallback::Pdf(ResolvedPdf {
-                origin,
-                bytes: resp.body,
-                source_url: resp.final_url,
-                raw_bytes_fetched,
-            })
-        }));
+        return Ok(None);
     }
     match extract_oa_landing_response(resp) {
-        Ok(Some(LandingExtraction::FullText {
+        Ok(Some(LandingFullText {
             format,
             title,
             markdown,
@@ -175,22 +169,35 @@ fn extract_non_stub_landing(
                 raw_bytes_fetched,
             })))
         }
-        Ok(Some(LandingExtraction::Pdf {
-            bytes,
-            source_url,
-            raw_bytes_fetched,
-        })) => Ok(Some(DeferredFallback::Pdf(ResolvedPdf {
-            origin,
-            bytes,
-            source_url,
-            raw_bytes_fetched,
-        }))),
         Ok(None) => Ok(None),
         Err(error) => {
             let recoverable = error.into_recoverable()?;
             session.mark_upstream_error();
             session
                 .record_endpoint_failure(ENDPOINT_OA_LANDING, concise_error_detail(&recoverable));
+            Ok(None)
+        }
+    }
+}
+
+fn try_index_oa_pdf(
+    resp: HttpResponse,
+    origin: ScholarlyId,
+    session: &mut WorkResolution,
+) -> Result<Option<ResolvedPdf>, AdfontesError> {
+    let raw_bytes_fetched = resp.body.len();
+    match index_pdf_bytes(&resp.body) {
+        Ok(indexed) => Ok(Some(ResolvedPdf {
+            origin,
+            bytes: resp.body,
+            indexed,
+            source_url: resp.final_url,
+            raw_bytes_fetched,
+        })),
+        Err(error) => {
+            let recoverable = error.into_recoverable()?;
+            session.mark_upstream_error();
+            session.record_endpoint_failure(ENDPOINT_OA_PDF, concise_error_detail(&recoverable));
             Ok(None)
         }
     }
@@ -229,5 +236,42 @@ mod tests {
         assert!(
             matches!(deferred, DeferredFallback::FullText(ref text) if text.markdown.contains("All theorems follow directly."))
         );
+    }
+
+    #[test]
+    fn landing_redirect_to_structured_alias_drops_corrupt_pdf_and_blocks_bomb() {
+        let caller = ScholarlyId::parse("10.1000/outer-corrupt-pdf").unwrap();
+        let mut corrupt_session = WorkResolution::new(caller.clone(), None, &[]);
+        let _ = corrupt_session.pop_next_frontier();
+        let redirect_url = HttpUrl::parse("https://arxiv.org/abs/2401.99999").unwrap();
+        let corrupt_resp = HttpResponse {
+            status: HTTP_OK,
+            content_type: Some("application/pdf".to_owned()),
+            body: b"%PDF-1.7\nnot valid pdf".to_vec(),
+            final_url: redirect_url.clone(),
+            redirect_chain: Vec::new(),
+        };
+        let bomb_resp = HttpResponse {
+            status: HTTP_OK,
+            content_type: Some("application/pdf".to_owned()),
+            body: crate::pdf::build_test_cmap_bomb_pdf(),
+            final_url: redirect_url,
+            redirect_chain: Vec::new(),
+        };
+        let mut bomb_session = WorkResolution::new(caller.clone(), None, &[]);
+        let _ = bomb_session.pop_next_frontier();
+
+        let corrupt_outcome =
+            process_oa_landing_response(&mut corrupt_session, caller.clone(), 0, corrupt_resp)
+                .unwrap();
+        let bomb_error =
+            process_oa_landing_response(&mut bomb_session, caller, 0, bomb_resp).unwrap_err();
+
+        assert!(matches!(
+            corrupt_outcome,
+            Some(LandingPoolOutcome::DiscoveredAlias)
+        ));
+        assert!(corrupt_session.take_deferred_fallback().is_none());
+        assert!(matches!(bomb_error, AdfontesError::SafetyBlock { .. }));
     }
 }
