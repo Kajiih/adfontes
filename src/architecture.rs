@@ -132,7 +132,6 @@ define_architecture! {
         load    => [object],
         pages   => [object],
         outline => [object],
-        summary => [],
         cmap    => [],
         font    => [cmap, object] (modules: {
             agl      => [],
@@ -140,7 +139,7 @@ define_architecture! {
             encoding => [agl],
         }),
         text    => [font, object],
-        slice   => [load, object, pages, summary, text],
+        slice   => [load, object, pages, text],
     }),
     /// Math-preserving HTML5, JATS/RFCXML/Atom XML, RFC, TeX, Markdown, and title extractors (`extract`).
     Extract      => [Archive, Model] (owns_external: ["cssparser", "cssparser_color", "html5ever", "scraper", "roxmltree", "pulldown_cmark"]) (modules: {

@@ -12,8 +12,8 @@ mod sandbox;
 use std::path::{Path, PathBuf};
 
 use self::companion::{
-    PdfTextScope, PreparedPdfText, format_metadata_only_note, format_pdf_page_index_document,
-    prepare_full_text, prepare_pdf_text_document,
+    PreparedPdfText, build_pdf_index, format_metadata_only_note, format_pdf_page_index_document,
+    prepare_full_text, prepare_indexed_pdf_text, prepare_sliced_pdf_text,
 };
 pub use self::manifest::format_compact_index;
 use self::manifest::format_slice_summary;
@@ -107,14 +107,9 @@ impl ValidatedStagingPlan {
                 // directories or writing any files to disk so corrupt, encrypted, or bomb PDFs
                 // never touch disk.
                 let indexed = index_pdf_bytes(&bytes)?;
-                let prepared_text = prepare_pdf_text_document(
-                    doc.metadata.title.as_deref(),
-                    PdfTextScope::FullDocument {
-                        total_pages: indexed.index.page_count,
-                    },
-                    &indexed.page_texts,
-                );
-                drop(indexed.page_texts);
+                let prepared_text =
+                    prepare_indexed_pdf_text(doc.metadata.title.as_deref(), &indexed);
+                let pdf_index = build_pdf_index(indexed);
 
                 let staging_dir = self.materialize()?;
                 let byte_count = bytes.len();
@@ -127,11 +122,8 @@ impl ValidatedStagingPlan {
                     stage_optional_pdf_text(prepared_text, &staging_dir, &extracted_filename)?;
                 let page_index_filename = format!("{slug}.pages.md");
                 let page_index_path = if include_pdf_index {
-                    let page_doc = format_pdf_page_index_document(
-                        &doc.metadata,
-                        &indexed.index,
-                        &text_summary,
-                    );
+                    let page_doc =
+                        format_pdf_page_index_document(&doc.metadata, &pdf_index, &text_summary);
                     Some(staging_dir.write_file_atomic(&page_index_filename, page_doc.as_bytes())?)
                 } else {
                     staging_dir.remove_file_if_present(&page_index_filename)?;
@@ -141,7 +133,7 @@ impl ValidatedStagingPlan {
                     staged_pdf_path,
                     page_index_path,
                     byte_count,
-                    pdf_index: indexed.index,
+                    pdf_index,
                     text_summary,
                     fallback_skips,
                 }
@@ -196,12 +188,9 @@ pub fn slice_staged_pdf(
     let canonical_pdf_path = confined_pdf.canonical_path;
     let sliced = slice_pdf_bytes(&confined_pdf.bytes, span)?;
     drop(confined_pdf.bytes);
-    let prepared_text = prepare_pdf_text_document(
-        None,
-        PdfTextScope::Slice {
-            span: sliced.effective_span,
-            source_total_pages: sliced.total_pages,
-        },
+    let prepared_text = prepare_sliced_pdf_text(
+        sliced.effective_span,
+        sliced.total_pages,
         &sliced.page_texts,
     );
     drop(sliced.page_texts);
@@ -273,9 +262,10 @@ mod tests {
 
     use super::*;
     use crate::model::{
-        PdfIndex, PdfOutlineEntry, PdfPageSummary, PdfPageText, TextFormat, WorkMetadata,
+        ExtractedPdfPage, IndexedPdf, IndexedPdfPage, PdfIndex, PdfOutlineEntry, PdfPageSummary,
+        PdfPageText, TextFormat, WorkMetadata,
     };
-    use crate::pdf::{ExtractedPdfPage, build_test_cmap_bomb_pdf, build_test_pdf};
+    use crate::pdf::{build_test_cmap_bomb_pdf, build_test_pdf};
 
     fn assert_owner_only_file(path: &Path) {
         let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -870,15 +860,16 @@ mod tests {
 
     #[test]
     fn scanned_pdf_omits_extracted_text_and_reports_text_layer_none() {
-        let pages = vec![ExtractedPdfPage::new(
-            NonZeroU32::new(1).unwrap(),
-            String::new(),
-        )];
-        let PreparedPdfText::None(summary) = prepare_pdf_text_document(
-            Some("Scanned Monograph"),
-            PdfTextScope::FullDocument { total_pages: 1 },
-            &pages,
-        ) else {
+        let indexed = IndexedPdf {
+            outlines: Vec::new(),
+            pages: vec![IndexedPdfPage::Extracted(ExtractedPdfPage::new(
+                NonZeroU32::new(1).unwrap(),
+                String::new(),
+            ))],
+        };
+        let PreparedPdfText::None(summary) =
+            prepare_indexed_pdf_text(Some("Scanned Monograph"), &indexed)
+        else {
             panic!("expected empty text layer");
         };
         let outcome = StagedOutcome::Pdf {
@@ -918,14 +909,8 @@ mod tests {
             ExtractedPdfPage::new(NonZeroU32::new(310).unwrap(), page_310.to_owned()),
             ExtractedPdfPage::new(NonZeroU32::new(311).unwrap(), page_311.to_owned()),
         ];
-        let PreparedPdfText::Extracted(extracted) = prepare_pdf_text_document(
-            None,
-            PdfTextScope::Slice {
-                span,
-                source_total_pages: 600,
-            },
-            &pages,
-        ) else {
+        let PreparedPdfText::Extracted(extracted) = prepare_sliced_pdf_text(span, 600, &pages)
+        else {
             panic!("expected extracted slice text");
         };
         let content = extracted.markdown().to_owned();

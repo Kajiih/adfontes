@@ -4,11 +4,11 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use super::builder::{
     build_helvetica_doc, build_inherited_multipage_pdf, build_to_unicode_cmap_bytes,
-    finish_single_page_pdf, save_pdf_bytes,
+    extracted_page_text, extracted_pages, finish_single_page_pdf, save_pdf_bytes,
 };
-use crate::model::PageSpan;
+use crate::model::{ExtractedPdfPage, PageSpan};
 use crate::pdf::pages::collect_document_pages;
-use crate::pdf::{ExtractedPdfPage, index_pdf_bytes, slice_pdf_bytes};
+use crate::pdf::{index_pdf_bytes, slice_pdf_bytes};
 
 #[test]
 fn slices_pdf_preserving_inherited_mediabox_and_resources() {
@@ -93,13 +93,12 @@ fn handles_malformed_root_pages_and_deduplicates_duplicate_page_leaves() {
     let bad_indexed = index_pdf_bytes(&bad_root_bytes).unwrap();
     let dup_sliced = slice_pdf_bytes(&dup_bytes, PageSpan::new(1, 3).unwrap()).unwrap();
     let resliced_indexed = index_pdf_bytes(&dup_sliced.bytes).unwrap();
-    let resliced_texts: Vec<&str> = resliced_indexed
-        .page_texts
-        .iter()
+    let resliced_texts: Vec<&str> = extracted_pages(&resliced_indexed)
+        .into_iter()
         .map(ExtractedPdfPage::text)
         .collect();
 
-    assert_eq!(bad_indexed.index.page_count, 0);
+    assert_eq!(bad_indexed.page_count(), 0);
     assert_eq!(dup_sliced.total_pages, 3);
     assert_eq!(resliced_texts, vec!["AlphaPage", "GammaPage", "BetaPage"]);
 }
@@ -127,10 +126,10 @@ fn bounds_malformed_cid_w_and_font_slots_and_hoists_direct_inherited_resources()
         .unwrap();
 
     assert_eq!(
-        index_pdf_bytes(&noisy_pdf).unwrap().page_texts[0].text(),
+        extracted_page_text(&index_pdf_bytes(&noisy_pdf).unwrap(), 0),
         "Bounded"
     );
-    assert_eq!(direct_indexed.page_texts[2].text(), "Three");
+    assert_eq!(extracted_page_text(&direct_indexed, 2), "Three");
     assert_eq!(first_resources, third_resources);
 }
 

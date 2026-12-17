@@ -5,12 +5,13 @@ use std::num::NonZeroU32;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use super::builder::{
-    build_helvetica_doc, build_inherited_multipage_pdf, finish_single_page_pdf, save_pdf_bytes,
+    build_helvetica_doc, build_inherited_multipage_pdf, extracted_pages, finish_single_page_pdf,
+    save_pdf_bytes,
 };
-use crate::model::{PageSpan, PdfPageSummary, PdfPageText};
+use crate::model::{ExtractedPdfPage, IndexedPdfPage, PageSpan};
 use crate::pdf::text::{MAX_PDF_PAGE_DECOMPRESSED_BYTES, PdfExtractionBudget};
 use crate::pdf::{
-    ExtractedPdfPage, MAX_INDEXED_PDF_PAGES, MAX_PDF_DOCUMENT_TEXT_BYTES, index_pdf_bytes,
+    MAX_INDEXED_PDF_PAGES, MAX_PDF_DOCUMENT_TEXT_BYTES, index_pdf_bytes,
     index_pdf_bytes_with_budget, index_pdf_bytes_with_budgets, slice_pdf_bytes,
 };
 
@@ -26,10 +27,10 @@ fn document_text_budget_marks_overflow_and_trailing_pages_unindexed_without_part
     let indexed = index_pdf_bytes_with_budget(&pdf_bytes, MAX_INDEXED_PDF_PAGES, 25).unwrap();
     let page_capped = index_pdf_bytes_with_budget(&pdf_bytes, 1, 1024).unwrap();
 
-    assert_eq!(indexed.page_texts.len(), 1);
-    assert_eq!(indexed.index.pages[1].text, PdfPageText::Unindexed);
-    assert_eq!(indexed.index.pages[2].text, PdfPageText::Unindexed);
-    assert_eq!(page_capped.index.pages[1].text, PdfPageText::Unindexed);
+    assert_eq!(extracted_pages(&indexed).len(), 1);
+    assert!(matches!(indexed.pages[1], IndexedPdfPage::Unindexed(_)));
+    assert!(matches!(indexed.pages[2], IndexedPdfPage::Unindexed(_)));
+    assert!(matches!(page_capped.pages[1], IndexedPdfPage::Unindexed(_)));
 }
 
 #[test]
@@ -48,20 +49,15 @@ fn cuts_off_cumulative_indexing_decompression_gracefully_without_aborting() {
     )
     .unwrap();
 
-    assert_eq!(indexed.index.page_count, 3);
-    assert_eq!(indexed.page_texts.len(), 1);
-    assert_eq!(indexed.page_texts[0].page_number().get(), 1);
+    let extracted = extracted_pages(&indexed);
+    assert_eq!(indexed.page_count(), 3);
+    assert_eq!(extracted.len(), 1);
+    assert_eq!(extracted[0].page_number().get(), 1);
     assert_eq!(
-        indexed.index.pages[1..],
+        indexed.pages[1..],
         [
-            PdfPageSummary {
-                page_number: NonZeroU32::new(2).unwrap(),
-                text: PdfPageText::Unindexed,
-            },
-            PdfPageSummary {
-                page_number: NonZeroU32::new(3).unwrap(),
-                text: PdfPageText::Unindexed,
-            },
+            IndexedPdfPage::Unindexed(NonZeroU32::new(2).unwrap()),
+            IndexedPdfPage::Unindexed(NonZeroU32::new(3).unwrap()),
         ]
     );
 }
@@ -70,9 +66,8 @@ fn cuts_off_cumulative_indexing_decompression_gracefully_without_aborting() {
 fn skips_single_legitimate_dense_vector_page_and_continues_indexing() {
     let bytes = build_dense_middle_page_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
-    let indexed_pages: Vec<(u32, &str)> = indexed
-        .page_texts
-        .iter()
+    let indexed_pages: Vec<(u32, &str)> = extracted_pages(&indexed)
+        .into_iter()
         .map(|page| (page.page_number().get(), page.text()))
         .collect();
     assert_eq!(
@@ -83,11 +78,8 @@ fn skips_single_legitimate_dense_vector_page_and_continues_indexing() {
         ]
     );
     assert_eq!(
-        indexed.index.pages[1],
-        PdfPageSummary {
-            page_number: NonZeroU32::new(2).unwrap(),
-            text: PdfPageText::Unindexed,
-        }
+        indexed.pages[1],
+        IndexedPdfPage::Unindexed(NonZeroU32::new(2).unwrap())
     );
 }
 
@@ -115,7 +107,7 @@ fn marks_dense_multi_stream_page_with_small_trailing_compressed_stream_too_dense
     let bytes = build_dense_multi_stream_trailing_compressed_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
     let sliced = slice_pdf_bytes(&bytes, PageSpan::new(1, 1).unwrap()).unwrap();
-    assert_eq!(indexed.index.pages[0].text, PdfPageText::Unindexed);
+    assert!(matches!(indexed.pages[0], IndexedPdfPage::Unindexed(_)));
     assert_eq!(sliced.page_texts[0].text(), "");
 }
 
@@ -141,10 +133,11 @@ fn deducts_partial_too_dense_bytes_without_charging_skipped_raw_streams() {
     )
     .unwrap();
 
-    assert_eq!(tight.index.pages[2].text, PdfPageText::Unindexed);
-    assert_eq!(tight.page_texts.len(), 0);
-    assert_eq!(skipped_raw.index.pages[0].text, PdfPageText::Unindexed);
-    assert_eq!(skipped_raw.page_texts[0].text(), "AfterHugeRaw");
+    let skipped_extracted = extracted_pages(&skipped_raw);
+    assert!(matches!(tight.pages[2], IndexedPdfPage::Unindexed(_)));
+    assert_eq!(extracted_pages(&tight).len(), 0);
+    assert!(matches!(skipped_raw.pages[0], IndexedPdfPage::Unindexed(_)));
+    assert_eq!(skipped_extracted[0].text(), "AfterHugeRaw");
 }
 
 #[test]
@@ -158,8 +151,8 @@ fn deducts_compressed_too_dense_streams_from_document_budget() {
     )
     .unwrap();
 
-    assert_eq!(tight_dense.index.pages[2].text, PdfPageText::Unindexed);
-    assert_eq!(tight_dense.page_texts.len(), 0);
+    assert!(matches!(tight_dense.pages[2], IndexedPdfPage::Unindexed(_)));
+    assert_eq!(extracted_pages(&tight_dense).len(), 0);
 }
 
 #[test]
@@ -167,13 +160,12 @@ fn bounds_page_font_slots_and_repeated_direct_cid_w_work_across_pages() {
     let bytes = build_noisy_direct_cid_w_pdf(10);
 
     let indexed = index_pdf_bytes(&bytes).unwrap();
-    let texts: Vec<&str> = indexed
-        .page_texts
-        .iter()
+    let texts: Vec<&str> = extracted_pages(&indexed)
+        .into_iter()
         .map(ExtractedPdfPage::text)
         .collect();
 
-    assert_eq!(indexed.index.page_count, 10);
+    assert_eq!(indexed.page_count(), 10);
     assert_eq!(texts, vec!["OK"; 10]);
 }
 

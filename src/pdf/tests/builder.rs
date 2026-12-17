@@ -3,7 +3,20 @@
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 
+use crate::model::{ExtractedPdfPage, IndexedPdf, IndexedPdfPage};
 use crate::pdf::font::MAX_PDF_CMAP_BYTES;
+
+pub(super) fn extracted_pages(indexed: &IndexedPdf) -> Vec<&ExtractedPdfPage> {
+    indexed
+        .pages
+        .iter()
+        .filter_map(IndexedPdfPage::as_extracted)
+        .collect()
+}
+
+pub(super) fn extracted_page_text(indexed: &IndexedPdf, slot: usize) -> &str {
+    indexed.pages[slot].as_extracted().unwrap().text()
+}
 
 /// Builds a hermetic multi-page PDF whose `/MediaBox` and `/Resources` live ONLY on the
 /// parent `/Pages` node and whose `Catalog` has nested `/Outlines`, `/StructTreeRoot`,

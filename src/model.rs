@@ -12,9 +12,10 @@ mod target;
 mod url;
 
 pub use self::document::{
-    ExtractedDocument, ExtractedPayload, FallbackSkip, FetchRequest, PageSpan, PdfIndex,
-    PdfOutlineEntry, PdfPageSummary, PdfPageText, RunOutcome, SlicePdfRequest, TextFormat,
-    UnavailableReason, WorkMetadata, has_pdf_magic, is_pdf_media_type, starts_with_pdf_magic,
+    ExtractedDocument, ExtractedPayload, ExtractedPdfPage, FallbackSkip, FetchRequest, IndexedPdf,
+    IndexedPdfPage, PageSpan, PdfIndex, PdfOutlineEntry, PdfPageSummary, PdfPageText, RunOutcome,
+    SlicePdfRequest, TextFormat, UnavailableReason, WorkMetadata, has_pdf_magic, is_pdf_media_type,
+    starts_with_pdf_magic,
 };
 pub use self::error::{
     AdfontesError, DEFAULT_MAX_PDF_MIB, MAX_ALLOWED_PDF_BYTES, MAX_ALLOWED_PDF_MIB,

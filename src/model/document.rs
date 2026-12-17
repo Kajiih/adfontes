@@ -301,6 +301,84 @@ pub struct PdfOutlineEntry {
     pub depth: u8,
 }
 
+/// Normalized extracted text for a single PDF page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedPdfPage {
+    page_number: NonZeroU32,
+    char_count: usize,
+    text: String,
+}
+
+impl ExtractedPdfPage {
+    /// Creates an extracted page record whose [`Self::char_count`] is derived once from `text`.
+    #[must_use]
+    pub fn new(page_number: NonZeroU32, text: String) -> Self {
+        let char_count = count_non_whitespace_chars(&text);
+        Self {
+            page_number,
+            char_count,
+            text,
+        }
+    }
+
+    /// Returns the original 1-indexed page number in the source PDF.
+    #[must_use]
+    pub const fn page_number(&self) -> NonZeroU32 {
+        self.page_number
+    }
+
+    /// Returns the non-whitespace character count of [`Self::text`].
+    #[must_use]
+    pub const fn char_count(&self) -> usize {
+        self.char_count
+    }
+
+    /// Returns the normalized UTF-8 page text (empty when the page has no text layer).
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// Single page entry emitted by PDF indexing, uniting extracted text and unindexed markers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexedPdfPage {
+    /// Page was inspected and its normalized text extracted (may have `char_count() == 0` when
+    /// scanned).
+    Extracted(ExtractedPdfPage),
+    /// Page exceeded indexing caps or per-page/cumulative decompression budgets; inspect via
+    /// `slice_pdf`.
+    Unindexed(NonZeroU32),
+}
+
+impl IndexedPdfPage {
+    /// Returns the extracted page text record when this page was indexed.
+    #[must_use]
+    pub const fn as_extracted(&self) -> Option<&ExtractedPdfPage> {
+        match self {
+            Self::Extracted(page) => Some(page),
+            Self::Unindexed(_) => None,
+        }
+    }
+}
+
+/// Single-list structural index and transient normalized page text produced by PDF indexing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexedPdf {
+    /// PDF outline/bookmark entries in pre-order when present.
+    pub outlines: Vec<PdfOutlineEntry>,
+    /// One entry per page in strictly ascending 1-indexed page-number order with no gaps.
+    pub pages: Vec<IndexedPdfPage>,
+}
+
+impl IndexedPdf {
+    /// Returns the total number of pages in the PDF.
+    #[must_use]
+    pub fn page_count(&self) -> u32 {
+        u32::try_from(self.pages.len()).unwrap_or(u32::MAX)
+    }
+}
+
 /// Structural index over a staged PDF document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdfIndex {
@@ -388,6 +466,13 @@ pub struct SlicePdfRequest {
     pub pages: PageSpan,
     /// Optional confined output directory (defaults to `pdf_path`'s parent directory).
     pub output_dir: Option<PathBuf>,
+}
+
+fn count_non_whitespace_chars(input: &str) -> usize {
+    input
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .count()
 }
 
 fn is_pdf_header_line(bytes: &[u8]) -> bool {

@@ -10,9 +10,8 @@ use super::pages::{
     KEY_PAGES, collect_document_pages, materialize_inherited_page_attributes,
     strip_cross_page_page_keys,
 };
-use super::summary::ExtractedPdfPage;
 use super::text::{MAX_PDF_PAGE_TEXT_BYTES, PdfExtractionBudget, normalize_pdf_page_text};
-use crate::model::{AdfontesError, PageSpan};
+use crate::model::{AdfontesError, ExtractedPdfPage, PageSpan};
 
 const STRIPPED_CATALOG_KEYS: &[&[u8]] = &[
     b"Outlines",

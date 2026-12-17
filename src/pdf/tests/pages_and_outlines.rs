@@ -4,9 +4,12 @@ use std::num::NonZeroU32;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 
-use super::builder::{build_helvetica_doc, build_inherited_multipage_pdf, save_pdf_bytes};
-use crate::model::{AdfontesError, PageSpan, PdfOutlineEntry, PdfPageText};
-use crate::pdf::{ExtractedPdfPage, index_pdf_bytes, slice_pdf_bytes};
+use super::builder::{
+    build_helvetica_doc, build_inherited_multipage_pdf, extracted_page_text, extracted_pages,
+    save_pdf_bytes,
+};
+use crate::model::{AdfontesError, ExtractedPdfPage, PageSpan, PdfOutlineEntry};
+use crate::pdf::{index_pdf_bytes, slice_pdf_bytes};
 
 #[test]
 fn indexes_pages_nested_outlines_and_pdfdoc_encoding_in_pure_rust() {
@@ -16,12 +19,9 @@ fn indexes_pages_nested_outlines_and_pdfdoc_encoding_in_pure_rust() {
         "3 Results summary",
     ]);
     let indexed = index_pdf_bytes(&pdf_bytes).unwrap();
-    let PdfPageText::Indexed { ref preview, .. } = indexed.index.pages[1].text else {
-        panic!("expected indexed page 2");
-    };
-    assert_eq!(indexed.index.page_count, 3);
+    assert_eq!(indexed.page_count(), 3);
     assert_eq!(
-        indexed.index.outlines,
+        indexed.outlines,
         vec![
             PdfOutlineEntry {
                 title: "1 Introduction".to_owned(),
@@ -35,12 +35,7 @@ fn indexes_pages_nested_outlines_and_pdfdoc_encoding_in_pure_rust() {
             },
         ]
     );
-    assert!(preview.contains("2 Methods"));
-    assert!(
-        indexed.page_texts[1]
-            .text()
-            .contains("2 Methods and derivations")
-    );
+    assert!(extracted_page_text(&indexed, 1).contains("2 Methods and derivations"));
 }
 
 #[test]
@@ -84,7 +79,7 @@ fn resolves_outline_pages_across_dest_array_goto_action_and_named_dests() {
     let bytes = build_outline_destinations_test_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
     assert_eq!(
-        indexed.index.outlines,
+        indexed.outlines,
         vec![
             PdfOutlineEntry {
                 title: "Chapter 1 Direct".to_owned(),
@@ -115,7 +110,7 @@ fn terminates_on_cyclic_outlines_and_resolves_multilevel_dests_name_tree() {
     let bytes = build_cyclic_outlines_test_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
     assert_eq!(
-        indexed.index.outlines,
+        indexed.outlines,
         vec![
             PdfOutlineEntry {
                 title: "Root A".to_owned(),
@@ -143,8 +138,8 @@ fn bounds_cyclic_and_dag_pages_tree_without_exponential_explosion() {
 
     let indexed = index_pdf_bytes(&bytes).unwrap();
     let sliced = slice_pdf_bytes(&bytes, PageSpan::new(1, 1).unwrap()).unwrap();
-    assert_eq!(indexed.index.page_count, 1);
-    assert_eq!(indexed.page_texts[0].text(), "DagLeaf");
+    assert_eq!(indexed.page_count(), 1);
+    assert_eq!(extracted_page_text(&indexed, 0), "DagLeaf");
     assert_eq!(sliced.total_pages, 1);
     assert_eq!(sliced.page_texts[0].text(), "DagLeaf");
 }
@@ -154,13 +149,12 @@ fn collects_and_slices_pages_under_untyped_intermediate_pages_node() {
     let bytes = build_untyped_intermediate_pages_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
     let sliced = slice_pdf_bytes(&bytes, PageSpan::new(2, 2).unwrap()).unwrap();
-    let texts: Vec<&str> = indexed
-        .page_texts
-        .iter()
+    let texts: Vec<&str> = extracted_pages(&indexed)
+        .into_iter()
         .map(ExtractedPdfPage::text)
         .collect();
 
-    assert_eq!(indexed.index.page_count, 2);
+    assert_eq!(indexed.page_count(), 2);
     assert_eq!(texts, vec!["NestedAlpha", "NestedBeta"]);
     assert_eq!(sliced.total_pages, 2);
     assert_eq!(sliced.page_texts[0].text(), "NestedBeta");

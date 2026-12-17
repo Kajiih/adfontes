@@ -4,10 +4,9 @@ use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 
 use super::builder::{
-    build_inherited_multipage_pdf, build_to_unicode_cmap_bytes, finish_single_page_pdf,
-    save_pdf_bytes,
+    build_inherited_multipage_pdf, build_to_unicode_cmap_bytes, extracted_page_text,
+    finish_single_page_pdf, save_pdf_bytes,
 };
-use crate::model::PdfPageText;
 use crate::pdf::index_pdf_bytes;
 use crate::pdf::text::normalize_pdf_page_text;
 
@@ -63,15 +62,11 @@ fn whitespace_only_page_reports_zero_non_whitespace_chars_while_indexed() {
     let indexed = index_pdf_bytes(&pdf_bytes).unwrap();
     let unicode_ws = normalize_pdf_page_text("\u{00A0}\u{2003} \n\u{00A0}", 1024);
 
-    assert!(matches!(
-        indexed.index.pages[0].text,
-        PdfPageText::Indexed { char_count: 0, .. }
-    ));
-    assert!(matches!(
-        indexed.index.pages[1].text,
-        PdfPageText::Indexed { char_count: 19, .. }
-    ));
-    assert_eq!(indexed.page_texts[0].text(), "");
+    let first_page = indexed.pages[0].as_extracted().unwrap();
+    let second_page = indexed.pages[1].as_extracted().unwrap();
+    assert_eq!(first_page.char_count(), 0);
+    assert_eq!(second_page.char_count(), 19);
+    assert_eq!(first_page.text(), "");
     assert_eq!(unicode_ws, "");
 }
 
@@ -80,7 +75,7 @@ fn extracts_real_tj_displacements_td_tm_lines_and_type1_builtin_ligatures() {
     let bytes = build_type1_positioned_test_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
     assert_eq!(
-        indexed.page_texts[0].text(),
+        extracted_page_text(&indexed, 0),
         "Bayesian analysis specificity\ncutoff\u{2013}\u{03C0}"
     );
 }
@@ -90,7 +85,7 @@ fn decodes_positive_char_spacing_quartz_tj_word_boundaries() {
     let bytes = build_quartz_char_spacing_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
     assert_eq!(
-        indexed.page_texts[0].text(),
+        extracted_page_text(&indexed, 0),
         "posterior distribution of data"
     );
 }
@@ -100,7 +95,7 @@ fn tracks_nested_q_overflow_and_text_state_operators() {
     let bytes = build_nested_q_text_state_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
     assert_eq!(
-        indexed.page_texts[0].text(),
+        extracted_page_text(&indexed, 0),
         indoc::indoc! {r"
             LineOne SameLine
             Second
@@ -115,7 +110,7 @@ fn preserves_tounicode_ligatures_under_positive_tc_and_decodes_cid_widths_and_di
     let bytes = build_cid_widths_and_differences_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
     assert_eq!(
-        indexed.page_texts[0].text(),
+        extracted_page_text(&indexed, 0),
         indoc::indoc! {"
             a ffi x
             xa
@@ -127,21 +122,21 @@ fn preserves_tounicode_ligatures_under_positive_tc_and_decodes_cid_widths_and_di
 fn falls_back_from_empty_tounicode_to_type1_and_skips_oversized_font_file() {
     let bytes = build_empty_tounicode_and_oversized_font_file_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
-    assert_eq!(indexed.page_texts[0].text(), "specificity\nword");
+    assert_eq!(extracted_page_text(&indexed, 0), "specificity\nword");
 }
 
 #[test]
 fn caps_uni_glyph_name_length_and_page_font_count_and_preserves_base_encoding() {
     let bytes = build_capped_uni_glyph_and_font_count_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
-    assert_eq!(indexed.page_texts[0].text(), "ABfi");
+    assert_eq!(extracted_page_text(&indexed, 0), "ABfi");
 }
 
 #[test]
 fn decodes_differences_over_type1_and_omitted_base_encoding_fallback() {
     let bytes = build_type1_differences_fallback_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
-    assert_eq!(indexed.page_texts[0].text(), "fiff\u{03C0}\nfi\u{03C0}");
+    assert_eq!(extracted_page_text(&indexed, 0), "fiff\u{03C0}\nfi\u{03C0}");
 }
 
 #[rstest::rstest]
@@ -150,21 +145,21 @@ fn decodes_differences_over_type1_and_omitted_base_encoding_fallback() {
 fn decodes_utf16be_predefined_cmap_cjk_and_surrogates_under_positive_tc(#[case] cmap_name: &[u8]) {
     let bytes = build_utf16be_predefined_cmap_pdf(cmap_name);
     let indexed = index_pdf_bytes(&bytes).unwrap();
-    assert_eq!(indexed.page_texts[0].text(), "日 本 \u{1F600}");
+    assert_eq!(extracted_page_text(&indexed, 0), "日 本 \u{1F600}");
 }
 
 #[test]
 fn omits_unmapped_identity_type0_cids_without_tounicode() {
     let bytes = build_unmapped_identity_type0_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
-    assert_eq!(indexed.page_texts[0].text(), "Readable");
+    assert_eq!(extracted_page_text(&indexed, 0), "Readable");
 }
 
 #[test]
 fn preserves_monospace_space_width_equal_to_missing_width() {
     let bytes = build_courier_monospace_pdf();
     let indexed = index_pdf_bytes(&bytes).unwrap();
-    assert_eq!(indexed.page_texts[0].text(), "foobar baz");
+    assert_eq!(extracted_page_text(&indexed, 0), "foobar baz");
 }
 
 fn build_type1_positioned_test_pdf() -> Vec<u8> {

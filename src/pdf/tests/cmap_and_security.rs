@@ -4,8 +4,8 @@ use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, Stream, StringFormat};
 
 use super::builder::{
-    build_cmap_bomb_pdf, build_helvetica_doc, build_to_unicode_cmap_bytes, finish_single_page_pdf,
-    save_pdf_bytes,
+    build_cmap_bomb_pdf, build_helvetica_doc, build_to_unicode_cmap_bytes, extracted_page_text,
+    extracted_pages, finish_single_page_pdf, save_pdf_bytes,
 };
 use crate::model::{AdfontesError, PageSpan};
 use crate::pdf::font::MAX_PDF_CMAP_BYTES;
@@ -95,9 +95,9 @@ fn decodes_wide_bfrange_and_single_element_bfrange_array_without_reverse_map_exp
     let array_indexed = index_pdf_bytes(&array_bytes).unwrap();
     let array_sliced = slice_pdf_bytes(&array_bytes, PageSpan::new(1, 1).unwrap()).unwrap();
 
-    assert_eq!(wide_indexed.page_texts[0].text(), "AC");
+    assert_eq!(extracted_page_text(&wide_indexed, 0), "AC");
     assert_eq!(wide_sliced.page_texts[0].text(), "AC");
-    assert!(array_indexed.page_texts[0].text().ends_with("AAB"));
+    assert!(extracted_page_text(&array_indexed, 0).ends_with("AAB"));
     assert!(array_sliced.page_texts[0].text().ends_with("AAB"));
 }
 
@@ -189,7 +189,7 @@ fn blocks_empty_filter_array_fanout_bomb_and_ignores_invalid_hex_comment() {
     let array_slice_error =
         slice_pdf_bytes(&filter_array_bomb, PageSpan::new(1, 1).unwrap()).unwrap_err();
 
-    assert_eq!(comment_indexed.page_texts[0].text(), "");
+    assert_eq!(extracted_page_text(&comment_indexed, 0), "");
     assert!(matches!(
         array_index_error,
         AdfontesError::SafetyBlock { .. }
@@ -283,10 +283,10 @@ fn extracts_to_unicode_ascii_ligatures_and_caches_shared_cmap_across_pages() {
     let ligature_sliced = slice_pdf_bytes(&ligature_bytes, PageSpan::new(1, 1).unwrap()).unwrap();
     let shared_indexed = index_pdf_bytes(&shared_bytes).unwrap();
 
-    assert_eq!(ligature_indexed.page_texts[0].text(), "Affi");
+    assert_eq!(extracted_page_text(&ligature_indexed, 0), "Affi");
     assert_eq!(ligature_sliced.page_texts[0].text(), "Affi");
-    assert_eq!(shared_indexed.page_texts.len(), 40);
-    assert_eq!(shared_indexed.page_texts[39].text(), "A");
+    assert_eq!(extracted_pages(&shared_indexed).len(), 40);
+    assert_eq!(extracted_page_text(&shared_indexed, 39), "A");
 }
 
 #[test]
