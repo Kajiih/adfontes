@@ -2,8 +2,8 @@
 //! orchestration shared by CLI and MCP entrypoints.
 //!
 //! `App` is the single cross-effect orchestrator above `Resolve`, `Transport`, and `Stage`:
-//! it validates staging confinement before any network egress, builds a short-lived Tokio runtime
-//! and HTTP client per fetch so idle sockets never linger across blocking MCP reads, polls host
+//! it validates staging confinement before any network egress, builds an HTTP client and short-lived
+//! Tokio runtime per fetch so idle sockets never linger across blocking MCP reads, polls host
 //! stop signals (`SIGINT`), and enforces `ADFONTES_DISABLE_PDF_SLICE` fail-closed.
 
 architecture_component!(App);
@@ -120,10 +120,12 @@ impl App {
         if should_stop() {
             return Ok(RunOutcome::Interrupted);
         }
-        // Build a short-lived Tokio runtime and HTTP client per fetch so idle HTTP/2 or
-        // keep-alive sockets are never left unpolled across blocking MCP stdin reads.
-        let runtime = build_async_runtime()?;
+        // Validate and build the HTTP client before spinning up a short-lived Tokio runtime so
+        // invalid proxy or transport configuration fails without runtime initialization, and drop
+        // both per fetch so idle HTTP/2 or keep-alive sockets never linger across blocking MCP
+        // stdin reads.
         let client = HttpClient::try_new(self.config.transport.clone())?;
+        let runtime = build_async_runtime()?;
         let outcome = block_on_interruptible(
             &runtime,
             should_stop,
@@ -250,6 +252,33 @@ impl TestAppSandbox {
         App::new(AppConfig {
             transport: TransportConfig {
                 timeout,
+                allowed_loopback_addrs,
+                ..TransportConfig::default()
+            },
+            resolver: ResolverConfig::default(),
+            staging: self.sandbox.policy(),
+            disable_pdf_slice: false,
+        })
+    }
+
+    /// Constructs an [`App`] confined to this sandbox root with `https_proxy` configured as its
+    /// `HTTPS` proxy URL and an optional allowlisted loopback `addr`.
+    #[must_use]
+    pub fn app_with_https_proxy(
+        &self,
+        addr: Option<std::net::SocketAddr>,
+        https_proxy: &str,
+    ) -> App {
+        let mut allowed_loopback_addrs = std::collections::BTreeSet::new();
+        if let Some(loopback) = addr {
+            allowed_loopback_addrs.insert(loopback);
+        }
+        App::new(AppConfig {
+            transport: TransportConfig {
+                proxy: crate::transport::ProxyConfig {
+                    https: Some(https_proxy.to_owned()),
+                    ..crate::transport::ProxyConfig::none()
+                },
                 allowed_loopback_addrs,
                 ..TransportConfig::default()
             },

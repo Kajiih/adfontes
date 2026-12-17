@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use ipnet::IpNet;
 
+use super::body::format_error_chain;
 use crate::model::{AdfontesError, HttpUrl, UrlHost};
 
 const SCHEME_HTTP: &str = "http";
@@ -62,36 +63,61 @@ impl ProxyConfig {
             no_proxy,
         }
     }
+}
 
-    pub(super) fn select_proxy_for_url(
+#[derive(Debug, Clone)]
+pub(super) struct ValidatedProxies {
+    http: Option<ValidatedProxy>,
+    https: Option<ValidatedProxy>,
+    no_proxy_rules: Vec<NoProxyEntry>,
+}
+
+impl ValidatedProxies {
+    pub(super) fn try_from_config(config: &ProxyConfig) -> Result<Self, AdfontesError> {
+        let fallback = non_empty_trimmed(config.all.as_deref());
+        let plain_raw = non_empty_trimmed(config.http.as_deref()).or(fallback);
+        let secure_raw = non_empty_trimmed(config.https.as_deref()).or(fallback);
+        let http = plain_raw.map(validate_proxy).transpose()?;
+        let https = if secure_raw == plain_raw {
+            http.clone()
+        } else {
+            secure_raw.map(validate_proxy).transpose()?
+        };
+        // Skip malformed `NO_PROXY` entries rather than failing closed (unlike
+        // `ADFONTES_BLOCKED_HOST_SUFFIXES`), matching standard proxy-bypass semantics.
+        let no_proxy_rules = config
+            .no_proxy
+            .iter()
+            .filter_map(|raw| parse_no_proxy_entry(raw))
+            .collect();
+        Ok(Self {
+            http,
+            https,
+            no_proxy_rules,
+        })
+    }
+
+    pub(super) fn select_for_url(
         &self,
         url: &HttpUrl,
         bypass_loopback: bool,
-        no_proxy_rules: &[NoProxyEntry],
-    ) -> Result<Option<ValidatedProxy>, AdfontesError> {
+    ) -> Option<&ValidatedProxy> {
         if bypass_loopback && is_loopback_url(url) {
-            return Ok(None);
+            return None;
         }
         let port = url.port_or_default();
-        if no_proxy_rules
+        if self
+            .no_proxy_rules
             .iter()
             .any(|rule| rule.matches(url.host(), port))
         {
-            return Ok(None);
+            return None;
         }
-        let selected = match url.scheme() {
-            SCHEME_HTTPS => self.https.as_deref().or(self.all.as_deref()),
-            SCHEME_HTTP => self.http.as_deref().or(self.all.as_deref()),
+        match url.scheme() {
+            SCHEME_HTTPS => self.https.as_ref(),
+            SCHEME_HTTP => self.http.as_ref(),
             _ => None,
-        };
-        let Some(raw_proxy) = selected.map(str::trim).filter(|value| !value.is_empty()) else {
-            return Ok(None);
-        };
-        let parsed = parse_http_proxy_url(raw_proxy)?;
-        Ok(Some(ValidatedProxy {
-            raw: raw_proxy.to_owned(),
-            parsed,
-        }))
+        }
     }
 }
 
@@ -140,9 +166,11 @@ pub(super) struct CachedProxyClient {
     pub(super) client: reqwest::Client,
 }
 
+#[derive(Clone)]
 pub(super) struct ValidatedProxy {
     pub(super) raw: String,
-    pub(super) parsed: reqwest::Url,
+    parsed: reqwest::Url,
+    pub(super) reqwest_proxy: reqwest::Proxy,
 }
 
 impl fmt::Debug for ValidatedProxy {
@@ -154,8 +182,28 @@ impl fmt::Debug for ValidatedProxy {
     }
 }
 
-#[derive(Clone)]
-pub(super) enum NoProxyEntry {
+pub(super) fn scrub_hop_error(
+    error: AdfontesError,
+    proxy: Option<&ValidatedProxy>,
+) -> AdfontesError {
+    match (error, proxy) {
+        (AdfontesError::Network { url, detail }, Some(proxy)) => AdfontesError::Network {
+            url: scrub_proxy_userinfo(&url, proxy),
+            detail: scrub_proxy_userinfo(&detail, proxy),
+        },
+        (AdfontesError::Configuration { detail }, Some(proxy)) => AdfontesError::Configuration {
+            detail: scrub_proxy_userinfo(&detail, proxy),
+        },
+        (other, _) => other,
+    }
+}
+
+pub(super) fn scrub_proxy_userinfo(message: &str, proxy: &ValidatedProxy) -> String {
+    scrub_proxy_userinfo_parts(message, &proxy.raw, &proxy.parsed)
+}
+
+#[derive(Debug, Clone)]
+enum NoProxyEntry {
     MatchAll,
     Ip { address: IpAddr, port: Option<u16> },
     Cidr(IpNet),
@@ -191,7 +239,27 @@ impl NoProxyEntry {
     }
 }
 
-pub(super) fn parse_no_proxy_entry(raw_rule: &str) -> Option<NoProxyEntry> {
+fn validate_proxy(raw_proxy: &str) -> Result<ValidatedProxy, AdfontesError> {
+    let parsed = parse_http_proxy_url(raw_proxy)?;
+    let reqwest_proxy = reqwest::Proxy::all(parsed.as_str()).map_err(|proxy_error| {
+        let sanitized_error = proxy_error.without_url();
+        let detail =
+            scrub_proxy_userinfo_parts(&format_error_chain(&sanitized_error), raw_proxy, &parsed);
+        AdfontesError::Configuration {
+            detail: format!(
+                "invalid proxy URL `{}`: {detail}",
+                redact_proxy_url(raw_proxy)
+            ),
+        }
+    })?;
+    Ok(ValidatedProxy {
+        raw: raw_proxy.to_owned(),
+        parsed,
+        reqwest_proxy,
+    })
+}
+
+fn parse_no_proxy_entry(raw_rule: &str) -> Option<NoProxyEntry> {
     let trimmed = raw_rule.trim();
     if trimmed.is_empty() {
         return None;
@@ -253,25 +321,51 @@ pub(super) fn parse_no_proxy_entry(raw_rule: &str) -> Option<NoProxyEntry> {
     })
 }
 
-pub(super) fn scrub_hop_error(
-    error: AdfontesError,
-    proxy: Option<&ValidatedProxy>,
-) -> AdfontesError {
-    match (error, proxy) {
-        (AdfontesError::Network { url, detail }, Some(proxy)) => AdfontesError::Network {
-            url: scrub_proxy_userinfo(&url, proxy),
-            detail: scrub_proxy_userinfo(&detail, proxy),
-        },
-        (AdfontesError::Configuration { detail }, Some(proxy)) => AdfontesError::Configuration {
-            detail: scrub_proxy_userinfo(&detail, proxy),
-        },
-        (other, _) => other,
+fn parse_http_proxy_url(raw_proxy: &str) -> Result<reqwest::Url, AdfontesError> {
+    let has_disallowed_chars = raw_proxy
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace());
+    let parsed = (!has_disallowed_chars)
+        .then(|| reqwest::Url::parse(raw_proxy).ok())
+        .flatten()
+        .filter(|url| !url.cannot_be_a_base())
+        .ok_or_else(|| AdfontesError::Configuration {
+            detail: format!(
+                "invalid proxy URL `{}` (expected http:// or https:// URL with host)",
+                redact_proxy_url(raw_proxy)
+            ),
+        })?;
+    let after_scheme = raw_proxy
+        .get(parsed.scheme().len()..)
+        .and_then(|rest| rest.strip_prefix("://"));
+    let has_scheme_authority = after_scheme.is_some_and(|rest| !rest.starts_with(['/', '\\']));
+    let redacted = redact_proxy_url(raw_proxy);
+    if !matches!(parsed.scheme(), SCHEME_HTTP | SCHEME_HTTPS) {
+        let detail = if has_scheme_authority && redacted != REDACTED_PROXY_PLACEHOLDER {
+            format!(
+                "unsupported proxy scheme `{}` for `{redacted}` (only http and https proxies are supported)",
+                parsed.scheme(),
+            )
+        } else {
+            format!(
+                "invalid proxy URL `{REDACTED_PROXY_PLACEHOLDER}` (expected http:// or https:// URL with host)"
+            )
+        };
+        return Err(AdfontesError::Configuration { detail });
     }
+    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    let has_ambiguous_at = raw_proxy.matches('@').count() > usize::from(has_userinfo);
+    if !has_scheme_authority || parsed.host_str().is_none_or(str::is_empty) || has_ambiguous_at {
+        return Err(AdfontesError::Configuration {
+            detail: format!("invalid proxy URL authority `{redacted}`"),
+        });
+    }
+    Ok(parsed)
 }
 
-pub(super) fn scrub_proxy_userinfo(message: &str, proxy: &ValidatedProxy) -> String {
-    let username = proxy.parsed.username();
-    let password = proxy.parsed.password();
+fn scrub_proxy_userinfo_parts(message: &str, raw_proxy: &str, parsed: &reqwest::Url) -> String {
+    let username = parsed.username();
+    let password = parsed.password();
     if username.is_empty() && password.is_none() {
         return message.to_owned();
     }
@@ -280,7 +374,7 @@ pub(super) fn scrub_proxy_userinfo(message: &str, proxy: &ValidatedProxy) -> Str
         |secret| format!("{username}:{secret}@"),
     );
     let mut scrubbed = message.replace(&normalized_userinfo, REDACTED_USERINFO_AT);
-    if let Some((_, rest)) = proxy.raw.split_once("://") {
+    if let Some((_, rest)) = raw_proxy.split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if let Some((raw_userinfo, _)) = authority.rsplit_once('@')
             && !raw_userinfo.is_empty()
@@ -291,7 +385,7 @@ pub(super) fn scrub_proxy_userinfo(message: &str, proxy: &ValidatedProxy) -> Str
     scrubbed
 }
 
-pub(super) fn redact_proxy_url(raw_proxy: &str) -> String {
+fn redact_proxy_url(raw_proxy: &str) -> String {
     if raw_proxy
         .chars()
         .any(|character| character.is_control() || character.is_whitespace())
@@ -325,46 +419,8 @@ pub(super) fn redact_proxy_url(raw_proxy: &str) -> String {
     )
 }
 
-fn parse_http_proxy_url(raw_proxy: &str) -> Result<reqwest::Url, AdfontesError> {
-    let has_disallowed_chars = raw_proxy
-        .chars()
-        .any(|character| character.is_control() || character.is_whitespace());
-    let parsed = (!has_disallowed_chars)
-        .then(|| reqwest::Url::parse(raw_proxy).ok())
-        .flatten()
-        .filter(|url| !url.cannot_be_a_base())
-        .ok_or_else(|| AdfontesError::Configuration {
-            detail: format!(
-                "invalid proxy URL `{}` (expected http:// or https:// URL with host)",
-                redact_proxy_url(raw_proxy)
-            ),
-        })?;
-    if !matches!(parsed.scheme(), SCHEME_HTTP | SCHEME_HTTPS) {
-        return Err(AdfontesError::Configuration {
-            detail: format!(
-                "unsupported proxy scheme `{}` for `{}` (only http and https proxies are supported)",
-                parsed.scheme(),
-                redact_proxy_url(raw_proxy)
-            ),
-        });
-    }
-    let after_scheme = raw_proxy
-        .get(parsed.scheme().len()..)
-        .and_then(|rest| rest.strip_prefix("://"));
-    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
-    let has_ambiguous_at = raw_proxy.matches('@').count() > usize::from(has_userinfo);
-    if after_scheme.is_none_or(|rest| rest.starts_with(['/', '\\']))
-        || parsed.host_str().is_none_or(str::is_empty)
-        || has_ambiguous_at
-    {
-        return Err(AdfontesError::Configuration {
-            detail: format!(
-                "invalid proxy URL authority `{}`",
-                redact_proxy_url(raw_proxy)
-            ),
-        });
-    }
-    Ok(parsed)
+fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|value| !value.is_empty())
 }
 
 fn first_non_empty_env(primary: &str, fallback: &str) -> Option<String> {
@@ -401,11 +457,86 @@ mod tests {
             all: Some("socks5h://127.0.0.1:1080".to_owned()),
             ..ProxyConfig::none()
         };
-        let url = HttpUrl::parse("https://example.org/paper.pdf").unwrap();
         assert!(matches!(
-            config.select_proxy_for_url(&url, false, &[]).unwrap_err(),
+            ValidatedProxies::try_from_config(&config).unwrap_err(),
             AdfontesError::Configuration { .. }
         ));
+    }
+
+    #[test]
+    fn ignores_shadowed_invalid_all_proxy_when_both_scheme_slots_are_set() {
+        let config = ProxyConfig {
+            http: Some("http://proxy-http.example:8080".to_owned()),
+            https: Some("http://proxy-https.example:8443".to_owned()),
+            all: Some("socks5://127.0.0.1:1080".to_owned()),
+            no_proxy: Vec::new(),
+        };
+        let proxies = ValidatedProxies::try_from_config(&config).unwrap();
+        let plain_url = HttpUrl::parse("http://example.org/a").unwrap();
+        let secure_url = HttpUrl::parse("https://example.org/a").unwrap();
+
+        assert_eq!(
+            proxies
+                .select_for_url(&plain_url, false)
+                .map(|proxy| proxy.raw.as_str()),
+            Some("http://proxy-http.example:8080")
+        );
+        assert_eq!(
+            proxies
+                .select_for_url(&secure_url, false)
+                .map(|proxy| proxy.raw.as_str()),
+            Some("http://proxy-https.example:8443")
+        );
+    }
+
+    #[test]
+    fn whitespace_only_scheme_proxy_falls_back_to_all_proxy() {
+        let valid_config = ProxyConfig {
+            http: Some("   ".to_owned()),
+            https: Some("\t".to_owned()),
+            all: Some("http://fallback.example:8080".to_owned()),
+            no_proxy: Vec::new(),
+        };
+        let proxies = ValidatedProxies::try_from_config(&valid_config).unwrap();
+        let plain_url = HttpUrl::parse("http://example.org/a").unwrap();
+        let secure_url = HttpUrl::parse("https://example.org/a").unwrap();
+        let invalid_config = ProxyConfig {
+            all: Some("socks5://127.0.0.1:1080".to_owned()),
+            ..valid_config
+        };
+
+        assert_eq!(
+            proxies
+                .select_for_url(&plain_url, false)
+                .map(|proxy| proxy.raw.as_str()),
+            Some("http://fallback.example:8080")
+        );
+        assert_eq!(
+            proxies
+                .select_for_url(&secure_url, false)
+                .map(|proxy| proxy.raw.as_str()),
+            Some("http://fallback.example:8080")
+        );
+        assert!(matches!(
+            ValidatedProxies::try_from_config(&invalid_config).unwrap_err(),
+            AdfontesError::Configuration { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_effective_proxy_even_when_no_proxy_matches_all() {
+        let config = ProxyConfig {
+            all: Some("socks5://alice:s3cr3t@proxy.corp:1080".to_owned()),
+            no_proxy: vec!["*".to_owned()],
+            ..ProxyConfig::none()
+        };
+        let rendered = ValidatedProxies::try_from_config(&config)
+            .unwrap_err()
+            .to_string();
+
+        assert!(rendered.contains("socks5://<redacted>@proxy.corp:1080"));
+        assert!(!rendered.contains("s3cr3t"));
+        assert!(!rendered.contains("alice"));
     }
 
     #[rstest]
@@ -440,19 +571,13 @@ mod tests {
                 "0.1".to_owned(),
             ],
         };
-        let rules: Vec<NoProxyEntry> = config
-            .no_proxy
-            .iter()
-            .filter_map(|raw| parse_no_proxy_entry(raw))
-            .collect();
+        let proxies = ValidatedProxies::try_from_config(&config).unwrap();
         let url = HttpUrl::parse(raw_url).unwrap();
 
         assert_eq!(
-            config
-                .select_proxy_for_url(&url, false, &rules)
-                .unwrap()
-                .map(|proxy| proxy.raw)
-                .as_deref(),
+            proxies
+                .select_for_url(&url, false)
+                .map(|proxy| proxy.raw.as_str()),
             expected_proxy
         );
     }
@@ -480,6 +605,9 @@ mod tests {
         "s3cr3t"
     )]
     #[case("alice:s3cr3t@proxy.corp:8080", "<configured proxy>", "s3cr3t")]
+    #[case("alice:/s3cr3t@proxy.corp:8080", "<configured proxy>", "s3cr3t")]
+    #[case("alice:///s3cr3t@proxy.corp:8080", "<configured proxy>", "s3cr3t")]
+    #[case(r"alice://\s3cr3t@proxy.corp:8080", "<configured proxy>", "s3cr3t")]
     #[case(
         "alice:s3cr3t@proxy.corp:8080/r?u=http://x",
         "<configured proxy>",
@@ -516,18 +644,12 @@ mod tests {
 
     #[test]
     fn scrubs_proxy_userinfo_without_corrupting_short_usernames() {
-        let short_proxy = ValidatedProxy {
-            raw: "http://e@proxy.corp:8080".to_owned(),
-            parsed: parse_http_proxy_url("http://e@proxy.corp:8080").unwrap(),
-        };
+        let short_proxy = validate_proxy("http://e@proxy.corp:8080").unwrap();
         let short_scrubbed = scrub_proxy_userinfo(
             "error sending request: proxy http://e@proxy.corp:8080/ refused",
             &short_proxy,
         );
-        let encoded_proxy = ValidatedProxy {
-            raw: "http://alice:p^ss@proxy.corp:8080".to_owned(),
-            parsed: parse_http_proxy_url("http://alice:p^ss@proxy.corp:8080").unwrap(),
-        };
+        let encoded_proxy = validate_proxy("http://alice:p^ss@proxy.corp:8080").unwrap();
         let encoded_scrubbed = scrub_proxy_userinfo(
             "connect failed via http://alice:p%5Ess@proxy.corp:8080/",
             &encoded_proxy,

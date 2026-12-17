@@ -27,8 +27,8 @@ use self::body::{
 };
 pub use self::proxy::ProxyConfig;
 use self::proxy::{
-    CachedProxyClient, NoProxyEntry, ProxyClientSlots, ValidatedProxy, parse_no_proxy_entry,
-    redact_proxy_url, scrub_hop_error, scrub_proxy_userinfo,
+    CachedProxyClient, ProxyClientSlots, ValidatedProxies, ValidatedProxy, scrub_hop_error,
+    scrub_proxy_userinfo,
 };
 use self::ssrf::{
     SsrfDnsResolver, find_ssrf_block_reason, is_loopback_target_allowed,
@@ -114,21 +114,22 @@ impl Default for TransportConfig {
 pub struct HttpClient {
     config: TransportConfig,
     blocked_host_suffixes: Vec<String>,
-    no_proxy_rules: Vec<NoProxyEntry>,
+    proxies: ValidatedProxies,
     direct_client: reqwest::Client,
     proxy_clients: Arc<Mutex<ProxyClientSlots>>,
 }
 
 impl HttpClient {
-    /// Constructs a validated [`HttpClient`], pre-parsing configured blocked host suffixes and
-    /// `NO_PROXY` rules and building the SSRF-pinned direct HTTP(S) connection pool (backed by
-    /// `reqwest`'s `rustls`/`aws-lc-rs` OS platform verifier).
+    /// Constructs a validated [`HttpClient`], pre-parsing blocked host suffixes, effective HTTP(S)
+    /// proxy settings, and `NO_PROXY` rules, then building the SSRF-pinned direct HTTP(S)
+    /// connection pool (backed by `reqwest`'s `rustls`/`aws-lc-rs` OS platform verifier).
     ///
     /// # Errors
     ///
     /// Returns [`AdfontesError::SafetyBlock`] if any `ADFONTES_BLOCKED_HOST_SUFFIXES` entry is
-    /// malformed, or [`AdfontesError::Configuration`] if `User-Agent` is invalid or `reqwest`
-    /// fails to initialize the TLS/HTTP client.
+    /// malformed, or [`AdfontesError::Configuration`] if `User-Agent` is invalid, any effective
+    /// HTTP(S) proxy URL is invalid or unsupported, or `reqwest` fails to initialize the TLS/HTTP
+    /// client.
     pub fn try_new(config: TransportConfig) -> Result<Self, AdfontesError> {
         validate_user_agent(&config.user_agent)?;
         let blocked_host_suffixes = config
@@ -136,17 +137,12 @@ impl HttpClient {
             .iter()
             .map(|raw| normalize_and_validate_blocked_suffix(raw))
             .collect::<Result<Vec<_>, _>>()?;
-        let no_proxy_rules = config
-            .proxy
-            .no_proxy
-            .iter()
-            .filter_map(|raw| parse_no_proxy_entry(raw))
-            .collect();
+        let proxies = ValidatedProxies::try_from_config(&config.proxy)?;
         let direct_client = build_direct_client(&config)?;
         Ok(Self {
             config,
             blocked_host_suffixes,
-            no_proxy_rules,
+            proxies,
             direct_client,
             proxy_clients: Arc::new(Mutex::new(ProxyClientSlots::default())),
         })
@@ -163,7 +159,7 @@ impl HttpClient {
     ///
     /// Returns [`AdfontesError::SafetyBlock`] on SSRF, redirect-cap, or decompression-bomb blocks;
     /// [`AdfontesError::PayloadTooLarge`] when the response exceeds its media-type byte ceiling;
-    /// [`AdfontesError::Configuration`] if proxy validation or proxy client initialization fails;
+    /// [`AdfontesError::Configuration`] if lazy proxy client initialization fails;
     /// or [`AdfontesError::Network`] on network, DNS, header, timeout, or TLS failures.
     pub async fn get(
         &self,
@@ -207,11 +203,7 @@ impl HttpClient {
             let allow_loopback =
                 is_loopback_target_allowed(&current_url, &self.config.allowed_loopback_addrs);
             validate_hostname_policy(&current_url, allow_loopback, &self.blocked_host_suffixes)?;
-            let proxy = self.config.proxy.select_proxy_for_url(
-                &current_url,
-                allow_loopback,
-                &self.no_proxy_rules,
-            )?;
+            let proxy = self.proxies.select_for_url(&current_url, allow_loopback);
             if proxy.is_some() {
                 validate_proxied_target_dns(
                     &current_url,
@@ -223,11 +215,11 @@ impl HttpClient {
 
             let hop_timeout = remaining_timeout(deadline, current_url.as_str())?;
             let client = self
-                .client_for_hop(&current_url, proxy.as_ref())
-                .map_err(|error| scrub_hop_error(error, proxy.as_ref()))?;
+                .client_for_hop(&current_url, proxy)
+                .map_err(|error| scrub_hop_error(error, proxy))?;
             let response = send_single_hop(&client, &current_url, accept, hop_timeout)
                 .await
-                .map_err(|error| scrub_hop_error(error, proxy.as_ref()))?;
+                .map_err(|error| scrub_hop_error(error, proxy))?;
             let response_status = response.status();
             let status = response_status.as_u16();
 
@@ -256,7 +248,7 @@ impl HttpClient {
             );
             let raw_body = read_bounded_http_body(response, body_policy, current_url.as_str())
                 .await
-                .map_err(|error| scrub_hop_error(error, proxy.as_ref()))?;
+                .map_err(|error| scrub_hop_error(error, proxy))?;
             let body = decode_content_encoding(
                 raw_body,
                 &content_encodings,
@@ -343,17 +335,7 @@ fn build_proxy_client(
     transport_config: &TransportConfig,
     proxy: &ValidatedProxy,
 ) -> Result<reqwest::Client, AdfontesError> {
-    let reqwest_proxy = reqwest::Proxy::all(proxy.parsed.as_str()).map_err(|proxy_error| {
-        let sanitized_error = proxy_error.without_url();
-        let detail = scrub_proxy_userinfo(&format_error_chain(&sanitized_error), proxy);
-        AdfontesError::Configuration {
-            detail: format!(
-                "invalid proxy URL `{}`: {detail}",
-                redact_proxy_url(&proxy.raw)
-            ),
-        }
-    })?;
-    let builder = base_client_builder(transport_config).proxy(reqwest_proxy);
+    let builder = base_client_builder(transport_config).proxy(proxy.reqwest_proxy.clone());
     finish_client_builder(builder).map_err(|detail| AdfontesError::Configuration {
         detail: scrub_proxy_userinfo(&detail, proxy),
     })
@@ -798,19 +780,64 @@ mod tests {
             ..TransportConfig::default()
         };
         let target_url = HttpUrl::parse("https://example.org/paper").unwrap();
-        let validated_secret = config
-            .proxy
-            .select_proxy_for_url(&target_url, false, &[])
-            .unwrap()
-            .unwrap();
         let client = HttpClient::try_new(config).unwrap();
+        let validated_secret = client.proxies.select_for_url(&target_url, false).unwrap();
         let _ = client
-            .client_for_hop(&target_url, Some(&validated_secret))
+            .client_for_hop(&target_url, Some(validated_secret))
             .unwrap();
         let debug_repr = format!("{client:?}");
+        let proxies_debug = format!("{:?}", client.proxies);
 
         assert!(!debug_repr.contains("s3cr3t"));
         assert!(!debug_repr.contains("alice"));
+        assert!(!proxies_debug.contains("s3cr3t"));
+        assert!(!proxies_debug.contains("alice"));
+    }
+
+    #[rstest]
+    #[case(ProxyConfig {
+        https: Some("socks5://alice:s3cr3t@proxy.corp:1080".to_owned()),
+        no_proxy: vec!["*".to_owned()],
+        ..ProxyConfig::none()
+    })]
+    #[case(ProxyConfig {
+        all: Some("socks5://alice:s3cr3t@proxy.corp:1080".to_owned()),
+        no_proxy: vec!["*".to_owned()],
+        ..ProxyConfig::none()
+    })]
+    fn rejects_invalid_proxy_at_client_construction_with_redacted_credentials(
+        #[case] proxy: ProxyConfig,
+    ) {
+        let loopback: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let mut allowed_loopback_addrs = BTreeSet::new();
+        allowed_loopback_addrs.insert(loopback);
+        let error = HttpClient::try_new(TransportConfig {
+            proxy,
+            allowed_loopback_addrs,
+            ..TransportConfig::default()
+        })
+        .unwrap_err();
+        let rendered = error.to_string();
+
+        assert!(matches!(error, AdfontesError::Configuration { .. }));
+        assert!(rendered.contains("socks5://<redacted>@proxy.corp:1080"));
+        assert!(!rendered.contains("s3cr3t"));
+        assert!(!rendered.contains("alice"));
+    }
+
+    #[test]
+    fn blocked_host_suffix_safety_block_precedes_invalid_proxy_error() {
+        let error = HttpClient::try_new(TransportConfig {
+            blocked_host_suffixes: vec!["not a valid suffix!".to_owned()],
+            proxy: ProxyConfig {
+                https: Some("socks5://127.0.0.1:1080".to_owned()),
+                ..ProxyConfig::none()
+            },
+            ..TransportConfig::default()
+        })
+        .unwrap_err();
+
+        assert!(matches!(error, AdfontesError::SafetyBlock { .. }));
     }
 
     #[test]

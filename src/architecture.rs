@@ -123,7 +123,7 @@ define_architecture! {
     /// SSRF-pinned async HTTP(S) client and charset decoder (`transport`).
     Transport    => [Archive, Model] (owns_external: ["reqwest", "ipnet", "mime", "encoding_rs", "tokio"]) (modules: {
         body  => [],
-        proxy => [],
+        proxy => [body],
         ssrf  => [],
     }),
     /// Pure-Rust PDF page indexing and lossless vector page slicing (`pdf`).

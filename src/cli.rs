@@ -1089,4 +1089,181 @@ mod tests {
                 .is_some_and(|text| text.contains("Second MCP Paper"))
         );
     }
+
+    const INVALID_TEST_PROXY: &str = "socks5://alice:s3cr3t@127.0.0.1:1080";
+    const EXPECTED_INVALID_PROXY_MESSAGE: &str = "configuration error: unsupported proxy scheme `socks5` for `socks5://<redacted>@127.0.0.1:1080` (only http and https proxies are supported)";
+
+    #[test]
+    fn invalid_proxy_keeps_help_version_and_slice_pdf_working() {
+        let sandbox = TestAppSandbox::new();
+        let pdf_path = sandbox
+            .write_test_pdf(&sandbox.path().join("pdfs"), "doc.pdf", &["One", "Two"])
+            .unwrap();
+        let app = sandbox.app_with_https_proxy(None, INVALID_TEST_PROXY);
+        let help_code = run_from_args_with_io(
+            ["adfontes", "--help"],
+            &app,
+            Cursor::new(b""),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            || false,
+        );
+        let version_code = run_from_args_with_io(
+            ["adfontes", "--version"],
+            &app,
+            Cursor::new(b""),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            || false,
+        );
+        let slice_code = run_from_args_with_io(
+            [
+                "adfontes",
+                "slice-pdf",
+                &pdf_path.display().to_string(),
+                "-p",
+                "1",
+            ],
+            &app,
+            Cursor::new(b""),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            || false,
+        );
+
+        assert_eq!(help_code, EXIT_OK);
+        assert_eq!(version_code, EXIT_OK);
+        assert_eq!(slice_code, EXIT_OK);
+    }
+
+    #[test]
+    fn invalid_proxy_keeps_mcp_startup_and_slice_pdf_working() {
+        let sandbox = TestAppSandbox::new();
+        let pdf_path = sandbox
+            .write_test_pdf(&sandbox.path().join("mcp-pdfs"), "doc.pdf", &["One", "Two"])
+            .unwrap();
+        let app = sandbox.app_with_https_proxy(None, INVALID_TEST_PROXY);
+        let init_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        });
+        let slice_call = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "slice_pdf",
+                "arguments": {
+                    "pdf_path": pdf_path.display().to_string(),
+                    "start_page": 1
+                }
+            }
+        });
+        let frames = formatdoc! {"
+            {init_frame}
+            {slice_call}
+        "};
+        let mut mcp_stdout = Vec::new();
+        let mcp_code = run_from_args_with_io(
+            ["adfontes", "mcp"],
+            &app,
+            Cursor::new(frames.as_bytes()),
+            &mut mcp_stdout,
+            &mut Vec::new(),
+            || false,
+        );
+        let replies: Vec<Value> = String::from_utf8(mcp_stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
+
+        assert_eq!(mcp_code, EXIT_OK);
+        assert_eq!(replies[1].pointer("/result/isError"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn invalid_proxy_fails_cli_fetch_before_connecting() {
+        let server = spawn_connection_probe();
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app_with_https_proxy(Some(server.addr), INVALID_TEST_PROXY);
+        let target_url = format!("http://{}/article.md", server.addr);
+        let mut fetch_stderr = Vec::new();
+        let fetch_code = run_from_args_with_io(
+            ["adfontes", "fetch", &target_url],
+            &app,
+            Cursor::new(b""),
+            &mut Vec::new(),
+            &mut fetch_stderr,
+            || false,
+        );
+        let accepted = server.finish();
+        let stderr_text = String::from_utf8(fetch_stderr).unwrap();
+
+        assert_eq!(fetch_code, EXIT_ERROR);
+        assert_eq!(
+            stderr_text,
+            format!("adfontes: {EXPECTED_INVALID_PROXY_MESSAGE}\n")
+        );
+        assert!(!accepted);
+    }
+
+    #[test]
+    fn invalid_proxy_fails_mcp_fetch_before_connecting() {
+        let sandbox = TestAppSandbox::new();
+        let server = spawn_connection_probe();
+        let app = sandbox.app_with_https_proxy(Some(server.addr), INVALID_TEST_PROXY);
+        let target_url = format!("http://{}/article.md", server.addr);
+        let init_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        });
+        let fetch_call = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": { "target": target_url }
+            }
+        });
+        let frames = formatdoc! {"
+            {init_frame}
+            {fetch_call}
+        "};
+        let mut mcp_stdout = Vec::new();
+        let mcp_code = run_from_args_with_io(
+            ["adfontes", "mcp"],
+            &app,
+            Cursor::new(frames.as_bytes()),
+            &mut mcp_stdout,
+            &mut Vec::new(),
+            || false,
+        );
+        let accepted = server.finish();
+        let replies: Vec<Value> = String::from_utf8(mcp_stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
+        let mcp_text = replies[1]
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+
+        assert_eq!(mcp_code, EXIT_OK);
+        assert_eq!(replies[1].pointer("/result/isError"), Some(&json!(true)));
+        assert_eq!(mcp_text, EXPECTED_INVALID_PROXY_MESSAGE);
+        assert!(!accepted);
+    }
+
+    fn spawn_connection_probe() -> LoopbackServerGuard<bool> {
+        LoopbackServerGuard::spawn(|listener, shutdown| {
+            accept_unless_shutdown(&listener, &shutdown).is_some()
+        })
+    }
 }

@@ -1,4 +1,4 @@
-//! Fail-closed `SafetyBlock`, request-budget, proxy, oversized-PDF, and HTML depth-limit tests.
+//! Fail-closed `SafetyBlock`, request-budget, oversized-PDF, and HTML depth-limit tests.
 
 use std::time::{Duration, Instant};
 
@@ -13,10 +13,9 @@ use crate::model::{
     AdfontesError, ExtractedPayload, ParsedTarget, PayloadSizeLimit, PdfByteLimit, TextFormat,
     UnavailableReason,
 };
-use crate::resolve::config::ResolverEndpoints;
+use crate::resolve::resolve_target;
 use crate::resolve::session::MAX_WATERFALL_HTTP_REQUESTS;
-use crate::resolve::{ResolverConfig, resolve_target};
-use crate::transport::{HttpClient, ProxyConfig, TransportConfig};
+use crate::transport::{HttpClient, TransportConfig};
 
 #[tokio::test(flavor = "current_thread")]
 async fn doi_propagates_safety_block_from_pmcid_xml_dtd_attack() {
@@ -60,44 +59,6 @@ async fn oa_pool_propagates_ssrf_safety_block_fail_closed() {
 
     let failure = env.resolve("10.1000/ssrf-pool").await.unwrap_err();
     assert!(matches!(failure, AdfontesError::SafetyBlock { .. }));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn doi_and_arxiv_surface_unsupported_proxy_error_instead_of_generic_failure() {
-    let transport = TransportConfig {
-        proxy: ProxyConfig {
-            all: Some("socks5://127.0.0.1:1080".to_owned()),
-            ..ProxyConfig::none()
-        },
-        ..TransportConfig::default()
-    };
-    let client = HttpClient::try_new(transport).unwrap();
-    let config = ResolverConfig {
-        contact_email: None,
-        endpoints: ResolverEndpoints {
-            arxiv_org: "https://example.org/arxiv".to_owned(),
-            export_arxiv_org: "https://example.org/export".to_owned(),
-            ar5iv: "https://example.org/ar5iv".to_owned(),
-            doi_org: "https://example.org/doi".to_owned(),
-            openalex: "https://example.org/openalex".to_owned(),
-            ..ResolverEndpoints::production()
-        },
-    };
-    let doi_target = ParsedTarget::parse("10.1000/proxy-check").unwrap();
-    let arxiv_target = ParsedTarget::parse("2409.13740").unwrap();
-    let doi_failure = resolve_target(&doi_target, &client, &config, PdfByteLimit::DEFAULT)
-        .await
-        .unwrap_err();
-    let arxiv_failure = resolve_target(&arxiv_target, &client, &config, PdfByteLimit::DEFAULT)
-        .await
-        .unwrap_err();
-
-    assert!(
-        matches!(doi_failure, AdfontesError::Configuration { ref detail } if detail.contains("socks5"))
-    );
-    assert!(
-        matches!(arxiv_failure, AdfontesError::Configuration { ref detail } if detail.contains("socks5"))
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
