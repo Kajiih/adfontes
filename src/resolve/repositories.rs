@@ -17,7 +17,6 @@ use crate::extract::{
 };
 use crate::model::{
     AdfontesError, ArxivId, Doi, HttpUrl, PmcId, Pmid, RfcNumber, ScholarlyId, TextFormat,
-    WorkMetadata,
 };
 use crate::pdf::index_pdf_bytes;
 use crate::transport::HttpResponse;
@@ -228,12 +227,10 @@ async fn expand_pmcid(
 
     match fetch_provider_json(&search_url, ACCEPT_JSON, budget).await? {
         JsonFetchOutcome::Document(search_doc) => {
-            let mut metadata = WorkMetadata::default();
-            let mut discovery = ProviderDiscovery::default();
-            if search_doc.extract_europe_pmc_record(&mut metadata, &mut discovery) {
+            if let Some(epmc) = search_doc.parse_europe_pmc_record() {
                 session.mark_europe_pmc_core_fetched();
-                session.merge_metadata(metadata);
-                session.ingest_discovery(discovery, &origin, depth);
+                session.merge_metadata(epmc.metadata);
+                session.ingest_discovery(epmc.discovery, &origin, depth);
             }
         }
         JsonFetchOutcome::Unavailable { reason, transient } => {
@@ -286,12 +283,10 @@ async fn expand_pmid(
 
     match fetch_provider_json(&search_url, ACCEPT_JSON, budget).await? {
         JsonFetchOutcome::Document(search_doc) => {
-            let mut metadata = WorkMetadata::default();
-            let mut discovery = ProviderDiscovery::default();
-            if search_doc.extract_europe_pmc_record(&mut metadata, &mut discovery) {
+            if let Some(epmc) = search_doc.parse_europe_pmc_record() {
                 session.mark_europe_pmc_core_fetched();
-                session.merge_metadata(metadata);
-                session.ingest_discovery(discovery, &origin, depth);
+                session.merge_metadata(epmc.metadata);
+                session.ingest_discovery(epmc.discovery, &origin, depth);
             } else if depth == 0 {
                 session.record_endpoint_failure(
                     ENDPOINT_EPMC_PMID,
@@ -333,10 +328,9 @@ async fn expand_doi(
         },
     )?;
 
-    let mut metadata = WorkMetadata::default();
     let mut discovery = ProviderDiscovery::default();
     match csl_outcome {
-        JsonFetchOutcome::Document(csl) => csl.merge_csl_work(&mut metadata),
+        JsonFetchOutcome::Document(csl) => session.merge_metadata(csl.parse_csl_work()),
         JsonFetchOutcome::Unavailable { reason, .. } => {
             session.record_endpoint_failure(ENDPOINT_DOI_CSL, reason);
         }
@@ -347,7 +341,9 @@ async fn expand_doi(
     match oa_outcome {
         JsonFetchOutcome::Document(oa_work) => {
             oa_discovery_succeeded = true;
-            oa_work.merge_openalex_work(&mut metadata, &mut discovery);
+            let oa = oa_work.parse_openalex_work();
+            session.merge_metadata(oa.metadata);
+            discovery.merge(oa.discovery);
         }
         JsonFetchOutcome::Unavailable { reason, transient } => {
             oa_discovery_transient_error |= transient;
@@ -358,7 +354,9 @@ async fn expand_doi(
         match outcome {
             JsonFetchOutcome::Document(upw_work) => {
                 oa_discovery_succeeded = true;
-                upw_work.merge_unpaywall_work(&mut metadata, &mut discovery);
+                let upw = upw_work.parse_unpaywall_work();
+                session.merge_metadata(upw.metadata);
+                discovery.merge(upw.discovery);
             }
             JsonFetchOutcome::Unavailable { reason, transient } => {
                 oa_discovery_transient_error |= transient;
@@ -370,7 +368,6 @@ async fn expand_doi(
         session.mark_upstream_error();
     }
 
-    session.merge_metadata(metadata);
     session.ingest_discovery(discovery, &origin, depth);
     Ok(())
 }
@@ -387,9 +384,7 @@ async fn expand_rfc(
     let tracker_url = config.ietf_doc_json_url(rfc)?;
     match fetch_provider_json(&tracker_url, ACCEPT_JSON, budget).await? {
         JsonFetchOutcome::Document(doc_meta) => {
-            let mut metadata = WorkMetadata::default();
-            doc_meta.merge_ietf_doc(&mut metadata);
-            session.merge_metadata(metadata);
+            session.merge_metadata(doc_meta.parse_ietf_doc());
         }
         JsonFetchOutcome::Unavailable { reason, transient } => {
             record_json_unavailable(session, ENDPOINT_IETF_DATATRACKER, reason, transient);

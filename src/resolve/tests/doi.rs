@@ -551,6 +551,74 @@ async fn doi_alias_arxiv_and_oa_pool_503_report_upstream_unavailable() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn generic_csl_venue_upgrades_to_openalex_journal_while_specific_venue_wins() {
+    let env = MockResolverEnv::start().await;
+    env.mount_json(&[
+        (
+            "/doi/10.1000/generic-csl",
+            json!({"title": "Preprint Indexed DOI", "container-title": "arXiv"}),
+        ),
+        (
+            "/openalex/works/https://doi.org/10.1000/generic-csl",
+            json!({
+                "primary_location": {"source": {"display_name": "Nature"}},
+                "best_oa_location": null,
+                "locations": []
+            }),
+        ),
+        (
+            "/doi/10.1000/specific-csl",
+            json!({"title": "Journal DOI", "container-title": "Journal of Science"}),
+        ),
+        (
+            "/openalex/works/https://doi.org/10.1000/specific-csl",
+            json!({
+                "primary_location": {"source": {"display_name": "Secondary Mirror"}},
+                "best_oa_location": null,
+                "locations": []
+            }),
+        ),
+    ])
+    .await;
+
+    let upgraded = env.resolve("10.1000/generic-csl").await.unwrap();
+    let preserved = env.resolve("10.1000/specific-csl").await.unwrap();
+
+    assert_eq!(upgraded.metadata.venue_or_source.as_deref(), Some("Nature"));
+    assert_eq!(
+        preserved.metadata.venue_or_source.as_deref(),
+        Some("Journal of Science")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn generic_csl_venue_upgrades_to_unpaywall_journal_when_openalex_absent() {
+    let env = MockResolverEnv::start_with_email("researcher@university.edu").await;
+    env.mount_json(&[
+        (
+            "/doi/10.1000/generic-upw",
+            json!({"title": "Preprint Unpaywall DOI", "container-title": "arXiv"}),
+        ),
+        (
+            "/openalex/works/https://doi.org/10.1000/generic-upw",
+            json!({"best_oa_location": null, "locations": []}),
+        ),
+        (
+            "/unpaywall/v2/10.1000/generic-upw",
+            json!({"journal_name": "Unpaywall Review", "is_oa": false}),
+        ),
+    ])
+    .await;
+
+    let doc = env.resolve("10.1000/generic-upw").await.unwrap();
+
+    assert_eq!(
+        doc.metadata.venue_or_source.as_deref(),
+        Some("Unpaywall Review")
+    );
+}
+
 fn spawn_concurrent_doi_barrier_server(
     expected_legs: usize,
 ) -> (SocketAddr, thread::JoinHandle<()>) {

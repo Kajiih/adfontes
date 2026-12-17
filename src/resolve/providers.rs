@@ -1,4 +1,4 @@
-//! Bounded JSON cursors and metadata mergers for scholarly provider APIs.
+//! Bounded JSON cursors and pure metadata parsers for scholarly provider APIs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -62,6 +62,22 @@ impl ProviderDiscovery {
         }
     }
 
+    pub(super) fn merge(&mut self, other: Self) {
+        for alias in other.aliases {
+            self.push_alias(alias);
+        }
+        for pdf_url in other.pdf_urls {
+            push_unique_url(&mut self.pdf_urls, &mut self.seen_pdf_urls, pdf_url);
+        }
+        for landing_url in other.landing_urls {
+            push_unique_url(
+                &mut self.landing_urls,
+                &mut self.seen_landing_urls,
+                landing_url,
+            );
+        }
+    }
+
     pub(super) fn push_alias(&mut self, id: ScholarlyId) {
         if self.seen_aliases.insert(id.canonical_key()) {
             self.aliases.push(id);
@@ -69,20 +85,23 @@ impl ProviderDiscovery {
     }
 
     pub(super) fn push_pdf(&mut self, raw: &str) {
-        if let Ok(parsed) = HttpUrl::parse(raw)
-            && self.seen_pdf_urls.insert(parsed.as_str().to_owned())
-        {
-            self.pdf_urls.push(parsed);
+        if let Ok(parsed) = HttpUrl::parse(raw) {
+            push_unique_url(&mut self.pdf_urls, &mut self.seen_pdf_urls, parsed);
         }
     }
 
     pub(super) fn push_landing(&mut self, raw: &str) {
-        if let Ok(parsed) = HttpUrl::parse(raw)
-            && self.seen_landing_urls.insert(parsed.as_str().to_owned())
-        {
-            self.landing_urls.push(parsed);
+        if let Ok(parsed) = HttpUrl::parse(raw) {
+            push_unique_url(&mut self.landing_urls, &mut self.seen_landing_urls, parsed);
         }
     }
+}
+
+/// Parsed bibliographic metadata and follow-up discovery links extracted from a single provider.
+#[derive(Debug, Default)]
+pub(super) struct ProviderRecord {
+    pub(super) metadata: WorkMetadata,
+    pub(super) discovery: ProviderDiscovery,
 }
 
 /// Size-bounded, parsed provider JSON payload encapsulating [`serde_json::Value`] inside `providers`.
@@ -97,63 +116,56 @@ impl JsonDoc {
         serde_json::from_slice(bytes).ok().map(Self)
     }
 
-    pub(super) fn merge_csl_work(&self, metadata: &mut WorkMetadata) {
+    pub(super) fn parse_csl_work(&self) -> WorkMetadata {
         let root = self.cursor();
-        set_clean_if_none(&mut metadata.title, root.key(FIELD_TITLE).str());
-        if metadata.authors.is_empty() {
-            push_given_family_authors(root.key(FIELD_AUTHOR), &mut metadata.authors);
-        }
-        if metadata.year.is_none() {
-            metadata.year = csl_first_year(root.key("issued"))
+        let mut authors = Vec::new();
+        push_given_family_authors(root.key(FIELD_AUTHOR), &mut authors);
+        WorkMetadata {
+            title: root.key(FIELD_TITLE).clean_str(),
+            authors,
+            year: csl_first_year(root.key("issued"))
                 .or_else(|| csl_first_year(root.key("published-print")))
-                .or_else(|| csl_first_year(root.key("published-online")));
-        }
-        set_clean_if_none(
-            &mut metadata.venue_or_source,
-            root.key("container-title").string_or_first(),
-        );
-        if metadata.abstract_text.is_none() {
-            metadata.abstract_text = root
+                .or_else(|| csl_first_year(root.key("published-online"))),
+            venue_or_source: root
+                .key("container-title")
+                .string_or_first()
+                .map(sanitize_inline_text)
+                .filter(|val| !val.is_empty()),
+            abstract_text: root
                 .key(FIELD_ABSTRACT)
                 .str()
                 .map(clean_html_fragment)
-                .filter(|val| !val.is_empty());
+                .filter(|val| !val.is_empty()),
+            ..WorkMetadata::default()
         }
     }
 
-    pub(super) fn merge_openalex_work(
-        &self,
-        metadata: &mut WorkMetadata,
-        discovery: &mut ProviderDiscovery,
-    ) {
+    pub(super) fn parse_openalex_work(&self) -> ProviderRecord {
         let root = self.cursor();
-        set_clean_if_none(&mut metadata.title, root.key(FIELD_TITLE).str());
-        if metadata.authors.is_empty() {
-            for authorship in root.key("authorships").array() {
-                if let Some(name) = authorship
-                    .key(FIELD_AUTHOR)
-                    .key(FIELD_DISPLAY_NAME)
-                    .clean_str()
-                {
-                    metadata.authors.push(name);
-                }
+        let mut authors = Vec::new();
+        for authorship in root.key("authorships").array() {
+            if let Some(name) = authorship
+                .key(FIELD_AUTHOR)
+                .key(FIELD_DISPLAY_NAME)
+                .clean_str()
+            {
+                authors.push(name);
             }
         }
-        if metadata.year.is_none() {
-            metadata.year = root.key("publication_year").year();
-        }
-        set_clean_if_none(
-            &mut metadata.venue_or_source,
-            root.key("primary_location")
+        let metadata = WorkMetadata {
+            title: root.key(FIELD_TITLE).clean_str(),
+            authors,
+            year: root.key("publication_year").year(),
+            venue_or_source: root
+                .key("primary_location")
                 .key("source")
                 .key(FIELD_DISPLAY_NAME)
-                .str(),
-        );
-        if metadata.abstract_text.is_none() {
-            metadata.abstract_text =
-                reconstruct_inverted_abstract(root.key("abstract_inverted_index"));
-        }
+                .clean_str(),
+            abstract_text: reconstruct_inverted_abstract(root.key("abstract_inverted_index")),
+            ..WorkMetadata::default()
+        };
 
+        let mut discovery = ProviderDiscovery::default();
         let ids = root.key("ids");
         if let Some(pmcid) = ids
             .key(FIELD_PMCID)
@@ -175,34 +187,36 @@ impl JsonDoc {
 
         let best = root.key(FIELD_BEST_OA_LOCATION);
         if best.key(FIELD_IS_OA).bool() != Some(false) {
-            collect_location(best, FIELD_PDF_URL, FIELD_LANDING_PAGE_URL, discovery);
+            collect_location(best, FIELD_PDF_URL, FIELD_LANDING_PAGE_URL, &mut discovery);
         }
         for loc in root.key("locations").array() {
             if loc.key(FIELD_IS_OA).bool() == Some(true) {
-                collect_location(loc, FIELD_PDF_URL, FIELD_LANDING_PAGE_URL, discovery);
+                collect_location(loc, FIELD_PDF_URL, FIELD_LANDING_PAGE_URL, &mut discovery);
             }
+        }
+        ProviderRecord {
+            metadata,
+            discovery,
         }
     }
 
-    pub(super) fn merge_unpaywall_work(
-        &self,
-        metadata: &mut WorkMetadata,
-        discovery: &mut ProviderDiscovery,
-    ) {
+    pub(super) fn parse_unpaywall_work(&self) -> ProviderRecord {
         let root = self.cursor();
-        set_clean_if_none(&mut metadata.title, root.key(FIELD_TITLE).str());
-        if metadata.authors.is_empty() {
-            push_given_family_authors(root.key("z_authors"), &mut metadata.authors);
-        }
-        if metadata.year.is_none() {
-            metadata.year = root.key("year").year();
-        }
-        set_clean_if_none(
-            &mut metadata.venue_or_source,
-            root.key("journal_name").str(),
-        );
+        let mut authors = Vec::new();
+        push_given_family_authors(root.key("z_authors"), &mut authors);
+        let metadata = WorkMetadata {
+            title: root.key(FIELD_TITLE).clean_str(),
+            authors,
+            year: root.key("year").year(),
+            venue_or_source: root.key("journal_name").clean_str(),
+            ..WorkMetadata::default()
+        };
+        let mut discovery = ProviderDiscovery::default();
         if root.key(FIELD_IS_OA).bool() == Some(false) {
-            return;
+            return ProviderRecord {
+                metadata,
+                discovery,
+            };
         }
         let best = root.key(FIELD_BEST_OA_LOCATION);
         if best.key(FIELD_IS_OA).bool() != Some(false) {
@@ -210,63 +224,66 @@ impl JsonDoc {
                 best,
                 FIELD_UNPAYWALL_PDF,
                 FIELD_UNPAYWALL_LANDING,
-                discovery,
+                &mut discovery,
             );
         }
         for loc in root.key("oa_locations").array() {
             if loc.key(FIELD_IS_OA).bool() != Some(false) {
-                collect_location(loc, FIELD_UNPAYWALL_PDF, FIELD_UNPAYWALL_LANDING, discovery);
+                collect_location(
+                    loc,
+                    FIELD_UNPAYWALL_PDF,
+                    FIELD_UNPAYWALL_LANDING,
+                    &mut discovery,
+                );
             }
+        }
+        ProviderRecord {
+            metadata,
+            discovery,
         }
     }
 
-    pub(super) fn extract_europe_pmc_record(
-        &self,
-        metadata: &mut WorkMetadata,
-        discovery: &mut ProviderDiscovery,
-    ) -> bool {
+    pub(super) fn parse_europe_pmc_record(&self) -> Option<ProviderRecord> {
         let record = self.cursor().key("resultList").key("result").first();
         if record.0.is_none_or(|val| !val.is_object()) {
-            return false;
+            return None;
         }
 
-        set_clean_if_none(&mut metadata.title, record.key(FIELD_TITLE).str());
-        if metadata.authors.is_empty() {
-            for author in record.key("authorList").key(FIELD_AUTHOR).array() {
-                if let Some(name) = author.key("fullName").clean_str() {
-                    metadata.authors.push(name);
-                }
-            }
-            if metadata.authors.is_empty()
-                && let Some(authors_summary) = record.key("authorString").str()
-            {
-                for part in authors_summary.split(',') {
-                    let cleaned = sanitize_inline_text(part.trim_end_matches('.'));
-                    if !cleaned.is_empty() {
-                        metadata.authors.push(cleaned);
-                    }
-                }
+        let mut authors = Vec::new();
+        for author in record.key("authorList").key(FIELD_AUTHOR).array() {
+            if let Some(name) = author.key("fullName").clean_str() {
+                authors.push(name);
             }
         }
-        if metadata.year.is_none() {
-            metadata.year = record.key("pubYear").year();
-        }
-        if let Some(journal) = record
-            .key("journalInfo")
-            .key("journal")
-            .key(FIELD_TITLE)
-            .clean_str()
-            .or_else(|| record.key("journalTitle").clean_str())
+        if authors.is_empty()
+            && let Some(authors_summary) = record.key("authorString").str()
         {
-            metadata.venue_or_source = Some(journal);
+            for part in authors_summary.split(',') {
+                let cleaned = sanitize_inline_text(part.trim_end_matches('.'));
+                if !cleaned.is_empty() {
+                    authors.push(cleaned);
+                }
+            }
         }
-        if metadata.abstract_text.is_none() {
-            metadata.abstract_text = record
+        let metadata = WorkMetadata {
+            title: record.key(FIELD_TITLE).clean_str(),
+            authors,
+            year: record.key("pubYear").year(),
+            venue_or_source: record
+                .key("journalInfo")
+                .key("journal")
+                .key(FIELD_TITLE)
+                .clean_str()
+                .or_else(|| record.key("journalTitle").clean_str()),
+            abstract_text: record
                 .key("abstractText")
                 .str()
                 .map(clean_html_fragment)
-                .filter(|val| !val.is_empty());
-        }
+                .filter(|val| !val.is_empty()),
+            ..WorkMetadata::default()
+        };
+
+        let mut discovery = ProviderDiscovery::default();
         for entry in record.key("fullTextUrlList").key("fullTextUrl").array() {
             let is_pdf = entry
                 .key("documentStyle")
@@ -297,32 +314,35 @@ impl JsonDoc {
         {
             discovery.push_alias(follow_up);
         }
-        metadata.has_bibliographic_fields() || !discovery.is_empty()
+        (metadata.has_bibliographic_fields() || !discovery.is_empty()).then_some(ProviderRecord {
+            metadata,
+            discovery,
+        })
     }
 
-    pub(super) fn merge_ietf_doc(&self, metadata: &mut WorkMetadata) {
+    pub(super) fn parse_ietf_doc(&self) -> WorkMetadata {
         let root = self.cursor();
-        set_clean_if_none(&mut metadata.title, root.key(FIELD_TITLE).str());
-        if metadata.authors.is_empty() {
-            for author in root.key("authors").array() {
-                if let Some(name) = author.key("name").clean_str() {
-                    metadata.authors.push(name);
-                }
+        let mut authors = Vec::new();
+        for author in root.key("authors").array() {
+            if let Some(name) = author.key("name").clean_str() {
+                authors.push(name);
             }
         }
-        if metadata.year.is_none() {
-            metadata.year = root.key("time").year();
+        let mut notes = Vec::new();
+        append_ietf_relation_note(root.key("obsoleted_by"), "Obsoleted by", &mut notes);
+        append_ietf_relation_note(root.key("updated_by"), "Updated by", &mut notes);
+        WorkMetadata {
+            title: root.key(FIELD_TITLE).clean_str(),
+            authors,
+            year: root.key("time").year(),
+            abstract_text: root.key(FIELD_ABSTRACT).clean_str(),
+            venue_or_source: root
+                .key("std_level")
+                .clean_str()
+                .map(|level| format!("IETF ({level})")),
+            notes,
+            ..WorkMetadata::default()
         }
-        set_clean_if_none(&mut metadata.abstract_text, root.key(FIELD_ABSTRACT).str());
-        if let Some(level) = root.key("std_level").clean_str() {
-            metadata.venue_or_source = Some(format!("IETF ({level})"));
-        }
-        append_ietf_relation_note(
-            root.key("obsoleted_by"),
-            "Obsoleted by",
-            &mut metadata.notes,
-        );
-        append_ietf_relation_note(root.key("updated_by"), "Updated by", &mut metadata.notes);
     }
 
     const fn cursor(&self) -> JsonCursor<'_> {
@@ -422,12 +442,6 @@ fn collect_location(
     }
 }
 
-fn set_clean_if_none(slot: &mut Option<String>, raw: Option<&str>) {
-    if slot.is_none() {
-        *slot = raw.map(sanitize_inline_text).filter(|val| !val.is_empty());
-    }
-}
-
 fn extract_pmcid_from_value(raw: &str) -> Option<PmcId> {
     let trimmed = raw.trim().trim_end_matches('/');
     if let Ok(direct) = PmcId::parse(trimmed) {
@@ -519,20 +533,27 @@ fn reconstruct_inverted_abstract(cursor: JsonCursor<'_>) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+fn push_unique_url(out: &mut Vec<HttpUrl>, seen: &mut BTreeSet<String>, url: HttpUrl) {
+    if seen.insert(url.as_str().to_owned()) {
+        out.push(url);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn openalex_inverted_abstract_deduplicates_positions_and_preserves_prefix_order() {
-        let mut meta = WorkMetadata::default();
-        let mut discovery = ProviderDiscovery::default();
-        JsonDoc::parse(
+        let parsed = JsonDoc::parse(
             br#"{"abstract_inverted_index":{"zebra":[0,0,0,5000],"alpha":[2],"middle":[1]}}"#,
         )
         .unwrap()
-        .merge_openalex_work(&mut meta, &mut discovery);
-        assert_eq!(meta.abstract_text.as_deref(), Some("zebra middle alpha"));
+        .parse_openalex_work();
+        assert_eq!(
+            parsed.metadata.abstract_text.as_deref(),
+            Some("zebra middle alpha")
+        );
     }
 
     #[test]
@@ -543,11 +564,9 @@ mod tests {
         let flood_payload = format!(
             r#"{{"title":"Bounded Study","abstract_inverted_index":{{"flood":[{out_of_range}],"ignored":[1],"bad":-1}}}}"#
         );
-        let mut flood_meta = WorkMetadata::default();
-        let mut flood_discovery = ProviderDiscovery::default();
-        JsonDoc::parse(flood_payload.as_bytes())
+        let flood_record = JsonDoc::parse(flood_payload.as_bytes())
             .unwrap()
-            .merge_openalex_work(&mut flood_meta, &mut flood_discovery);
+            .parse_openalex_work();
 
         let mid_prefix = std::iter::repeat_n("5000", 15_997)
             .collect::<Vec<_>>()
@@ -555,15 +574,16 @@ mod tests {
         let mid_payload = format!(
             r#"{{"abstract_inverted_index":{{"kept":[0],"pad":[{mid_prefix}],"tail":[1]}}}}"#
         );
-        let mut mid_meta = WorkMetadata::default();
-        let mut mid_discovery = ProviderDiscovery::default();
-        JsonDoc::parse(mid_payload.as_bytes())
+        let mid_record = JsonDoc::parse(mid_payload.as_bytes())
             .unwrap()
-            .merge_openalex_work(&mut mid_meta, &mut mid_discovery);
+            .parse_openalex_work();
 
-        assert_eq!(flood_meta.title.as_deref(), Some("Bounded Study"));
-        assert_eq!(flood_meta.abstract_text, None);
-        assert_eq!(mid_meta.abstract_text.as_deref(), Some("kept"));
+        assert_eq!(
+            flood_record.metadata.title.as_deref(),
+            Some("Bounded Study")
+        );
+        assert_eq!(flood_record.metadata.abstract_text, None);
+        assert_eq!(mid_record.metadata.abstract_text.as_deref(), Some("kept"));
     }
 
     #[test]
@@ -573,41 +593,38 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         let key_payload = format!(r#"{{"abstract_inverted_index":{{{many_keys},"tail":[0]}}}}"#);
-        let mut key_meta = WorkMetadata::default();
-        let mut key_discovery = ProviderDiscovery::default();
-        JsonDoc::parse(key_payload.as_bytes())
+        let key_record = JsonDoc::parse(key_payload.as_bytes())
             .unwrap()
-            .merge_openalex_work(&mut key_meta, &mut key_discovery);
+            .parse_openalex_work();
 
-        let mut bad_meta = WorkMetadata::default();
-        let mut bad_discovery = ProviderDiscovery::default();
-        JsonDoc::parse(
+        let bad_record = JsonDoc::parse(
             br#"{"title":"Non-map Abstract","abstract_inverted_index":[1,2,3],"publication_year":-1}"#,
         )
         .unwrap()
-        .merge_openalex_work(&mut bad_meta, &mut bad_discovery);
+        .parse_openalex_work();
 
-        assert_eq!(key_meta.abstract_text, None);
-        assert_eq!(bad_meta.title.as_deref(), Some("Non-map Abstract"));
-        assert_eq!(bad_meta.abstract_text, None);
-        assert_eq!(bad_meta.year, None);
+        assert_eq!(key_record.metadata.abstract_text, None);
+        assert_eq!(
+            bad_record.metadata.title.as_deref(),
+            Some("Non-map Abstract")
+        );
+        assert_eq!(bad_record.metadata.abstract_text, None);
+        assert_eq!(bad_record.metadata.year, None);
     }
 
     #[test]
     fn csl_and_ietf_degrade_leniently_on_invalid_years_and_nulls() {
-        let mut csl_meta = WorkMetadata::default();
-        JsonDoc::parse(
+        let csl_meta = JsonDoc::parse(
             br#"{"issued":{"date-parts":[null,[-5]]},"published-print":{"date-parts":[["2025.0"]]},"abstract":"<jats:p>Significance at <i>p</i> &lt; 0.05 and <b>n</b> &gt; 10.</jats:p>"}"#,
         )
         .unwrap()
-        .merge_csl_work(&mut csl_meta);
+        .parse_csl_work();
 
-        let mut ietf_meta = WorkMetadata::default();
-        JsonDoc::parse(
+        let ietf_meta = JsonDoc::parse(
             br#"{"title":"HTTP Semantics","obsoleted_by":[null,"/doc/rfc9110/"],"updated_by":[null]}"#,
         )
         .unwrap()
-        .merge_ietf_doc(&mut ietf_meta);
+        .parse_ietf_doc();
 
         assert_eq!(csl_meta.year, Some(2025));
         assert_eq!(
@@ -619,45 +636,42 @@ mod tests {
 
     #[test]
     fn europe_pmc_degrades_leniently_on_null_authors_bad_year_and_trailing_hits() {
-        let mut epmc_meta = WorkMetadata::default();
-        let mut discovery = ProviderDiscovery::default();
         let doc = JsonDoc::parse(
             br#"{"resultList":{"result":[{"authorList":{"author":null},"authorString":"Ada Lovelace.","pubYear":-1,"abstractText":"<p>First result.</p><p>Second &lt; 0.01.</p>"},{"pubYear":{"unexpected":1}}]}}"#,
         )
         .unwrap();
-        let found = doc.extract_europe_pmc_record(&mut epmc_meta, &mut discovery);
+        let record = doc.parse_europe_pmc_record().unwrap();
 
-        assert!(found);
-        assert_eq!(epmc_meta.authors, vec!["Ada Lovelace"]);
-        assert_eq!(epmc_meta.year, None);
+        assert_eq!(record.metadata.authors, vec!["Ada Lovelace"]);
+        assert_eq!(record.metadata.year, None);
         assert_eq!(
-            epmc_meta.abstract_text.as_deref(),
+            record.metadata.abstract_text.as_deref(),
             Some("First result. Second < 0.01.")
         );
     }
 
     #[test]
     fn isolates_malformed_sibling_fields_and_enforces_4_mib_cap() {
-        let mut csl_meta = WorkMetadata::default();
-        JsonDoc::parse(
+        let csl_meta = JsonDoc::parse(
             br#"{"title":"Fault Isolated CSL","author":"not-an-array","issued":{"date-parts":"bad"},"abstract":42,"published-print":{"date-parts":[[2024]]}}"#,
         )
         .unwrap()
-        .merge_csl_work(&mut csl_meta);
+        .parse_csl_work();
 
-        let mut oa_meta = WorkMetadata::default();
-        let mut oa_discovery = ProviderDiscovery::default();
-        JsonDoc::parse(
+        let oa_record = JsonDoc::parse(
             br#"{"title":"Fault Isolated OA","authorships":123,"locations":"oops","abstract_inverted_index":{"Clean":[0],"abstract":[1]}}"#,
         )
         .unwrap()
-        .merge_openalex_work(&mut oa_meta, &mut oa_discovery);
+        .parse_openalex_work();
 
         let oversized = vec![b' '; MAX_METADATA_JSON_BYTES + 1];
         assert!(JsonDoc::parse(&oversized).is_none());
         assert_eq!(csl_meta.title.as_deref(), Some("Fault Isolated CSL"));
         assert_eq!(csl_meta.year, Some(2024));
-        assert_eq!(oa_meta.abstract_text.as_deref(), Some("Clean abstract"));
+        assert_eq!(
+            oa_record.metadata.abstract_text.as_deref(),
+            Some("Clean abstract")
+        );
     }
 
     #[test]
@@ -669,43 +683,40 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         let payload = format!(r#"{{"abstract_inverted_index":{{"{big_word}":[{positions}]}}}}"#);
-        let mut meta = WorkMetadata::default();
-        let mut discovery = ProviderDiscovery::default();
-        JsonDoc::parse(payload.as_bytes())
+        let record = JsonDoc::parse(payload.as_bytes())
             .unwrap()
-            .merge_openalex_work(&mut meta, &mut discovery);
+            .parse_openalex_work();
 
-        let abstract_text = meta.abstract_text.expect("abstract prefix must fit budget");
+        let abstract_text = record
+            .metadata
+            .abstract_text
+            .expect("abstract prefix must fit budget");
         assert_ne!(abstract_text, "");
         assert!(abstract_text.len() <= MAX_INVERTED_ABSTRACT_BYTES);
     }
 
     #[test]
     fn europe_pmc_falls_back_on_blank_journal_title_and_rejects_signed_year_strings() {
-        let mut epmc_meta = WorkMetadata::default();
-        let mut discovery = ProviderDiscovery::default();
         let doc = JsonDoc::parse(
             br#"{"resultList":{"result":[{"journalInfo":{"journal":{"title":"   "}},"journalTitle":"Fallback Journal","pubYear":"+2025"}]}}"#,
         )
         .unwrap();
-        let found = doc.extract_europe_pmc_record(&mut epmc_meta, &mut discovery);
+        let record = doc.parse_europe_pmc_record().unwrap();
 
-        assert!(found);
         assert_eq!(
-            epmc_meta.venue_or_source.as_deref(),
+            record.metadata.venue_or_source.as_deref(),
             Some("Fallback Journal")
         );
-        assert_eq!(epmc_meta.year, None);
+        assert_eq!(record.metadata.year, None);
     }
 
     #[test]
     fn provider_discovery_deduplicates_aliases_and_keeps_pdf_and_landing_sets_independent() {
-        let mut meta = WorkMetadata::default();
-        let mut discovery = ProviderDiscovery::default();
         let payload = br#"{"ids":{"pmcid":"https://pmc.ncbi.nlm.nih.gov/articles/PMC10016948/","pmid":"https://pubmed.ncbi.nlm.nih.gov/36998643","doi":"https://doi.org/10.1111/RSSC.12435"},"best_oa_location":{"is_oa":true,"pdf_url":"https://mirror.example.org/shared","landing_page_url":"https://mirror.example.org/shared"}}"#;
-        JsonDoc::parse(payload)
+        let mut discovery = JsonDoc::parse(payload)
             .unwrap()
-            .merge_openalex_work(&mut meta, &mut discovery);
+            .parse_openalex_work()
+            .discovery;
         discovery.push_alias(ScholarlyId::parse("10.1111/rssc.12435").unwrap());
         let parts = discovery.into_parts();
 
@@ -715,22 +726,43 @@ mod tests {
     }
 
     #[test]
+    fn provider_discovery_merge_deduplicates_and_preserves_order() {
+        let mut first = ProviderDiscovery::default();
+        first.push_alias(ScholarlyId::parse("10.1111/RSSC.12435").unwrap());
+        first.push_pdf("https://a.example.org/paper.pdf");
+        first.push_landing("https://a.example.org/landing");
+
+        let mut second = ProviderDiscovery::default();
+        second.push_alias(ScholarlyId::parse("10.1111/rssc.12435").unwrap());
+        second.push_alias(ScholarlyId::parse("PMC1234567").unwrap());
+        second.push_pdf("https://a.example.org/paper.pdf");
+        second.push_pdf("https://b.example.org/paper.pdf");
+        second.push_landing("https://a.example.org/landing");
+        second.push_landing("https://b.example.org/landing");
+
+        first.merge(second);
+        let parts = first.into_parts();
+        assert_eq!(parts.aliases.len(), 2);
+        assert_eq!(parts.pdf_urls.len(), 2);
+        assert_eq!(parts.landing_urls.len(), 2);
+        assert_eq!(
+            parts.pdf_urls[1].as_str(),
+            "https://b.example.org/paper.pdf"
+        );
+    }
+
+    #[test]
     fn europe_pmc_rejects_empty_record_and_distinguishes_alias_only_metadata() {
-        let mut empty_meta = WorkMetadata::default();
-        let mut empty_discovery = ProviderDiscovery::default();
-        let empty_found = JsonDoc::parse(br#"{"resultList":{"result":[{}]}}"#)
+        let empty = JsonDoc::parse(br#"{"resultList":{"result":[{}]}}"#)
             .unwrap()
-            .extract_europe_pmc_record(&mut empty_meta, &mut empty_discovery);
+            .parse_europe_pmc_record();
 
-        let mut alias_meta = WorkMetadata::default();
-        let mut alias_discovery = ProviderDiscovery::default();
-        let alias_found = JsonDoc::parse(br#"{"resultList":{"result":[{"pmcid":"PMC1234567"}]}}"#)
+        let alias_only = JsonDoc::parse(br#"{"resultList":{"result":[{"pmcid":"PMC1234567"}]}}"#)
             .unwrap()
-            .extract_europe_pmc_record(&mut alias_meta, &mut alias_discovery);
+            .parse_europe_pmc_record()
+            .unwrap();
 
-        assert!(!empty_found);
-        assert!(!empty_meta.has_bibliographic_fields());
-        assert!(alias_found);
-        assert!(!alias_meta.has_bibliographic_fields());
+        assert!(empty.is_none());
+        assert!(!alias_only.metadata.has_bibliographic_fields());
     }
 }
