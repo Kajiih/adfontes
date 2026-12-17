@@ -45,7 +45,7 @@ Extract a lossless 1–8-page vector slice (and companion extracted Markdown whe
 adfontes slice-pdf /tmp/lit/paper.pdf -p 8-10
 ```
 
-Start the stdio MCP server:
+Start the stdio MCP server (MCP `2026-07-28`, `2025-11-25`, and `2025-06-18`):
 
 ```bash
 adfontes mcp

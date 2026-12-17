@@ -9,13 +9,13 @@ Tracked follow-up directions and explicit non-goals after `v0.4.0`. Items here r
 ## 2. Source Coverage & Extractors
 
 - **Additional specification shorthands**: Evaluate first-class identifier parsers and canonical waterfalls for Python PEPs (`PEP 695`), Rust RFCs, and W3C technical reports alongside `RFC <N>`.
-- **TeX source flattening fidelity**: Improve custom macro expansion (`\newcommand` / `\DeclareMathOperator`) and `.bbl` / bibliography inclusion when flattening arXiv TeX tarballs that separate notation macros from theorem statements.
+- **TeX source flattening fidelity**: Add custom macro expansion (`\newcommand` / `\DeclareMathOperator`) and `.bbl` / bibliography inclusion when flattening arXiv TeX tarballs. Neither is implemented yet: archive extraction currently keeps only `.tex` files and drops `\bibliography` and `\bibliographystyle`, while custom macro expansion requires replacing the current prefix scanner with a tokenizer.
 - **Keyless bibliographic discovery (evaluate)**: Assess whether a read-only `search` subcommand over OpenAlex, Crossref, and arXiv APIs (returning compact candidate lists with open-access indicators ready for `fetch`) belongs in `adfontes` or should stay outside its primary-source reader scope.
 
 ## 3. Explicit Non-Goals & Deferred Decisions
 
 - **Keep `PayloadTooLarge` as an error (no `STATUS: TOO_LARGE` manifest):** Oversized direct URLs and scholarly waterfalls with no smaller open-access copy return an actionable `PayloadTooLarge` error (CLI exit `1`, MCP `isError: true`) instructing callers to retry with `--max-pdf-mib` / `max_pdf_mib` up to `256` instead of writing empty metadata stubs or exiting `0` on an unretrieved artifact.
-- **Structured output (`outputSchema` / `structuredContent` / `--json`) is validation-gated:** Both the CLI and MCP server emit the compact (`≤ 3,600 B`) key-value text manifest without MCP `outputSchema` / `structuredContent` or CLI `--json`. Under MCP `2025-11-25`, returning `structuredContent` recommends duplicating serialized JSON into `content[].text`, which adds ~31–67% payload bytes on representative `adfontes` manifests and inflates `tools/list` on every session turn. Gate any future addition behind an empirical evaluation or concrete programmatic consumer proving net benefit.
+- **Structured output (`outputSchema` / `structuredContent` / `--json`) is validation-gated:** Both the CLI and MCP server emit the compact (`≤ 3,600 B`) key-value text manifest without MCP `outputSchema` / `structuredContent` or CLI `--json`. Under MCP `2025-11-25`, returning `structuredContent` recommends duplicating serialized JSON into `content[].text`, which adds ~31–67% payload bytes on representative `adfontes` manifests and inflates `tools/list`. Gate any future addition behind an empirical evaluation or concrete programmatic consumer proving net benefit.
 
 ## References
 
