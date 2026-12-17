@@ -1688,4 +1688,65 @@ mod tests {
             Some(&json!(-32600))
         );
     }
+
+    // Calibrated against measured single-line `id: 1` responses (2,207 B legacy / 2,464 B modern)
+    // with ~350 B headroom for modest description edits, plus version-string bumps in modern
+    // `serverInfo.version` (e.g. `1.0.0-rc.1`).
+    const LEGACY_TOOLS_LIST_MAX_BYTES: usize = 2_560;
+    const MODERN_TOOLS_LIST_MAX_BYTES: usize = 2_816;
+
+    fn run_mcp_raw_lines(input: &str, expected_lines: usize) -> Vec<String> {
+        let mut tools = StubMcpTools::default();
+        let mut output = Vec::new();
+        serve_io_until(
+            Cursor::new(input.as_bytes()),
+            &mut output,
+            &mut tools,
+            || false,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.ends_with('\n'));
+        let lines: Vec<String> = text
+            .strip_suffix('\n')
+            .unwrap()
+            .split('\n')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), expected_lines);
+        lines
+    }
+
+    fn measured_tools_list_bytes(line: &str) -> usize {
+        let parsed: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(parsed.get("id"), Some(&json!(1)));
+        assert!(parsed.pointer("/result/tools").is_some());
+        line.len()
+    }
+
+    #[test]
+    fn tools_list_wire_payload_fits_within_byte_budget() {
+        let legacy_init = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+        let legacy_request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let modern_request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{{MODERN_META}}}}}"#
+        );
+        let legacy_lines = run_mcp_raw_lines(&format!("{legacy_init}\n{legacy_request}\n"), 2);
+        let modern_lines = run_mcp_raw_lines(&format!("{modern_request}\n"), 1);
+        let legacy_bytes = measured_tools_list_bytes(&legacy_lines[1]);
+        let modern_bytes = measured_tools_list_bytes(&modern_lines[0]);
+
+        assert!(
+            legacy_bytes <= LEGACY_TOOLS_LIST_MAX_BYTES,
+            "legacy tools/list is {legacy_bytes} bytes (max {LEGACY_TOOLS_LIST_MAX_BYTES})"
+        );
+        assert!(
+            modern_bytes <= MODERN_TOOLS_LIST_MAX_BYTES,
+            "modern tools/list is {modern_bytes} bytes (max {MODERN_TOOLS_LIST_MAX_BYTES})"
+        );
+        assert!(
+            modern_bytes > legacy_bytes,
+            "expected modern ({modern_bytes}) > legacy ({legacy_bytes})"
+        );
+    }
 }
