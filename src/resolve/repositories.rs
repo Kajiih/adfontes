@@ -1,6 +1,6 @@
 //! Per-repository frontier expanders for arXiv, Europe PMC (`PMCID`/`PMID`), DOI, and IETF RFCs.
 
-use super::config::{ResolverConfig, build_openalex_doi_url};
+use super::config::ResolverConfig;
 use super::content::{
     ArxivHtmlOutcome, MIME_PLAIN_TEXT, MIN_FULLTEXT_CHARS, extract_arxiv_html_response,
     is_pdf_response, is_plain_text_mime,
@@ -76,11 +76,7 @@ async fn expand_arxiv(
     if budget.check_exhausted_before_step() {
         return Ok(None);
     }
-    let arxiv_html_url = format!(
-        "{}/html/{}",
-        config.endpoints.arxiv_org.trim_end_matches('/'),
-        id.as_str()
-    );
+    let arxiv_html_url = config.arxiv_html_url(id)?;
     if let Some(full_text) = try_arxiv_html_endpoint(
         &arxiv_html_url,
         &origin,
@@ -97,11 +93,7 @@ async fn expand_arxiv(
     if budget.check_exhausted_before_step() {
         return Ok(None);
     }
-    let ar5iv_url = format!(
-        "{}/html/{}",
-        config.endpoints.ar5iv.trim_end_matches('/'),
-        id.as_str()
-    );
+    let ar5iv_url = config.ar5iv_html_url(id)?;
     if let Some(full_text) =
         try_arxiv_html_endpoint(&ar5iv_url, &origin, ENDPOINT_AR5IV, session, budget).await?
     {
@@ -127,11 +119,7 @@ async fn fetch_arxiv_atom_metadata(
     budget: &ResolveBudget<'_>,
     config: &ResolverConfig,
 ) -> Result<(), AdfontesError> {
-    let atom_base_url = HttpUrl::parse(&format!(
-        "{}/api/query",
-        config.endpoints.export_arxiv_org.trim_end_matches('/'),
-    ))?;
-    let atom_url = atom_base_url.with_query_pairs([("id_list", id.as_str())]);
+    let atom_url = config.arxiv_atom_url(id)?;
     let Some(resp) = Endpoint::metadata(ENDPOINT_ARXIV_ATOM)
         .fetch_ok(&atom_url, Some(ACCEPT_XML), session, budget)
         .await?
@@ -159,15 +147,14 @@ async fn fetch_arxiv_atom_metadata(
 }
 
 async fn try_arxiv_html_endpoint(
-    raw_url: &str,
+    url: &HttpUrl,
     origin: &ScholarlyId,
     label: &'static str,
     session: &mut WorkResolution,
     budget: &ResolveBudget<'_>,
 ) -> Result<Option<ResolvedText>, AdfontesError> {
-    let url = HttpUrl::parse(raw_url)?;
     let Some(resp) = Endpoint::structured(label)
-        .fetch_ok(&url, Some(ACCEPT_HTML), session, budget)
+        .fetch_ok(url, Some(ACCEPT_HTML), session, budget)
         .await?
     else {
         return Ok(None);
@@ -197,11 +184,7 @@ async fn try_arxiv_source_endpoint(
     budget: &ResolveBudget<'_>,
     config: &ResolverConfig,
 ) -> Result<Option<ResolvedText>, AdfontesError> {
-    let src_url = HttpUrl::parse(&format!(
-        "{}/src/{}",
-        config.endpoints.export_arxiv_org.trim_end_matches('/'),
-        id.as_str()
-    ))?;
+    let src_url = config.arxiv_source_url(id)?;
     let mut cached_pdf = false;
     if let Some(resp) = Endpoint::pdf_capable(ENDPOINT_ARXIV_SRC, FailureChannel::StructuredSkip)
         .fetch_ok(&src_url, None, session, budget)
@@ -259,12 +242,7 @@ async fn try_arxiv_source_endpoint(
     }
 
     if !cached_pdf {
-        let pdf_url = HttpUrl::parse(&format!(
-            "{}/pdf/{}.pdf",
-            config.endpoints.arxiv_org.trim_end_matches('/'),
-            id.as_str()
-        ))?;
-        session.push_priority_pdf(pdf_url, origin.clone());
+        session.push_priority_pdf(config.arxiv_pdf_url(id)?, origin.clone());
     }
     Ok(None)
 }
@@ -277,11 +255,7 @@ async fn expand_pmcid(
     config: &ResolverConfig,
 ) -> Result<Option<ResolvedText>, AdfontesError> {
     let origin = ScholarlyId::PmcId(pmcid.clone());
-    let base = config.endpoints.europe_pmc.trim_end_matches('/');
-    let search_url = HttpUrl::parse(&format!(
-        "{base}/webservices/rest/search?query=PMCID:{}&format=json&resultType=core",
-        pmcid.as_str()
-    ))?;
+    let search_url = config.europe_pmc_pmcid_search_url(pmcid)?;
 
     match fetch_provider_json(&search_url, ACCEPT_JSON, budget).await? {
         JsonFetchOutcome::Document(search_doc) => {
@@ -301,10 +275,7 @@ async fn expand_pmcid(
     if budget.check_exhausted_before_step() {
         return Ok(None);
     }
-    let xml_url = HttpUrl::parse(&format!(
-        "{base}/webservices/rest/{}/fullTextXML",
-        pmcid.as_str()
-    ))?;
+    let xml_url = config.europe_pmc_full_text_xml_url(pmcid)?;
     let Some(resp) = Endpoint::structured(ENDPOINT_EPMC_XML)
         .fetch_ok(&xml_url, Some(ACCEPT_XML), session, budget)
         .await?
@@ -349,11 +320,7 @@ async fn expand_pmid(
         return Ok(());
     }
     let origin = ScholarlyId::Pmid(pmid.clone());
-    let base = config.endpoints.europe_pmc.trim_end_matches('/');
-    let search_url = HttpUrl::parse(&format!(
-        "{base}/webservices/rest/search?query=EXT_ID:{}%20AND%20SRC:MED&format=json&resultType=core",
-        pmid.as_str()
-    ))?;
+    let search_url = config.europe_pmc_pmid_search_url(pmid)?;
 
     match fetch_provider_json(&search_url, ACCEPT_JSON, budget).await? {
         JsonFetchOutcome::Document(search_doc) => {
@@ -385,22 +352,9 @@ async fn expand_doi(
     config: &ResolverConfig,
 ) -> Result<(), AdfontesError> {
     let origin = ScholarlyId::Doi(doi.clone());
-    let encoded_doi = doi.percent_encoded_path();
-    let contact_email = config.usable_contact_email();
-    let doi_canonical_url = HttpUrl::parse(&format!(
-        "{}/{encoded_doi}",
-        config.endpoints.doi_org.trim_end_matches('/')
-    ))?;
-    let openalex_url = build_openalex_doi_url(config, &encoded_doi, contact_email)?;
-    let unpaywall_url = contact_email
-        .map(|email| {
-            HttpUrl::parse(&format!(
-                "{}/v2/{encoded_doi}",
-                config.endpoints.unpaywall.trim_end_matches('/')
-            ))
-            .map(|base| base.with_query_pairs([("email", email)]))
-        })
-        .transpose()?;
+    let doi_canonical_url = config.doi_csl_url(doi)?;
+    let openalex_url = config.openalex_doi_url(doi)?;
+    let unpaywall_url = config.unpaywall_doi_url(doi)?;
 
     // Run independent metadata legs concurrently, cancelling siblings immediately on fatal errors
     // such as `SafetyBlock`, while preserving deterministic 1 -> 2 -> 3 merges.
@@ -466,13 +420,9 @@ async fn expand_rfc(
     config: &ResolverConfig,
 ) -> Result<Option<ResolvedText>, AdfontesError> {
     let origin = ScholarlyId::Rfc(rfc);
-    let rfc_number = rfc.get();
 
     // 1. IETF Datatracker metadata & obsoleted-by / updated-by status notes.
-    let tracker_url = HttpUrl::parse(&format!(
-        "{}/doc/rfc{rfc_number}/doc.json",
-        config.endpoints.ietf_datatracker.trim_end_matches('/')
-    ))?;
+    let tracker_url = config.ietf_doc_json_url(rfc)?;
     match fetch_provider_json(&tracker_url, ACCEPT_JSON, budget).await? {
         JsonFetchOutcome::Document(doc_meta) => {
             let mut metadata = WorkMetadata::default();
@@ -488,9 +438,7 @@ async fn expand_rfc(
     if budget.check_exhausted_before_step() {
         return Ok(None);
     }
-    if let Some(full_text) =
-        try_rfc_xml_endpoint(rfc_number, &origin, session, budget, config).await?
-    {
+    if let Some(full_text) = try_rfc_xml_endpoint(rfc, &origin, session, budget, config).await? {
         return Ok(Some(full_text));
     }
 
@@ -498,20 +446,17 @@ async fn expand_rfc(
     if budget.check_exhausted_before_step() {
         return Ok(None);
     }
-    try_rfc_text_endpoint(rfc_number, &origin, session, budget, config).await
+    try_rfc_text_endpoint(rfc, &origin, session, budget, config).await
 }
 
 async fn try_rfc_xml_endpoint(
-    rfc_number: u32,
+    rfc: RfcNumber,
     origin: &ScholarlyId,
     session: &mut WorkResolution,
     budget: &ResolveBudget<'_>,
     config: &ResolverConfig,
 ) -> Result<Option<ResolvedText>, AdfontesError> {
-    let xml_url = HttpUrl::parse(&format!(
-        "{}/rfc/rfc{rfc_number}.xml",
-        config.endpoints.rfc_editor.trim_end_matches('/')
-    ))?;
+    let xml_url = config.rfc_editor_xml_url(rfc)?;
     let Some(resp) = Endpoint::structured(ENDPOINT_RFC_XML)
         .fetch_ok(&xml_url, Some(ACCEPT_XML), session, budget)
         .await?
@@ -547,16 +492,13 @@ async fn try_rfc_xml_endpoint(
 }
 
 async fn try_rfc_text_endpoint(
-    rfc_number: u32,
+    rfc: RfcNumber,
     origin: &ScholarlyId,
     session: &mut WorkResolution,
     budget: &ResolveBudget<'_>,
     config: &ResolverConfig,
 ) -> Result<Option<ResolvedText>, AdfontesError> {
-    let txt_url = HttpUrl::parse(&format!(
-        "{}/rfc/rfc{rfc_number}.txt",
-        config.endpoints.rfc_editor.trim_end_matches('/')
-    ))?;
+    let txt_url = config.rfc_editor_txt_url(rfc)?;
     let Some(resp) = Endpoint::metadata(ENDPOINT_RFC_TXT)
         .fetch_ok(&txt_url, Some(MIME_PLAIN_TEXT), session, budget)
         .await?

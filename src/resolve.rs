@@ -19,7 +19,6 @@ mod session;
 mod tests;
 
 pub use self::config::ResolverConfig;
-use self::config::{fallback_metadata_source_url, initial_caller_source_url};
 use self::content::dispatch_http_response;
 use self::http::{ACCEPT_WEB_PREFERRED, BudgetError, HTTP_OK, ResolveBudget};
 use self::oa_pool::{LandingPoolOutcome, try_oa_landing_pool, try_oa_pdf_pool};
@@ -202,7 +201,7 @@ async fn resolve_work(
     budget: &ResolveBudget<'_>,
     config: &ResolverConfig,
 ) -> Result<ExtractedDocument, AdfontesError> {
-    let initial_url = initial_caller_source_url(caller_id, config);
+    let initial_url = config.initial_caller_source_url(caller_id);
     let mut session = WorkResolution::new(caller_id.clone(), initial_url, seed_aliases);
 
     loop {
@@ -237,7 +236,7 @@ async fn resolve_work(
         }
     }
 
-    let fallback_url = fallback_metadata_source_url(caller_id, config);
+    let fallback_url = config.fallback_metadata_source_url(caller_id);
     match session.finish_unavailable(fallback_url, budget.exhaustion()) {
         UnavailableOutcome::MetadataOnly(doc) => Ok(*doc),
         UnavailableOutcome::OversizedPdf(oversized) => Err(AdfontesError::PayloadTooLarge {
