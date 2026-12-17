@@ -30,7 +30,7 @@ pub(super) fn render_xml_list(
         let text = collect_inline_xml_text(item);
         if !text.is_empty() {
             writer.begin_list_item();
-            writer.push_raw(&text);
+            writer.push_prose(&text);
             writer.ensure_newline();
         }
     }

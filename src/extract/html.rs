@@ -180,7 +180,7 @@ impl HtmlRenderState {
 
     const fn new_table_cell() -> Self {
         Self {
-            writer: MarkdownWriter::new(),
+            writer: MarkdownWriter::new_unescaped(),
             in_table_cell: true,
             in_unannotated_katex_depth: 0,
         }
@@ -290,7 +290,8 @@ impl HtmlRenderState {
                 Some(CloseAction::List)
             }
             "ol" => {
-                self.writer.begin_list(ListKind::Ordered { start: 1 });
+                let start = parse_ordered_list_start(element.attr("start"));
+                self.writer.begin_list(ListKind::Ordered { start });
                 Some(CloseAction::List)
             }
             TAG_LI => {
@@ -468,14 +469,14 @@ impl HtmlRenderState {
         let last = self.writer.last_byte();
         if cleaned == " " {
             if last.is_some_and(|byte| !matches!(byte, b' ' | b'\n' | b'(' | b'[')) {
-                self.writer.push_raw(" ");
+                self.writer.push_prose(" ");
             }
             return;
         }
         if cleaned.starts_with(' ') && matches!(last, None | Some(b' ' | b'\n')) {
-            self.writer.push_raw(cleaned.trim_start());
+            self.writer.push_prose(cleaned.trim_start());
         } else {
-            self.writer.push_raw(&cleaned);
+            self.writer.push_prose(&cleaned);
         }
     }
 }
@@ -957,6 +958,38 @@ fn is_fragment_break_tag(tag_lower: &str) -> bool {
                 | "list-item"
                 | "disp-quote"
         )
+}
+
+/// Parses an HTML `<ol start>` attribute under `WHATWG` integer-parsing rules (leading ASCII
+/// whitespace, optional sign, contiguous ASCII digits, ignoring trailing characters).
+///
+/// Missing or digit-less values default to `1`. Negative integers clamp to `0` and positive values
+/// saturate to `u32::MAX` (then clamped to `CommonMark` §5.2's 9-digit limit by `MarkdownWriter`),
+/// intentionally departing from `WHATWG` `long` IDL reflection above `i32::MAX` so all oversized
+/// starts behave uniformly.
+fn parse_ordered_list_start(raw: Option<&str>) -> u32 {
+    let Some(trimmed) = raw.map(str::trim_ascii_start) else {
+        return 1;
+    };
+    let (is_negative, digits_source) = trimmed.strip_prefix('-').map_or_else(
+        || (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+        |rest| (true, rest),
+    );
+    let digit_count = digits_source.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_count == 0 {
+        return 1;
+    }
+    if is_negative {
+        return 0;
+    }
+    digits_source
+        .bytes()
+        .take(digit_count)
+        .fold(0_u32, |value, byte| {
+            value
+                .saturating_mul(10)
+                .saturating_add(u32::from(byte - b'0'))
+        })
 }
 
 fn parse_html_heading_level(tag: &str) -> Option<usize> {
@@ -1673,5 +1706,100 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(clean_html_fragment(fragment), expected);
+    }
+
+    #[rstest]
+    #[case("<ol><li>A</li><li>B</li></ol>", "1. A\n2. B")]
+    #[case("<ol start=\"0\"><li>A</li><li>B</li></ol>", "0. A\n1. B")]
+    #[case("<ol start=\"-0\"><li>A</li></ol>", "0. A")]
+    #[case("<ol start=\"-3\"><li>A</li><li>B</li></ol>", "0. A\n1. B")]
+    #[case("<ol start=\"-\"><li>A</li></ol>", "1. A")]
+    #[case("<ol start=\"+\"><li>A</li></ol>", "1. A")]
+    #[case("<ol start=\"-abc\"><li>A</li></ol>", "1. A")]
+    #[case("<ol start=\"+ 5\"><li>A</li></ol>", "1. A")]
+    #[case("<ol start=\"\"><li>A</li></ol>", "1. A")]
+    #[case("<ol start=\"+5\"><li>A</li><li>B</li></ol>", "5. A\n6. B")]
+    #[case("<ol start=\" \t\n5abc\"><li>A</li></ol>", "5. A")]
+    #[case(
+        "<ol start=\"999999999\"><li>A</li><li>B</li></ol>",
+        "999999999. A\n999999999. B"
+    )]
+    #[case("<ol start=\"99999999999999999999\"><li>A</li></ol>", "999999999. A")]
+    fn honors_html_ordered_list_start_attribute(#[case] list_html: &str, #[case] expected: &str) {
+        let html = format!("<article>{list_html}</article>");
+        let extracted = extract_html_to_markdown(&html).unwrap();
+        assert_eq!(extracted.markdown, expected);
+    }
+
+    #[rstest]
+    #[case("<p># not a heading</p>", r"\# not a heading")]
+    #[case("<p>###### six</p>", r"\###### six")]
+    #[case("<p>####### seven</p>", "####### seven")]
+    #[case("<p>#hashtag</p>", "#hashtag")]
+    #[case("<p>C#</p>", "C#")]
+    #[case("<p><span>#</span> split</p>", r"\# split")]
+    #[case("<p># <em>emph</em></p>", r"\# *emph*")]
+    #[case("<p><em>#</em> emph</p>", "*#* emph")]
+    #[case("<p>   # padded</p>", r"\# padded")]
+    #[case("<p><span> </span># span-padded</p>", r"\# span-padded")]
+    #[case("<p>a   <br>   # b</p>", "a\n\\# b")]
+    #[case("<p><code></code># after-empty-code</p>", r"\# after-empty-code")]
+    #[case("<p><code>   </code># after-blank-code</p>", r"\# after-blank-code")]
+    #[case("<p><d-math></d-math># after-empty-math</p>", r"\# after-empty-math")]
+    #[case("<p><d-code></d-code># after-empty-dcode</p>", r"\# after-empty-dcode")]
+    #[case("<p># <d-math>x</d-math></p>", r"\# $x$")]
+    #[case("<p>```</p>", r"\```")]
+    #[case("<p>```rust</p>", r"\```rust")]
+    #[case("<p><span>``</span>`</p>", r"\```")]
+    #[case("<p><code>``x``</code></p>", "``` ``x`` ```")]
+    #[case("<p><span>``</span><code>x</code></p>", "```x`")]
+    #[case("<p>~~~</p>", r"\~~~")]
+    #[case("<p>&gt;quoted</p>", r"\>quoted")]
+    #[case("<p>---</p>", r"\---")]
+    #[case("<p>* * *</p>", r"\* * *")]
+    #[case("<p>- item</p>", r"\- item")]
+    #[case("<p>1. item</p>", r"1\. item")]
+    #[case("<p>2024. item</p>", r"2024\. item")]
+    #[case("<p>1) item</p>", r"1\) item")]
+    #[case("<p>1.foo</p>", "1.foo")]
+    #[case("<p>1000000000. item</p>", "1000000000. item")]
+    #[case("<p><span>1</span>. split</p>", r"1\. split")]
+    #[case("<p>--</p>", "--")]
+    #[case("<p>a<br>---</p>", "a\n\\---")]
+    #[case("<p>a<br>--</p>", "a\n\\--")]
+    #[case("<p>a<br>===</p>", "a\n\\===")]
+    #[case("<p>a<br/>=</p>", "a\n\\=")]
+    #[case("<p>a<br><span>=</span></p>", "a\n\\=")]
+    #[case("<ul><li># item</li></ul>", r"- \# item")]
+    #[case("<ul><li>- item</li></ul>", r"- \- item")]
+    #[case("<blockquote><p># quoted</p></blockquote>", r"> \# quoted")]
+    #[case("<h1># title</h1>", "# # title")]
+    #[case("<h1>a<br># b</h1>", "# a\n\\# b")]
+    #[case("<p><em>a<br># b</em></p>", "*a\n\\# b*")]
+    fn escapes_commonmark_block_markers_at_start_of_html_prose_lines(
+        #[case] body_html: &str,
+        #[case] expected: &str,
+    ) {
+        let html = format!("<article>{body_html}</article>");
+        let extracted = extract_html_to_markdown(&html).unwrap();
+        assert_eq!(extracted.markdown, expected);
+    }
+
+    #[test]
+    fn leaves_table_cells_unescaped_and_keeps_toc_clean_around_escaped_markers() {
+        let table_html = "<article><table><tr><th>H</th></tr><tr><td>-</td></tr><tr><td>1. x</td></tr><tr><td># 1</td></tr></table></article>";
+        let prose_html = "<article><p># fake</p><p>Title<br>===</p><p>```</p><h2>Real Heading</h2><p>---</p><p>Body</p></article>";
+
+        let table_md = extract_html_to_markdown(table_html).unwrap().markdown;
+        let prose_md = extract_html_to_markdown(prose_html).unwrap().markdown;
+        let headings: Vec<String> = crate::extract::extract_markdown_toc(&prose_md)
+            .into_iter()
+            .map(|entry| entry.heading)
+            .collect();
+
+        assert!(table_md.contains("| - |"));
+        assert!(table_md.contains("| 1. x |"));
+        assert!(table_md.contains("| # 1 |"));
+        assert_eq!(headings, vec!["Real Heading"]);
     }
 }

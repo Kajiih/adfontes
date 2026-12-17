@@ -1,5 +1,6 @@
 //! Shared text normalization, Markdown emitters, and `CommonMark` TOC extraction (`pulldown_cmark`).
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::ops::{ControlFlow, Range};
@@ -10,9 +11,12 @@ use crate::model::sanitize_inline_text;
 
 const MAX_FRONTMATTER_LINES: usize = 40;
 const MIN_FENCE_LEN: usize = 3;
+const MIN_THEMATIC_BREAK_MARKERS: usize = 3;
 const MAX_HEADING_LEVEL: usize = 6;
 const MAX_CODE_LANGUAGE_LEN: usize = 32;
 const MAX_BLOCKQUOTE_DEPTH: usize = 8;
+const MAX_BLOCK_MARKER_INDENT: usize = 3;
+const MAX_ORDERED_LIST_DIGITS: usize = 9;
 const MAX_ORDERED_LIST_START: u32 = 999_999_999;
 const MAX_TOC_ENTRIES: usize = 2_048;
 const YAML_FRONTMATTER_DELIMITER: &str = "---";
@@ -47,7 +51,7 @@ pub struct TocEntry {
 /// lines outside `CommonMark` fenced code blocks.
 #[must_use]
 pub fn normalize_markdown_spacing(raw: &str) -> String {
-    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let unified = normalize_line_endings(raw);
     let fence_ranges = collect_fenced_code_ranges(&unified);
     let mut result = String::with_capacity(unified.len());
     let mut consecutive_blanks: usize = 0;
@@ -148,20 +152,34 @@ pub(super) enum ListKind {
 #[must_use]
 pub(super) struct BlockquoteToken(());
 
-/// Streaming `CommonMark` emitter owning block separation, bounded blockquote nesting, and
-/// per-blockquote list indentation and numbering.
+/// Streaming `CommonMark` emitter owning block separation, line-start prose block-marker escaping,
+/// bounded blockquote nesting, and per-blockquote list indentation and numbering.
 pub(super) struct MarkdownWriter {
     root: BufferFrame,
     blockquotes: Vec<BufferFrame>,
+    escape_block_markers: bool,
 }
 
 impl MarkdownWriter {
-    /// Creates an empty writer with no heap allocations until content or blockquotes are written.
+    /// Creates an empty writer with line-start prose block-marker escaping enabled and no heap
+    /// allocations until content or blockquotes are written.
     #[must_use]
     pub(super) const fn new() -> Self {
+        Self::with_escaping(true)
+    }
+
+    /// Creates an empty writer with line-start prose block-marker escaping disabled (for example
+    /// when rendering text destined for a GFM pipe-table cell).
+    #[must_use]
+    pub(super) const fn new_unescaped() -> Self {
+        Self::with_escaping(false)
+    }
+
+    const fn with_escaping(escape_block_markers: bool) -> Self {
         Self {
             root: BufferFrame::new(),
             blockquotes: Vec::new(),
+            escape_block_markers,
         }
     }
 
@@ -171,13 +189,14 @@ impl MarkdownWriter {
         normalize_markdown_spacing(&self.finish_raw())
     }
 
-    /// Flushes any unclosed blockquotes and returns the raw buffer without running
-    /// `normalize_markdown_spacing`.
+    /// Flushes any unclosed blockquotes, finalizes any pending prose line, and returns the raw
+    /// buffer without running `normalize_markdown_spacing`.
     #[must_use]
     pub(super) fn finish_raw(mut self) -> String {
         while let Some(frame) = self.blockquotes.pop() {
-            push_markdown_blockquote(&mut self.current_frame_mut().text, &frame.text);
+            self.finish_blockquote_frame(frame);
         }
+        self.root.finalize_prose_line();
         self.root.text
     }
 
@@ -195,34 +214,39 @@ impl MarkdownWriter {
 
     /// Appends `'\n'` when the active frame is non-empty and does not already end with a newline.
     pub(super) fn ensure_newline(&mut self) {
-        let out = &mut self.current_frame_mut().text;
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
+        let frame = self.current_frame_mut();
+        frame.finalize_prose_line();
+        if !frame.text.is_empty() && !frame.text.ends_with('\n') {
+            frame.text.push('\n');
         }
+        frame.line_state = LineState::Start;
     }
 
     /// Ensures the active frame ends with a blank line (`"\n\n"`) when non-empty.
     pub(super) fn ensure_blank_line(&mut self) {
-        let out = &mut self.current_frame_mut().text;
-        if out.is_empty() {
+        let frame = self.current_frame_mut();
+        frame.finalize_prose_line();
+        if frame.text.is_empty() {
             return;
         }
-        if !out.ends_with('\n') {
-            out.push_str("\n\n");
-        } else if !out.ends_with("\n\n") {
-            out.push('\n');
+        if !frame.text.ends_with('\n') {
+            frame.text.push_str("\n\n");
+        } else if !frame.text.ends_with("\n\n") {
+            frame.text.push('\n');
         }
+        frame.line_state = LineState::Start;
     }
 
     /// Opens a streaming ATX heading whose inline content follows via subsequent writes.
     pub(super) fn begin_heading(&mut self, level: usize) {
         self.ensure_blank_line();
         let clamped = level.clamp(1, MAX_HEADING_LEVEL);
-        let out = &mut self.current_frame_mut().text;
+        let frame = self.current_frame_mut();
         for _ in 0..clamped {
-            out.push('#');
+            frame.text.push('#');
         }
-        out.push(' ');
+        frame.text.push(' ');
+        frame.line_state = LineState::Raw;
     }
 
     /// Emits a complete single-line ATX heading when `text` is non-empty.
@@ -235,13 +259,13 @@ impl MarkdownWriter {
         self.ensure_blank_line();
     }
 
-    /// Emits a standalone paragraph separated by blank lines when `text` is non-empty.
+    /// Emits a standalone prose paragraph separated by blank lines when `text` is non-empty.
     pub(super) fn push_paragraph(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
         self.ensure_blank_line();
-        self.push_raw(text);
+        self.push_prose(text);
         self.ensure_blank_line();
     }
 
@@ -252,18 +276,36 @@ impl MarkdownWriter {
             return;
         }
         self.ensure_blank_line();
-        push_fenced_code_block(&mut self.current_frame_mut().text, language, trimmed);
+        let frame = self.current_frame_mut();
+        push_fenced_code_block(&mut frame.text, language, trimmed);
+        frame.line_state = LineState::Start;
     }
 
-    /// Emits a collision-safe `CommonMark` inline code span when `code` is non-empty.
+    /// Emits a collision-safe `CommonMark` inline code span when `code` is non-empty, collapsing
+    /// line endings to spaces per `CommonMark` 0.31.2 §6.1 so a code span cannot split across a
+    /// block boundary or inject a line-start marker.
     pub(super) fn push_inline_code(&mut self, code: &str) {
         if code.is_empty() {
             return;
         }
-        push_inline_code(&mut self.current_frame_mut().text, code);
+        let single_line = if code
+            .as_bytes()
+            .iter()
+            .any(|&byte| matches!(byte, b'\n' | b'\r'))
+        {
+            Cow::Owned(normalize_line_endings(code).replace('\n', " "))
+        } else {
+            Cow::Borrowed(code)
+        };
+        let frame = self.current_frame_mut();
+        if matches!(frame.line_state, LineState::Start) {
+            frame.line_state = LineState::Raw;
+        }
+        push_inline_code(&mut frame.text, &single_line);
     }
 
-    /// Emits display (`$$ ... $$`) or inline (`$...$`) math when `formula` is non-blank.
+    /// Emits display (`$$ ... $$`) or inline (`$...$`) math when `formula` is non-blank. Inline
+    /// callers are expected to pass single-line formulas.
     pub(super) fn push_math(&mut self, formula: &str, is_display: bool) {
         let trimmed = formula.trim();
         if trimmed.is_empty() {
@@ -271,9 +313,13 @@ impl MarkdownWriter {
         }
         if is_display {
             self.ensure_blank_line();
-            push_display_math(&mut self.current_frame_mut().text, trimmed);
+            let frame = self.current_frame_mut();
+            push_display_math(&mut frame.text, trimmed);
+            frame.line_state = LineState::Start;
         } else {
-            push_inline_math(&mut self.current_frame_mut().text, trimmed);
+            self.push_raw("$");
+            self.push_raw(trimmed);
+            self.push_raw("$");
         }
     }
 
@@ -328,6 +374,7 @@ impl MarkdownWriter {
         } else {
             frame.text.push_str("- ");
         }
+        frame.line_state = LineState::Start;
     }
 
     /// Closes the innermost list in the active frame and emits a trailing blank line.
@@ -356,14 +403,77 @@ impl MarkdownWriter {
     pub(super) fn end_blockquote(&mut self, token: BlockquoteToken) {
         let () = token.0;
         if let Some(frame) = self.blockquotes.pop() {
-            push_markdown_blockquote(&mut self.current_frame_mut().text, &frame.text);
+            self.finish_blockquote_frame(frame);
         }
     }
 
-    /// Appends raw Markdown text verbatim to the active frame when `text` is non-empty.
+    /// Appends literal prose text to the active frame when non-empty, escaping `CommonMark` block
+    /// markers at the start of any line opened by prose once that line ends.
+    pub(super) fn push_prose(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let normalized = normalize_line_endings(text);
+        let mut segments = normalized.split('\n');
+        if let Some(first) = segments.next() {
+            self.append_segment(first, true);
+        }
+        for segment in segments {
+            let frame = self.current_frame_mut();
+            frame.finalize_prose_line();
+            frame.text.push('\n');
+            frame.line_state = LineState::Start;
+            self.append_segment(segment, true);
+        }
+    }
+
+    /// Appends raw Markdown syntax or pre-rendered Markdown text to the active frame when
+    /// non-empty, preserving any in-progress prose line until the first newline.
     pub(super) fn push_raw(&mut self, text: &str) {
-        if !text.is_empty() {
-            self.current_frame_mut().text.push_str(text);
+        if text.is_empty() {
+            return;
+        }
+        let normalized = normalize_line_endings(text);
+        if let Some((before, after)) = normalized.split_once('\n') {
+            self.append_segment(before, false);
+            let frame = self.current_frame_mut();
+            frame.finalize_prose_line();
+            frame.text.push('\n');
+            frame.text.push_str(after);
+            frame.line_state = if after.is_empty() || after.ends_with('\n') {
+                LineState::Start
+            } else {
+                LineState::Raw
+            };
+        } else {
+            self.append_segment(&normalized, false);
+        }
+    }
+
+    fn append_segment(&mut self, segment: &str, is_prose: bool) {
+        if segment.is_empty() {
+            return;
+        }
+        let escape = is_prose && self.escape_block_markers;
+        let frame = self.current_frame_mut();
+        if matches!(frame.line_state, LineState::Start) {
+            frame.line_state = if escape {
+                LineState::Prose {
+                    start: frame.text.len(),
+                }
+            } else {
+                LineState::Raw
+            };
+        }
+        frame.text.push_str(segment);
+    }
+
+    fn finish_blockquote_frame(&mut self, mut frame: BufferFrame) {
+        frame.finalize_prose_line();
+        let parent = self.current_frame_mut();
+        push_markdown_blockquote(&mut parent.text, &frame.text);
+        if parent.text.ends_with('\n') {
+            parent.line_state = LineState::Start;
         }
     }
 
@@ -558,6 +668,7 @@ fn collect_fenced_code_ranges(unified: &str) -> Vec<Range<usize>> {
 struct BufferFrame {
     text: String,
     list_stack: Vec<ListState>,
+    line_state: LineState,
 }
 
 impl BufferFrame {
@@ -565,14 +676,135 @@ impl BufferFrame {
         Self {
             text: String::new(),
             list_stack: Vec::new(),
+            line_state: LineState::Start,
         }
     }
+
+    fn finalize_prose_line(&mut self) {
+        let LineState::Prose { start } = self.line_state else {
+            return;
+        };
+        self.line_state = LineState::Raw;
+        let Some((before, line)) = self.text.split_at_checked(start) else {
+            return;
+        };
+        if let Some(relative_offset) =
+            block_marker_escape_offset(line, || is_preceded_by_text_line(before))
+        {
+            self.text.insert(start + relative_offset, '\\');
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LineState {
+    Start,
+    Prose { start: usize },
+    Raw,
 }
 
 #[derive(Clone, Copy)]
 enum ListState {
     Unordered,
     Ordered { next_index: u32 },
+}
+
+/// Returns the byte offset inside `line` (assumed to contain no `'\n'` or `'\r'`) where a single
+/// `'\\'` prevents `CommonMark` 0.31.2 from parsing the line as an ATX heading (§4.2), fenced code
+/// block (§4.5), block quote (§5.1), thematic break / opening YAML frontmatter delimiter (§4.1),
+/// list item (§5.2), or setext heading underline (§4.3).
+///
+/// HTML blocks (§4.6, including unclosed `<!--` or `<script>` at line start) and link reference
+/// definitions (§4.7) are intentionally left unescaped, and `scan_yaml_frontmatter` still trims
+/// 4-space-indented `---` (HTML and XML extractors strip leading line whitespace before writing).
+fn block_marker_escape_offset(
+    line: &str,
+    preceded_by_text_line: impl FnOnce() -> bool,
+) -> Option<usize> {
+    let indent = line
+        .bytes()
+        .take_while(|&byte| byte == b' ')
+        .count()
+        .min(MAX_BLOCK_MARKER_INDENT);
+    let rest = line.get(indent..)?;
+    let bytes = rest.as_bytes();
+    let &first = bytes.first()?;
+
+    if starts_with_atx_heading(rest) || first == b'>' {
+        return Some(indent);
+    }
+    if first == b'`' {
+        let run = bytes.iter().take_while(|&&byte| byte == b'`').count();
+        let has_later_backtick = bytes.get(run..).is_some_and(|tail| tail.contains(&b'`'));
+        if run >= MIN_FENCE_LEN && !has_later_backtick {
+            return Some(indent);
+        }
+        return None;
+    }
+    if first == b'~' {
+        let run = bytes.iter().take_while(|&&byte| byte == b'~').count();
+        return (run >= MIN_FENCE_LEN).then_some(indent);
+    }
+    if matches!(first, b'-' | b'*' | b'_') && is_thematic_break(bytes, first) {
+        return Some(indent);
+    }
+    if matches!(first, b'-' | b'*' | b'+')
+        && bytes
+            .get(1)
+            .is_none_or(|&byte| byte == b' ' || byte == b'\t')
+    {
+        return Some(indent);
+    }
+    if first.is_ascii_digit() {
+        let digits = bytes
+            .iter()
+            .take_while(|&&byte| byte.is_ascii_digit())
+            .count();
+        let is_marker = (1..=MAX_ORDERED_LIST_DIGITS).contains(&digits)
+            && matches!(bytes.get(digits), Some(b'.' | b')'))
+            && bytes
+                .get(digits + 1)
+                .is_none_or(|&byte| byte == b' ' || byte == b'\t');
+        return is_marker.then_some(indent + digits);
+    }
+    if matches!(first, b'=' | b'-') {
+        let run = bytes.iter().take_while(|&&byte| byte == first).count();
+        let only_trailing_space = bytes
+            .get(run..)
+            .is_none_or(|tail| tail.iter().all(|&byte| byte == b' ' || byte == b'\t'));
+        if only_trailing_space && preceded_by_text_line() {
+            return Some(indent);
+        }
+    }
+    None
+}
+
+fn is_thematic_break(bytes: &[u8], marker: u8) -> bool {
+    let mut marker_count: usize = 0;
+    for &byte in bytes {
+        if byte == marker {
+            marker_count += 1;
+        } else if !matches!(byte, b' ' | b'\t') {
+            return false;
+        }
+    }
+    marker_count >= MIN_THEMATIC_BREAK_MARKERS
+}
+
+fn is_preceded_by_text_line(before: &str) -> bool {
+    let Some(prior) = before.strip_suffix('\n') else {
+        return false;
+    };
+    let previous_line = prior.rsplit_once('\n').map_or(prior, |(_, tail)| tail);
+    !previous_line.trim_end_matches([' ', '\t']).is_empty()
+}
+
+fn normalize_line_endings(text: &str) -> Cow<'_, str> {
+    if text.as_bytes().contains(&b'\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 fn push_fenced_code_block(out: &mut String, language: &str, trimmed_body: &str) {
@@ -687,7 +919,10 @@ fn is_inline_br_html(raw: &str) -> bool {
 }
 
 fn is_atx_heading_raw(raw: &str) -> bool {
-    let trimmed = raw.trim_start_matches(' ');
+    starts_with_atx_heading(raw.trim_start_matches(' '))
+}
+
+fn starts_with_atx_heading(trimmed: &str) -> bool {
     let hashes = trimmed.bytes().take_while(|&byte| byte == b'#').count();
     (1..=MAX_HEADING_LEVEL).contains(&hashes)
         && trimmed
@@ -908,5 +1143,50 @@ mod tests {
 
         assert!(writer.finish().contains("\n> - quoted"));
         assert_eq!(unclosed.finish(), "> kept");
+    }
+
+    #[test]
+    fn finalizes_prose_across_raw_newlines_carriage_returns_and_multiline_code() {
+        let mut raw_ordered = MarkdownWriter::new();
+        raw_ordered.push_prose("1");
+        raw_ordered.push_raw(". foo\n# raw");
+
+        let mut raw_non_heading = MarkdownWriter::new();
+        raw_non_heading.push_prose("#");
+        raw_non_heading.push_raw("x\n");
+
+        let mut crlf = MarkdownWriter::new();
+        crlf.push_prose("a\r# b\r\n#\r\n");
+
+        let mut multiline_code = MarkdownWriter::new();
+        multiline_code.push_prose("# ");
+        multiline_code.push_inline_code("a\r\n# b");
+        multiline_code.push_prose(" tail");
+
+        assert_eq!(raw_ordered.finish(), "1\\. foo\n# raw");
+        assert_eq!(raw_non_heading.finish(), "#x");
+        assert_eq!(crlf.finish(), ["a", r"\# b", r"\#"].join("\n"));
+        assert_eq!(multiline_code.finish(), "\\# `a # b` tail");
+    }
+
+    #[test]
+    fn caps_nested_blockquotes_and_supports_unescaped_mode() {
+        let mut unescaped = MarkdownWriter::new_unescaped();
+        unescaped.push_prose("# cell\n1. item");
+
+        let mut capped = MarkdownWriter::new();
+        let tokens: Vec<BlockquoteToken> = (0..MAX_BLOCKQUOTE_DEPTH)
+            .map(|_| capped.begin_blockquote().unwrap())
+            .collect();
+        let overflow_token = capped.begin_blockquote();
+        capped.push_prose("# deep");
+        tokens
+            .into_iter()
+            .rev()
+            .for_each(|token| capped.end_blockquote(token));
+
+        assert_eq!(unescaped.finish(), "# cell\n1. item");
+        assert!(overflow_token.is_none());
+        assert_eq!(capped.finish(), "> > > > > > > > \\# deep");
     }
 }

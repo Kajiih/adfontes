@@ -297,4 +297,20 @@ mod tests {
         assert!(!extracted.markdown.contains("[sec1]"));
         assert!(extracted.markdown.contains("[sec2]"));
     }
+
+    #[test]
+    fn escapes_rfcxml_line_start_block_markers_without_escaping_inline_code_spans() {
+        let rfc_xml = indoc! {r"
+            <rfc><middle><section>
+              <name>Notes</name>
+              <t># literal hash</t>
+              <t><tt>``x``</tt></t>
+              <ul><li># bullet</li></ul>
+            </section></middle></rfc>
+        "};
+        let extracted = parse_test_rfc(rfc_xml);
+        assert!(extracted.markdown.contains(r"\# literal hash"));
+        assert!(extracted.markdown.contains("``` ``x`` ```"));
+        assert!(extracted.markdown.contains(r"- \# bullet"));
+    }
 }

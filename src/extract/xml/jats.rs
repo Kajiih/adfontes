@@ -568,4 +568,23 @@ mod tests {
         assert!(markdown.contains(r"| A \| B |"));
         assert!(!markdown.contains(r"A \\| B"));
     }
+
+    #[test]
+    fn escapes_jats_line_start_block_markers_without_escaping_inline_code_spans() {
+        let jats = indoc! {r"
+            <article><body>
+              <p># not a heading</p>
+              <p><sub>__</sub></p>
+              <p><code>``x``</code></p>
+              <list list-type='bullet'><list-item><p># bullet</p></list-item></list>
+            </body></article>
+        "};
+        let JatsExtraction::FullText { markdown, .. } = parse_test_jats(jats) else {
+            panic!("expected FullText extraction");
+        };
+        assert!(markdown.contains(r"\# not a heading"));
+        assert!(markdown.contains(r"\___"));
+        assert!(markdown.contains("``` ``x`` ```"));
+        assert!(markdown.contains(r"- \# bullet"));
+    }
 }
