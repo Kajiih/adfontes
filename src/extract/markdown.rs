@@ -12,10 +12,14 @@ const MAX_FRONTMATTER_LINES: usize = 40;
 const MIN_FENCE_LEN: usize = 3;
 const MAX_HEADING_LEVEL: usize = 6;
 const MAX_CODE_LANGUAGE_LEN: usize = 32;
-pub(super) const MAX_GFM_TABLE_COLUMNS: usize = 128;
+const MAX_BLOCKQUOTE_DEPTH: usize = 8;
+const MAX_ORDERED_LIST_START: u32 = 999_999_999;
 const MAX_TOC_ENTRIES: usize = 2_048;
 const YAML_FRONTMATTER_DELIMITER: &str = "---";
 const YAML_FRONTMATTER_END_DOTS: &str = "...";
+
+pub(super) const MAX_GFM_TABLE_COLUMNS: usize = 128;
+pub(super) const MAX_LIST_INDENT_DEPTH: usize = 8;
 
 /// Normalized full-text Markdown alongside an optional extracted document title.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +135,243 @@ pub fn extract_markdown_toc(markdown: &str) -> Vec<TocEntry> {
     entries
 }
 
+/// List numbering kind for [`MarkdownWriter::begin_list`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListKind {
+    /// Bulleted (`- `) list.
+    Unordered,
+    /// Numbered (`<n>. `) list; clamped to `CommonMark` 0.31.2 §5.2's 9-digit limit on entry.
+    Ordered { start: u32 },
+}
+
+/// Affine token authorizing a matching [`MarkdownWriter::end_blockquote`] call.
+#[must_use]
+pub(super) struct BlockquoteToken(());
+
+/// Streaming `CommonMark` emitter owning block separation, bounded blockquote nesting, and
+/// per-blockquote list indentation and numbering.
+pub(super) struct MarkdownWriter {
+    root: BufferFrame,
+    blockquotes: Vec<BufferFrame>,
+}
+
+impl MarkdownWriter {
+    /// Creates an empty writer with no heap allocations until content or blockquotes are written.
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            root: BufferFrame::new(),
+            blockquotes: Vec::new(),
+        }
+    }
+
+    /// Flushes any unclosed blockquotes and returns whitespace-normalized Markdown.
+    #[must_use]
+    pub(super) fn finish(self) -> String {
+        normalize_markdown_spacing(&self.finish_raw())
+    }
+
+    /// Flushes any unclosed blockquotes and returns the raw buffer without running
+    /// `normalize_markdown_spacing`.
+    #[must_use]
+    pub(super) fn finish_raw(mut self) -> String {
+        while let Some(frame) = self.blockquotes.pop() {
+            push_markdown_blockquote(&mut self.current_frame_mut().text, &frame.text);
+        }
+        self.root.text
+    }
+
+    /// Returns the last byte written to the active frame, if any.
+    #[must_use]
+    pub(super) fn last_byte(&self) -> Option<u8> {
+        self.blockquotes
+            .last()
+            .unwrap_or(&self.root)
+            .text
+            .as_bytes()
+            .last()
+            .copied()
+    }
+
+    /// Appends `'\n'` when the active frame is non-empty and does not already end with a newline.
+    pub(super) fn ensure_newline(&mut self) {
+        let out = &mut self.current_frame_mut().text;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+
+    /// Ensures the active frame ends with a blank line (`"\n\n"`) when non-empty.
+    pub(super) fn ensure_blank_line(&mut self) {
+        let out = &mut self.current_frame_mut().text;
+        if out.is_empty() {
+            return;
+        }
+        if !out.ends_with('\n') {
+            out.push_str("\n\n");
+        } else if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+    }
+
+    /// Opens a streaming ATX heading whose inline content follows via subsequent writes.
+    pub(super) fn begin_heading(&mut self, level: usize) {
+        self.ensure_blank_line();
+        let clamped = level.clamp(1, MAX_HEADING_LEVEL);
+        let out = &mut self.current_frame_mut().text;
+        for _ in 0..clamped {
+            out.push('#');
+        }
+        out.push(' ');
+    }
+
+    /// Emits a complete single-line ATX heading when `text` is non-empty.
+    pub(super) fn push_heading(&mut self, level: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.begin_heading(level);
+        self.push_raw(text);
+        self.ensure_blank_line();
+    }
+
+    /// Emits a standalone paragraph separated by blank lines when `text` is non-empty.
+    pub(super) fn push_paragraph(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.ensure_blank_line();
+        self.push_raw(text);
+        self.ensure_blank_line();
+    }
+
+    /// Emits a collision-safe fenced code block when `body` contains non-whitespace characters.
+    pub(super) fn push_fenced_code(&mut self, language: &str, body: &str) {
+        let trimmed = body.trim_matches('\n');
+        if trimmed.trim().is_empty() {
+            return;
+        }
+        self.ensure_blank_line();
+        push_fenced_code_block(&mut self.current_frame_mut().text, language, trimmed);
+    }
+
+    /// Emits a collision-safe `CommonMark` inline code span when `code` is non-empty.
+    pub(super) fn push_inline_code(&mut self, code: &str) {
+        if code.is_empty() {
+            return;
+        }
+        push_inline_code(&mut self.current_frame_mut().text, code);
+    }
+
+    /// Emits display (`$$ ... $$`) or inline (`$...$`) math when `formula` is non-blank.
+    pub(super) fn push_math(&mut self, formula: &str, is_display: bool) {
+        let trimmed = formula.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if is_display {
+            self.ensure_blank_line();
+            push_display_math(&mut self.current_frame_mut().text, trimmed);
+        } else {
+            push_inline_math(&mut self.current_frame_mut().text, trimmed);
+        }
+    }
+
+    /// Emits a GFM pipe table separated by blank lines when `rows` has at least one column.
+    pub(super) fn push_table(&mut self, rows: &[Vec<String>]) {
+        let Some((header, body)) = rows.split_first() else {
+            return;
+        };
+        let width = gfm_table_width(rows);
+        if width == 0 {
+            return;
+        }
+        self.ensure_blank_line();
+        push_gfm_table(&mut self.current_frame_mut().text, header, body, width);
+        self.ensure_blank_line();
+    }
+
+    /// Opens a nested list within the active blockquote or root frame.
+    pub(super) fn begin_list(&mut self, kind: ListKind) {
+        self.ensure_newline();
+        let state = match kind {
+            ListKind::Unordered => ListState::Unordered,
+            ListKind::Ordered { start } => ListState::Ordered {
+                next_index: start.min(MAX_ORDERED_LIST_START),
+            },
+        };
+        self.current_frame_mut().list_stack.push(state);
+    }
+
+    /// Emits the indentation and bullet or ordinal prefix for the next list item.
+    pub(super) fn begin_list_item(&mut self) {
+        self.ensure_newline();
+        let frame = self.current_frame_mut();
+        let indent_level = frame
+            .list_stack
+            .len()
+            .saturating_sub(1)
+            .min(MAX_LIST_INDENT_DEPTH);
+        for _ in 0..indent_level {
+            frame.text.push_str("  ");
+        }
+        let ordered_index = frame.list_stack.last_mut().and_then(|state| match state {
+            ListState::Unordered => None,
+            ListState::Ordered { next_index } => {
+                let current = *next_index;
+                *next_index = current.saturating_add(1).min(MAX_ORDERED_LIST_START);
+                Some(current)
+            }
+        });
+        if let Some(item_index) = ordered_index {
+            let _ = write!(frame.text, "{item_index}. ");
+        } else {
+            frame.text.push_str("- ");
+        }
+    }
+
+    /// Closes the innermost list in the active frame and emits a trailing blank line.
+    pub(super) fn end_list(&mut self) {
+        let _ = self.current_frame_mut().list_stack.pop();
+        self.ensure_blank_line();
+    }
+
+    /// Opens a nested blockquote frame up to [`MAX_BLOCKQUOTE_DEPTH`], returning a token to pair
+    /// with [`Self::end_blockquote`], or `None` when the depth cap is already reached.
+    pub(super) fn begin_blockquote(&mut self) -> Option<BlockquoteToken> {
+        self.ensure_blank_line();
+        if self.blockquotes.len() < MAX_BLOCKQUOTE_DEPTH {
+            self.blockquotes.push(BufferFrame::new());
+            Some(BlockquoteToken(()))
+        } else {
+            None
+        }
+    }
+
+    /// Closes the blockquote frame authorized by `token` and prefixes its normalized lines with `>`.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "consumes the affine token so callers cannot close one blockquote twice"
+    )]
+    pub(super) fn end_blockquote(&mut self, token: BlockquoteToken) {
+        let () = token.0;
+        if let Some(frame) = self.blockquotes.pop() {
+            push_markdown_blockquote(&mut self.current_frame_mut().text, &frame.text);
+        }
+    }
+
+    /// Appends raw Markdown text verbatim to the active frame when `text` is non-empty.
+    pub(super) fn push_raw(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.current_frame_mut().text.push_str(text);
+        }
+    }
+
+    fn current_frame_mut(&mut self) -> &mut BufferFrame {
+        self.blockquotes.last_mut().unwrap_or(&mut self.root)
+    }
+}
+
 /// Sanitizes a fenced code block language identifier to safe ASCII token characters.
 #[must_use]
 pub(super) fn sanitize_code_language(raw: &str) -> String {
@@ -141,30 +382,6 @@ pub(super) fn sanitize_code_language(raw: &str) -> String {
         })
         .take(MAX_CODE_LANGUAGE_LEN)
         .collect()
-}
-
-/// Appends a collision-safe fenced code block using a backtick fence longer than any backtick run
-/// appearing inside `body`.
-pub(super) fn push_fenced_code_block(out: &mut String, lang: &str, body: &str) {
-    let trimmed = body.trim_matches('\n');
-    if trimmed.trim().is_empty() {
-        return;
-    }
-    let fence_len = max_backtick_run(trimmed)
-        .saturating_add(1)
-        .max(MIN_FENCE_LEN);
-    let clean_lang = sanitize_code_language(lang);
-    for _ in 0..fence_len {
-        out.push('`');
-    }
-    out.push_str(&clean_lang);
-    out.push('\n');
-    out.push_str(trimmed);
-    out.push('\n');
-    for _ in 0..fence_len {
-        out.push('`');
-    }
-    out.push_str("\n\n");
 }
 
 /// Appends a collision-safe `CommonMark` inline code span for `text`.
@@ -205,39 +422,6 @@ pub(super) fn push_inline_math(out: &mut String, formula: &str) {
     out.push('$');
 }
 
-/// Renders a non-empty grid of pre-escaped cells as a GitHub-Flavored Markdown pipe table.
-///
-/// Caps rendered width at [`MAX_GFM_TABLE_COLUMNS`] and omits synthetic empty trailing cells on
-/// body rows so rendering stays strictly linear in actual cells (GFM §4.10 treats omitted trailing
-/// cells in body rows as empty).
-#[must_use]
-pub(super) fn render_gfm_table(rows: &[Vec<String>]) -> String {
-    let Some(header) = rows.first() else {
-        return String::new();
-    };
-    let width = rows
-        .iter()
-        .map(Vec::len)
-        .max()
-        .unwrap_or(header.len())
-        .min(MAX_GFM_TABLE_COLUMNS);
-    if width == 0 {
-        return String::new();
-    }
-
-    let mut out = String::new();
-    push_gfm_row(&mut out, header, width);
-    out.push('|');
-    for _ in 0..width {
-        out.push_str(" --- |");
-    }
-    out.push('\n');
-    for row in rows.iter().skip(1) {
-        push_gfm_row(&mut out, row, row.len().clamp(1, width));
-    }
-    out
-}
-
 /// Formats a sanitized Markdown ATX heading into `out`.
 pub(super) fn push_markdown_heading(out: &mut String, level: usize, text: &str) {
     let clamped = level.clamp(1, MAX_HEADING_LEVEL);
@@ -245,22 +429,6 @@ pub(super) fn push_markdown_heading(out: &mut String, level: usize, text: &str) 
         out.push('#');
     }
     let _ = writeln!(out, " {text}\n");
-}
-
-/// Normalizes and prefixes non-empty Markdown blockquote lines with `> ` into `out`.
-pub(super) fn push_markdown_blockquote(out: &mut String, inner: &str) {
-    let normalized = normalize_markdown_spacing(inner);
-    if normalized.is_empty() {
-        return;
-    }
-    for line in normalized.lines() {
-        if line.is_empty() {
-            out.push_str(">\n");
-        } else {
-            let _ = writeln!(out, "> {line}");
-        }
-    }
-    out.push('\n');
 }
 
 pub(super) struct ParsedMarkdownHeading {
@@ -387,16 +555,108 @@ fn collect_fenced_code_ranges(unified: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
+struct BufferFrame {
+    text: String,
+    list_stack: Vec<ListState>,
+}
+
+impl BufferFrame {
+    const fn new() -> Self {
+        Self {
+            text: String::new(),
+            list_stack: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ListState {
+    Unordered,
+    Ordered { next_index: u32 },
+}
+
+fn push_fenced_code_block(out: &mut String, language: &str, trimmed_body: &str) {
+    let fence_len = max_backtick_run(trimmed_body)
+        .saturating_add(1)
+        .max(MIN_FENCE_LEN);
+    let clean_lang = sanitize_code_language(language);
+    for _ in 0..fence_len {
+        out.push('`');
+    }
+    out.push_str(&clean_lang);
+    out.push('\n');
+    out.push_str(trimmed_body);
+    out.push('\n');
+    for _ in 0..fence_len {
+        out.push('`');
+    }
+    out.push_str("\n\n");
+}
+
+fn push_markdown_blockquote(out: &mut String, inner: &str) {
+    let normalized = normalize_markdown_spacing(inner);
+    if normalized.is_empty() {
+        return;
+    }
+    for line in normalized.lines() {
+        if line.is_empty() {
+            out.push_str(">\n");
+        } else {
+            let _ = writeln!(out, "> {line}");
+        }
+    }
+    out.push('\n');
+}
+
+/// Appends a non-empty grid of raw cells as a GitHub-Flavored Markdown pipe table, escaping `|`
+/// to `\|` on the fly without per-cell allocation.
+///
+/// Caps rendered width at [`MAX_GFM_TABLE_COLUMNS`] and omits synthetic empty trailing cells on
+/// body rows so rendering stays strictly linear in actual cells (GFM §4.10 treats omitted trailing
+/// cells in body rows as empty). Callers are expected to pass single-line cells. Cells already
+/// containing literal `\|` (such as `$\|x\|_2$`) still become `\\|` rather than `\\\|` so raw
+/// `LaTeX` math is not rewritten.
+fn push_gfm_table(out: &mut String, header: &[String], body: &[Vec<String>], width: usize) {
+    push_gfm_row(out, header, width);
+    out.push('|');
+    for _ in 0..width {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+    for row in body {
+        push_gfm_row(out, row, row.len().clamp(1, width));
+    }
+}
+
+fn gfm_table_width(rows: &[Vec<String>]) -> usize {
+    rows.iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .min(MAX_GFM_TABLE_COLUMNS)
+}
+
 fn push_gfm_row(out: &mut String, row: &[String], width: usize) {
     out.push('|');
     for col in 0..width {
         out.push(' ');
         if let Some(cell) = row.get(col) {
-            out.push_str(cell);
+            push_escaped_gfm_cell(out, cell);
         }
         out.push_str(" |");
     }
     out.push('\n');
+}
+
+fn push_escaped_gfm_cell(out: &mut String, cell: &str) {
+    let mut parts = cell.split('|');
+    if let Some(first) = parts.next() {
+        out.push_str(first);
+    }
+    for part in parts {
+        out.push_str("\\|");
+        out.push_str(part);
+    }
 }
 
 fn max_backtick_run(text: &str) -> usize {
@@ -505,8 +765,9 @@ mod tests {
 
     #[test]
     fn chooses_collision_free_code_fence_and_sanitizes_language() {
-        let mut fenced = String::new();
-        push_fenced_code_block(&mut fenced, "rust\n# injected", "let s = \"```\";");
+        let mut writer = MarkdownWriter::new();
+        writer.push_fenced_code("rust\n# injected", "let s = \"```\";");
+        let fenced = writer.finish_raw();
         assert!(fenced.starts_with("````rustinjected\n"));
         assert!(fenced.ends_with("\n````\n\n"));
     }
@@ -605,17 +866,47 @@ mod tests {
     fn bounds_ragged_and_wide_gfm_tables_without_quadratic_padding() {
         let mut rows = vec![vec!["H".to_owned(); MAX_GFM_TABLE_COLUMNS + 200]];
         rows.extend((0..5_000).map(|_| vec!["v".to_owned()]));
-        let rendered = render_gfm_table(&rows);
+        let mut wide_writer = MarkdownWriter::new();
+        wide_writer.push_table(&rows);
+        let rendered = wide_writer.finish_raw();
         let delimiter_cols = rendered.lines().nth(1).unwrap().matches(" --- |").count();
 
-        let small_ragged = render_gfm_table(&[
+        let mut small_writer = MarkdownWriter::new();
+        small_writer.push_table(&[
             vec!["A".to_owned(), "B".to_owned(), "C".to_owned()],
-            vec!["1".to_owned()],
+            vec!["1 | 2".to_owned()],
         ]);
+        let small_ragged = small_writer.finish_raw();
 
         assert_eq!(delimiter_cols, MAX_GFM_TABLE_COLUMNS);
         assert!(rendered.len() < 40_000);
         assert!(rendered.lines().nth(2).is_some_and(|line| line == "| v |"));
-        assert!(small_ragged.ends_with("| 1 |\n"));
+        assert!(small_ragged.ends_with("| 1 \\| 2 |\n\n"));
+    }
+
+    #[test]
+    fn resets_list_indentation_inside_nested_blockquote_and_flushes_unclosed_frames() {
+        let mut writer = MarkdownWriter::new();
+        writer.begin_list(ListKind::Unordered);
+        writer.begin_list_item();
+        writer.push_raw("outer");
+        writer.begin_list(ListKind::Unordered);
+        writer.begin_list_item();
+        writer.push_raw("inner");
+        let token = writer.begin_blockquote().unwrap();
+        writer.begin_list(ListKind::Unordered);
+        writer.begin_list_item();
+        writer.push_raw("quoted");
+        writer.end_list();
+        writer.end_blockquote(token);
+        writer.end_list();
+        writer.end_list();
+
+        let mut unclosed = MarkdownWriter::new();
+        let _leaked_token = unclosed.begin_blockquote().unwrap();
+        unclosed.push_raw("kept");
+
+        assert!(writer.finish().contains("\n> - quoted"));
+        assert_eq!(unclosed.finish(), "> kept");
     }
 }

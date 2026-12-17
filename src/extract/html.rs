@@ -20,9 +20,8 @@ use self::parse::{
 };
 use super::css::is_hidden_inline_style;
 use super::markdown::{
-    ExtractedText, MAX_GFM_TABLE_COLUMNS, normalize_markdown_spacing, push_display_math,
-    push_fenced_code_block, push_inline_code, push_inline_math, push_markdown_blockquote,
-    render_gfm_table, sanitize_code_language,
+    BlockquoteToken, ExtractedText, ListKind, MAX_GFM_TABLE_COLUMNS, MarkdownWriter,
+    sanitize_code_language,
 };
 use crate::model::{AdfontesError, sanitize_inline_text};
 
@@ -50,8 +49,6 @@ const MAX_SCORE_CHARS: usize = 50_000;
 const MIN_BODY_FALLBACK_CHARS: usize = 200;
 const ARTICLE_COVERAGE_DENOMINATOR: usize = 5;
 const ARTICLE_COVERAGE_NUMERATOR: usize = 2;
-const MAX_BLOCKQUOTE_DEPTH: usize = 8;
-const MAX_LIST_INDENT_DEPTH: usize = 8;
 
 const SKIPPED_HTML_TAGS: &[&str] = &[
     "head", "style", "noscript", "svg", "canvas", "template", "iframe", "nav", "footer", "aside",
@@ -162,38 +159,39 @@ fn extract_html_with_limits(
 
     Ok(ExtractedText {
         title,
-        markdown: normalize_markdown_spacing(&state.into_output()),
+        markdown: state.into_output(),
     })
 }
 
 struct HtmlRenderState {
-    buffers: Vec<String>,
-    list_stack: Vec<ListContext>,
+    writer: MarkdownWriter,
     in_table_cell: bool,
     in_unannotated_katex_depth: usize,
 }
 
 impl HtmlRenderState {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            buffers: vec![String::new()],
-            list_stack: Vec::new(),
+            writer: MarkdownWriter::new(),
             in_table_cell: false,
             in_unannotated_katex_depth: 0,
         }
     }
 
-    fn new_table_cell() -> Self {
+    const fn new_table_cell() -> Self {
         Self {
-            buffers: vec![String::new()],
-            list_stack: Vec::new(),
+            writer: MarkdownWriter::new(),
             in_table_cell: true,
             in_unannotated_katex_depth: 0,
         }
     }
 
-    fn into_output(mut self) -> String {
-        self.buffers.pop().unwrap_or_default()
+    fn into_output(self) -> String {
+        self.writer.finish()
+    }
+
+    fn into_raw_output(self) -> String {
+        self.writer.finish_raw()
     }
 
     fn walk_element<'a>(&mut self, root: ElementRef<'a>, include_self: bool) {
@@ -229,7 +227,7 @@ impl HtmlRenderState {
             {
                 let tex = sanitize_inline_text(&collect_element_raw_text(elem_ref));
                 let is_display = script_type.to_ascii_lowercase().contains("mode=display");
-                self.push_math(&tex, is_display);
+                self.writer.push_math(&tex, is_display);
             }
             return None;
         }
@@ -247,79 +245,70 @@ impl HtmlRenderState {
         }
 
         if let Some(level) = parse_html_heading_level(tag) {
-            self.ensure_blank_line();
-            let out = self.current_output();
-            for _ in 0..level {
-                out.push('#');
-            }
-            out.push(' ');
+            self.writer.begin_heading(level);
             return Some(CloseAction::BlankLine);
         }
 
         match tag {
             TAG_BR => {
-                self.current_output().push('\n');
+                self.writer.push_raw("\n");
                 None
             }
             TAG_HORIZONTAL_RULE => {
-                self.ensure_blank_line();
-                self.current_output().push_str("---\n\n");
+                self.writer.ensure_blank_line();
+                self.writer.push_raw("---\n\n");
                 None
             }
             TAG_PRE => {
-                self.ensure_blank_line();
                 let lang = detect_code_block_language(elem_ref).unwrap_or_default();
                 let body = collect_visible_raw_text(elem_ref);
-                push_fenced_code_block(self.current_output(), &lang, &body);
+                self.writer.push_fenced_code(&lang, &body);
                 None
             }
             "code" => {
                 let inline = collect_visible_inline_text(elem_ref);
-                push_inline_code(self.current_output(), &inline);
+                self.writer.push_inline_code(&inline);
                 None
             }
             "strong" | "b" => {
-                self.current_output().push_str("**");
+                self.writer.push_raw("**");
                 Some(CloseAction::Bold)
             }
             "em" | "i" => {
-                self.current_output().push('*');
+                self.writer.push_raw("*");
                 Some(CloseAction::Italic)
             }
             "a" => {
                 let href = element.attr("href").and_then(sanitize_safe_markdown_href);
                 if href.is_some() {
-                    self.current_output().push('[');
+                    self.writer.push_raw("[");
                 }
                 Some(CloseAction::Link(href))
             }
-            "ul" => Some(self.enter_list(false)),
-            "ol" => Some(self.enter_list(true)),
-            TAG_LI => Some(self.enter_list_item()),
-            TAG_BLOCKQUOTE => {
-                self.ensure_blank_line();
-                if self.buffers.len() <= MAX_BLOCKQUOTE_DEPTH {
-                    self.buffers.push(String::new());
-                    Some(CloseAction::Blockquote)
-                } else {
-                    Some(CloseAction::BlankLine)
-                }
+            "ul" => {
+                self.writer.begin_list(ListKind::Unordered);
+                Some(CloseAction::List)
             }
+            "ol" => {
+                self.writer.begin_list(ListKind::Ordered { start: 1 });
+                Some(CloseAction::List)
+            }
+            TAG_LI => {
+                self.writer.begin_list_item();
+                Some(CloseAction::Newline)
+            }
+            TAG_BLOCKQUOTE => self
+                .writer
+                .begin_blockquote()
+                .map_or(Some(CloseAction::BlankLine), |token| {
+                    Some(CloseAction::Blockquote(token))
+                }),
             other if BLOCK_NEWLINE_TAGS.contains(&other) => {
-                self.ensure_blank_line();
+                self.writer.ensure_blank_line();
                 Some(CloseAction::BlankLine)
             }
             _ => Some(CloseAction::None),
         }
-    }
-
-    fn enter_list(&mut self, ordered: bool) -> CloseAction {
-        self.ensure_newline();
-        self.list_stack.push(ListContext {
-            ordered,
-            next_index: 1,
-        });
-        CloseAction::List
     }
 
     fn enter_katex_element(
@@ -330,7 +319,7 @@ impl HtmlRenderState {
         if self.in_unannotated_katex_depth == 0 {
             let is_display = has_class(element, CLASS_KATEX_DISPLAY);
             if let Some(tex) = find_tex_annotation(elem_ref) {
-                self.push_math(&tex, is_display);
+                self.writer.push_math(&tex, is_display);
                 return None;
             }
             self.in_unannotated_katex_depth = 1;
@@ -339,58 +328,23 @@ impl HtmlRenderState {
         Some(CloseAction::None)
     }
 
-    fn enter_list_item(&mut self) -> CloseAction {
-        self.ensure_newline();
-        let indent_level = self
-            .list_stack
-            .len()
-            .saturating_sub(1)
-            .min(MAX_LIST_INDENT_DEPTH);
-        let ordered_index = self.list_stack.last_mut().and_then(|list_context| {
-            if list_context.ordered {
-                let item_index = list_context.next_index;
-                list_context.next_index = list_context.next_index.saturating_add(1);
-                Some(item_index)
-            } else {
-                None
-            }
-        });
-        let out = self.current_output();
-        for _ in 0..indent_level {
-            out.push_str("  ");
-        }
-        if let Some(item_index) = ordered_index {
-            let _ = write!(out, "{item_index}. ");
-        } else {
-            out.push_str("- ");
-        }
-        CloseAction::Newline
-    }
-
     fn apply_close(&mut self, action: CloseAction) {
         match action {
             CloseAction::None | CloseAction::Link(None) => {}
-            CloseAction::BlankLine => self.ensure_blank_line(),
-            CloseAction::Newline => self.ensure_newline(),
-            CloseAction::Bold => self.current_output().push_str("**"),
-            CloseAction::Italic => self.current_output().push('*'),
+            CloseAction::BlankLine => self.writer.ensure_blank_line(),
+            CloseAction::Newline => self.writer.ensure_newline(),
+            CloseAction::Bold => self.writer.push_raw("**"),
+            CloseAction::Italic => self.writer.push_raw("*"),
             CloseAction::Link(Some(href)) => {
-                let out = self.current_output();
-                out.push_str("](");
-                out.push_str(&href);
-                out.push(')');
+                self.writer.push_raw("](");
+                self.writer.push_raw(&href);
+                self.writer.push_raw(")");
             }
-            CloseAction::List => {
-                let _ = self.list_stack.pop();
-                self.ensure_blank_line();
-            }
+            CloseAction::List => self.writer.end_list(),
             CloseAction::UnannotatedKatex => {
                 self.in_unannotated_katex_depth = self.in_unannotated_katex_depth.saturating_sub(1);
             }
-            CloseAction::Blockquote => {
-                let inner = self.buffers.pop().unwrap_or_default();
-                push_markdown_blockquote(self.current_output(), &inner);
-            }
+            CloseAction::Blockquote(token) => self.writer.end_blockquote(token),
         }
     }
 
@@ -408,7 +362,7 @@ impl HtmlRenderState {
                 .or_else(|| find_math_alttext(elem_ref))
                 .or_else(|| find_assistive_mathml_text(elem_ref));
             if let Some(tex) = formula {
-                self.push_math(&tex, is_display);
+                self.writer.push_math(&tex, is_display);
             }
             return true;
         }
@@ -422,7 +376,7 @@ impl HtmlRenderState {
                 (!fallback.is_empty()).then_some(fallback)
             });
             if let Some(tex) = formula {
-                self.push_math(&tex, is_display);
+                self.writer.push_math(&tex, is_display);
             }
             return true;
         }
@@ -430,7 +384,7 @@ impl HtmlRenderState {
         if tag == "d-math" {
             let is_display = element.attr(ATTR_BLOCK).is_some();
             let tex = sanitize_inline_text(&collect_visible_raw_text(elem_ref));
-            self.push_math(&tex, is_display);
+            self.writer.push_math(&tex, is_display);
             return true;
         }
 
@@ -438,11 +392,10 @@ impl HtmlRenderState {
             let code = collect_visible_raw_text(elem_ref);
             if element.attr(ATTR_BLOCK).is_some() {
                 let lang = element.attr("language").unwrap_or_default();
-                self.ensure_blank_line();
-                push_fenced_code_block(self.current_output(), lang, &code);
+                self.writer.push_fenced_code(lang, &code);
             } else {
                 let inline = sanitize_inline_text(&code);
-                push_inline_code(self.current_output(), &inline);
+                self.writer.push_inline_code(&inline);
             }
             return true;
         }
@@ -460,12 +413,8 @@ impl HtmlRenderState {
                 self.render_latexml_equation_table(elem_ref);
                 return true;
             }
-            let rendered = render_html_gfm_table(elem_ref);
-            if !rendered.is_empty() {
-                self.ensure_blank_line();
-                self.current_output().push_str(&rendered);
-                self.ensure_blank_line();
-            }
+            let rows = collect_html_table_rows(elem_ref);
+            self.writer.push_table(&rows);
             return true;
         }
 
@@ -499,28 +448,15 @@ impl HtmlRenderState {
                 if let Some(label) = eqno {
                     let _ = write!(combined, " \\quad {label}");
                 }
-                self.push_math(&combined, true);
+                self.writer.push_math(&combined, true);
                 emitted = true;
             }
         }
         if !emitted {
             let fallback = collect_visible_inline_text(table);
             if !fallback.is_empty() {
-                self.push_math(&fallback, true);
+                self.writer.push_math(&fallback, true);
             }
-        }
-    }
-
-    fn push_math(&mut self, tex: &str, is_display: bool) {
-        let trimmed = tex.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if is_display {
-            self.ensure_blank_line();
-            push_display_math(self.current_output(), trimmed);
-        } else {
-            push_inline_math(self.current_output(), trimmed);
         }
     }
 
@@ -529,46 +465,18 @@ impl HtmlRenderState {
         if cleaned.is_empty() {
             return;
         }
-        let out = self.current_output();
+        let last = self.writer.last_byte();
         if cleaned == " " {
-            let needs_space = !out.is_empty() && !out.ends_with([' ', '\n', '(', '[']);
-            if needs_space {
-                out.push(' ');
+            if last.is_some_and(|byte| !matches!(byte, b' ' | b'\n' | b'(' | b'[')) {
+                self.writer.push_raw(" ");
             }
             return;
         }
-        if cleaned.starts_with(' ') && (out.is_empty() || out.ends_with([' ', '\n'])) {
-            out.push_str(cleaned.trim_start());
+        if cleaned.starts_with(' ') && matches!(last, None | Some(b' ' | b'\n')) {
+            self.writer.push_raw(cleaned.trim_start());
         } else {
-            out.push_str(&cleaned);
+            self.writer.push_raw(&cleaned);
         }
-    }
-
-    fn ensure_newline(&mut self) {
-        let out = self.current_output();
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-
-    fn ensure_blank_line(&mut self) {
-        let out = self.current_output();
-        if out.is_empty() {
-            return;
-        }
-        if !out.ends_with('\n') {
-            out.push_str("\n\n");
-        } else if !out.ends_with("\n\n") {
-            out.push('\n');
-        }
-    }
-
-    fn current_output(&mut self) -> &mut String {
-        if self.buffers.is_empty() {
-            self.buffers.push(String::new());
-        }
-        let last_index = self.buffers.len() - 1;
-        &mut self.buffers[last_index]
     }
 }
 
@@ -912,7 +820,7 @@ fn detect_code_block_language(pre: ElementRef<'_>) -> Option<String> {
     None
 }
 
-fn render_html_gfm_table(table: ElementRef<'_>) -> String {
+fn collect_html_table_rows(table: ElementRef<'_>) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     for tr in collect_direct_tr_elements(table) {
         let cells: Vec<String> = tr
@@ -923,13 +831,13 @@ fn render_html_gfm_table(table: ElementRef<'_>) -> String {
                 (name == TAG_TH || name == TAG_TD) && !should_skip_element(name, cell.value())
             })
             .take(MAX_GFM_TABLE_COLUMNS)
-            .map(|cell| render_table_cell_text(cell).replace('|', "\\|"))
+            .map(render_table_cell_text)
             .collect();
         if !cells.is_empty() {
             rows.push(cells);
         }
     }
-    render_gfm_table(&rows)
+    rows
 }
 
 fn collect_direct_tr_elements(table: ElementRef<'_>) -> Vec<ElementRef<'_>> {
@@ -956,7 +864,7 @@ fn collect_direct_tr_elements(table: ElementRef<'_>) -> Vec<ElementRef<'_>> {
 fn render_table_cell_text(cell: ElementRef<'_>) -> String {
     let mut state = HtmlRenderState::new_table_cell();
     state.walk_element(cell, false);
-    sanitize_inline_text(&state.into_output())
+    sanitize_inline_text(&state.into_raw_output())
 }
 
 fn collect_element_raw_text(elem: ElementRef<'_>) -> String {
@@ -1072,14 +980,8 @@ enum CloseAction {
     Italic,
     Link(Option<String>),
     List,
-    Blockquote,
+    Blockquote(BlockquoteToken),
     UnannotatedKatex,
-}
-
-#[derive(Clone, Copy)]
-struct ListContext {
-    ordered: bool,
-    next_index: usize,
 }
 
 fn push_children_reversed<'a>(elem: ElementRef<'a>, stack: &mut Vec<WalkStep<'a>>) {
@@ -1158,6 +1060,7 @@ mod tests {
 
     use super::parse::{HTML_FORMAT_LABEL, HTML_PARSE_CHUNK_BYTES};
     use super::*;
+    use crate::extract::markdown::MAX_LIST_INDENT_DEPTH;
 
     fn build_nested_divs(depth: usize, leaf: &str) -> String {
         let mut html = String::from("<article>");

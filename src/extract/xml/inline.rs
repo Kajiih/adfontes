@@ -1,16 +1,15 @@
 //! Shared iterative XML inline-text, formula, list, and GFM table renderers for JATS, RFCXML,
 //! and `arXiv` Atom extractors.
 
-use std::fmt::Write as _;
-
 use roxmltree::Node;
 
 use crate::extract::markdown::{
-    MAX_GFM_TABLE_COLUMNS, push_inline_code, push_inline_math, render_gfm_table,
+    ListKind, MAX_GFM_TABLE_COLUMNS, MarkdownWriter, push_inline_code, push_inline_math,
 };
 use crate::model::sanitize_inline_text;
 
-pub(super) const ABSTRACT_HEADING_MARKDOWN: &str = "## Abstract\n\n";
+pub(super) const ABSTRACT_HEADING: &str = "Abstract";
+pub(super) const ABSTRACT_HEADING_LEVEL: usize = 2;
 pub(super) const ABSTRACT_SUBHEADING_LEVEL: usize = 3;
 pub(super) const TAG_CODE: &str = "code";
 pub(super) const TAG_DISP_FORMULA: &str = "disp-formula";
@@ -20,25 +19,25 @@ const TAG_TR: &str = "tr";
 const TAG_TEX_MATH: &str = "tex-math";
 const TAG_ANNOTATION: &str = "annotation";
 
-pub(super) fn render_xml_list(list: Node<'_, '_>, item_tag: &str, ordered: bool, out: &mut String) {
-    for (item_idx, item) in list
-        .children()
-        .filter(|node| node.has_tag_name(item_tag))
-        .enumerate()
-    {
+pub(super) fn render_xml_list(
+    list: Node<'_, '_>,
+    item_tag: &str,
+    kind: ListKind,
+    writer: &mut MarkdownWriter,
+) {
+    writer.begin_list(kind);
+    for item in list.children().filter(|node| node.has_tag_name(item_tag)) {
         let text = collect_inline_xml_text(item);
         if !text.is_empty() {
-            if ordered {
-                let _ = writeln!(out, "{}. {text}", item_idx + 1);
-            } else {
-                let _ = writeln!(out, "- {text}");
-            }
+            writer.begin_list_item();
+            writer.push_raw(&text);
+            writer.ensure_newline();
         }
     }
-    out.push('\n');
+    writer.end_list();
 }
 
-pub(super) fn render_xml_table(table: Node<'_, '_>) -> String {
+pub(super) fn collect_xml_table_rows(table: Node<'_, '_>) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut stack: Vec<Node<'_, '_>> = vec![table];
 
@@ -48,7 +47,7 @@ pub(super) fn render_xml_table(table: Node<'_, '_>) -> String {
                 .children()
                 .filter(|cell| cell.has_tag_name("th") || cell.has_tag_name("td"))
                 .take(MAX_GFM_TABLE_COLUMNS)
-                .map(|cell| collect_inline_xml_text(cell).replace('|', "\\|"))
+                .map(collect_inline_xml_text)
                 .collect();
             if !cells.is_empty() {
                 rows.push(cells);
@@ -63,7 +62,7 @@ pub(super) fn render_xml_table(table: Node<'_, '_>) -> String {
         }
     }
 
-    render_gfm_table(&rows)
+    rows
 }
 
 pub(super) fn collect_inline_xml_text(node: Node<'_, '_>) -> String {

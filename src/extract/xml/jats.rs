@@ -3,13 +3,11 @@
 use roxmltree::{Document, Node};
 
 use super::inline::{
-    ABSTRACT_HEADING_MARKDOWN, ABSTRACT_SUBHEADING_LEVEL, TAG_CODE, TAG_DISP_FORMULA, TAG_TABLE,
-    collect_inline_xml_text, collect_raw_text, extract_jats_formula, render_xml_list,
-    render_xml_table,
+    ABSTRACT_HEADING, ABSTRACT_HEADING_LEVEL, ABSTRACT_SUBHEADING_LEVEL, TAG_CODE,
+    TAG_DISP_FORMULA, TAG_TABLE, collect_inline_xml_text, collect_raw_text, collect_xml_table_rows,
+    extract_jats_formula, render_xml_list,
 };
-use crate::extract::markdown::{
-    normalize_markdown_spacing, push_display_math, push_fenced_code_block, push_markdown_heading,
-};
+use crate::extract::markdown::{ListKind, MarkdownWriter};
 
 const TAG_ARTICLE: &str = "article";
 const TAG_ARTICLE_TITLE: &str = "article-title";
@@ -23,6 +21,7 @@ const TAG_APP_GROUP: &str = "app-group";
 const TAG_APP: &str = "app";
 const TAG_LABEL: &str = "label";
 const TAG_CAPTION: &str = "caption";
+const BOLD_DELIMITER: &str = "**";
 
 /// Result of parsing a NISO JATS article XML payload from Europe PMC or PubMed Central.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,23 +86,20 @@ pub(super) fn extract_jats_from_document(document: &Document<'_>) -> JatsExtract
         };
     }
 
-    let mut sections = Vec::new();
+    let mut writer = MarkdownWriter::new();
     if let Some(ref heading) = title {
-        let mut title_block = String::new();
-        push_markdown_heading(&mut title_block, 1, heading);
-        sections.push(title_block);
+        writer.push_heading(1, heading);
     }
     if let Some(ref abstract_body) = abstract_text {
-        let mut block = String::from(ABSTRACT_HEADING_MARKDOWN);
-        block.push_str(abstract_body);
-        sections.push(block);
+        writer.push_heading(ABSTRACT_HEADING_LEVEL, ABSTRACT_HEADING);
+        writer.push_raw(abstract_body);
+        writer.ensure_blank_line();
     }
-    sections.push(body_markdown);
+    writer.ensure_blank_line();
+    writer.push_raw(&body_markdown);
+    writer.ensure_blank_line();
     if let Some(back_node) = article.children().find(|node| node.has_tag_name(TAG_BACK)) {
-        let appendices = render_jats_appendices(back_node);
-        if !appendices.is_empty() {
-            sections.push(appendices);
-        }
+        render_jats_appendices(back_node, &mut writer);
     }
 
     JatsExtraction::FullText {
@@ -111,7 +107,7 @@ pub(super) fn extract_jats_from_document(document: &Document<'_>) -> JatsExtract
         authors,
         year,
         abstract_text,
-        markdown: normalize_markdown_spacing(&sections.join("\n\n")),
+        markdown: writer.finish(),
     }
 }
 
@@ -228,10 +224,9 @@ fn select_jats_abstract_node<'a, 'input>(
     fallback
 }
 
-fn render_jats_appendices(back: Node<'_, '_>) -> String {
+fn render_jats_appendices(back: Node<'_, '_>, writer: &mut MarkdownWriter) {
     const APPENDIX_HEADING_LEVEL: usize = 2;
 
-    let mut out = String::new();
     let mut appendices = Vec::new();
     for app in back
         .children()
@@ -244,18 +239,22 @@ fn render_jats_appendices(back: Node<'_, '_>) -> String {
         }
     }
     for app in appendices {
-        emit_jats_section_heading(app, APPENDIX_HEADING_LEVEL, &mut out);
-        let body = render_jats_container(app, APPENDIX_HEADING_LEVEL + 1);
-        if !body.is_empty() {
-            out.push_str(&body);
-            out.push_str("\n\n");
-        }
+        emit_jats_section_heading(app, APPENDIX_HEADING_LEVEL, writer);
+        write_jats_container(app, APPENDIX_HEADING_LEVEL + 1, writer);
     }
-    normalize_markdown_spacing(&out)
 }
 
 fn render_jats_container(container: Node<'_, '_>, base_heading_level: usize) -> String {
-    let mut out = String::new();
+    let mut writer = MarkdownWriter::new();
+    write_jats_container(container, base_heading_level, &mut writer);
+    writer.finish()
+}
+
+fn write_jats_container(
+    container: Node<'_, '_>,
+    base_heading_level: usize,
+    writer: &mut MarkdownWriter,
+) {
     let mut stack = Vec::new();
     push_jats_children_reversed(container, base_heading_level, &mut stack);
 
@@ -263,37 +262,30 @@ fn render_jats_container(container: Node<'_, '_>, base_heading_level: usize) -> 
         let node = step.node;
         match node.tag_name().name() {
             "sec" | TAG_APP => {
-                emit_jats_section_heading(node, step.heading_level, &mut out);
+                emit_jats_section_heading(node, step.heading_level, writer);
                 push_jats_children_reversed(node, step.heading_level.saturating_add(1), &mut stack);
             }
             "p" => {
                 let text = collect_inline_xml_text(node);
-                if !text.is_empty() {
-                    out.push_str(&text);
-                    out.push_str("\n\n");
-                }
+                writer.push_paragraph(&text);
             }
             TAG_DISP_FORMULA => {
                 let math = extract_jats_formula(node);
-                if !math.is_empty() {
-                    push_display_math(&mut out, &math);
-                }
+                writer.push_math(&math, true);
             }
             "preformat" | TAG_CODE => {
                 let code_text = collect_raw_text(node);
-                push_fenced_code_block(&mut out, "", &code_text);
+                writer.push_fenced_code("", &code_text);
             }
-            "list" => render_jats_list(node, &mut out),
-            "table-wrap" => render_jats_table_wrap(node, &mut out),
-            "fig" => render_jats_figure(node, &mut out),
+            "list" => render_jats_list(node, writer),
+            "table-wrap" => render_jats_table_wrap(node, writer),
+            "fig" => render_jats_figure(node, writer),
             "boxed-text" | "disp-quote" => {
                 push_jats_children_reversed(node, step.heading_level, &mut stack);
             }
             _ => {}
         }
     }
-
-    normalize_markdown_spacing(&out)
 }
 
 struct JatsStep<'a, 'input> {
@@ -314,7 +306,11 @@ fn push_jats_children_reversed<'a, 'input>(
     }
 }
 
-fn emit_jats_section_heading(section: Node<'_, '_>, heading_level: usize, out: &mut String) {
+fn emit_jats_section_heading(
+    section: Node<'_, '_>,
+    heading_level: usize,
+    writer: &mut MarkdownWriter,
+) {
     let label = section
         .children()
         .find(|child| child.has_tag_name(TAG_LABEL))
@@ -329,19 +325,22 @@ fn emit_jats_section_heading(section: Node<'_, '_>, heading_level: usize, out: &
         (false, true) => label,
         (true, true) => String::new(),
     };
-    if !heading.is_empty() {
-        push_markdown_heading(out, heading_level, &heading);
-    }
+    writer.push_heading(heading_level, &heading);
 }
 
-fn render_jats_list(list: Node<'_, '_>, out: &mut String) {
-    let ordered = list
+fn render_jats_list(list: Node<'_, '_>, writer: &mut MarkdownWriter) {
+    let kind = if list
         .attribute("list-type")
-        .is_some_and(|kind| kind.eq_ignore_ascii_case("order"));
-    render_xml_list(list, "list-item", ordered, out);
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("order"))
+    {
+        ListKind::Ordered { start: 1 }
+    } else {
+        ListKind::Unordered
+    };
+    render_xml_list(list, "list-item", kind, writer);
 }
 
-fn render_jats_table_wrap(table_wrap: Node<'_, '_>, out: &mut String) {
+fn render_jats_table_wrap(table_wrap: Node<'_, '_>, writer: &mut MarkdownWriter) {
     let label = table_wrap
         .children()
         .find(|child| child.has_tag_name(TAG_LABEL))
@@ -357,23 +356,22 @@ fn render_jats_table_wrap(table_wrap: Node<'_, '_>, out: &mut String) {
         (true, true) => String::new(),
     };
     if !header_line.is_empty() {
-        out.push_str("**");
-        out.push_str(&header_line);
-        out.push_str("**\n\n");
+        writer.ensure_blank_line();
+        writer.push_raw(BOLD_DELIMITER);
+        writer.push_raw(&header_line);
+        writer.push_raw(BOLD_DELIMITER);
+        writer.ensure_blank_line();
     }
     if let Some(table) = table_wrap
         .descendants()
         .find(|child| child.has_tag_name(TAG_TABLE))
     {
-        let rendered = render_xml_table(table);
-        if !rendered.is_empty() {
-            out.push_str(&rendered);
-            out.push_str("\n\n");
-        }
+        let rows = collect_xml_table_rows(table);
+        writer.push_table(&rows);
     }
 }
 
-fn render_jats_figure(figure: Node<'_, '_>, out: &mut String) {
+fn render_jats_figure(figure: Node<'_, '_>, writer: &mut MarkdownWriter) {
     let label = figure
         .children()
         .find(|child| child.has_tag_name(TAG_LABEL))
@@ -383,15 +381,20 @@ fn render_jats_figure(figure: Node<'_, '_>, out: &mut String) {
         .find(|child| child.has_tag_name(TAG_CAPTION))
         .map_or_default(collect_inline_xml_text);
     if !label.is_empty() || !caption.is_empty() {
-        out.push_str("> **");
+        let token = writer.begin_blockquote();
+        writer.push_raw(BOLD_DELIMITER);
         if label.is_empty() {
-            out.push_str("Figure");
+            writer.push_raw("Figure");
         } else {
-            out.push_str(&label);
+            writer.push_raw(&label);
         }
-        out.push_str(":** ");
-        out.push_str(&caption);
-        out.push_str("\n\n");
+        writer.push_raw(":** ");
+        writer.push_raw(&caption);
+        if let Some(token) = token {
+            writer.end_blockquote(token);
+        } else {
+            writer.ensure_blank_line();
+        }
     }
 }
 
@@ -554,5 +557,15 @@ mod tests {
                 .map_or(0, |line| line.matches(" --- |").count()),
             MAX_GFM_TABLE_COLUMNS
         );
+    }
+
+    #[test]
+    fn escapes_pipes_in_jats_table_cells_once() {
+        let jats = "<article><body><table-wrap><table><tr><th>Expr</th></tr><tr><td>A | B</td></tr></table></table-wrap></body></article>";
+        let JatsExtraction::FullText { markdown, .. } = parse_test_jats(jats) else {
+            panic!("expected FullText extraction");
+        };
+        assert!(markdown.contains(r"| A \| B |"));
+        assert!(!markdown.contains(r"A \\| B"));
     }
 }
