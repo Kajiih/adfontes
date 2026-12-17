@@ -617,3 +617,210 @@ async fn oa_landing_pool_propagates_ssrf_safety_block_without_falling_back() {
 
     assert!(matches!(failure, AdfontesError::SafetyBlock { .. }));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn over_limit_xml_falls_back_on_rfc_and_fails_extraction_on_direct_url() {
+    let over_limit_rfc = over_limit_xml("rfc");
+    let over_limit_article = over_limit_xml("article");
+    let env = MockResolverEnv::start().await;
+    Mock::given(method("GET"))
+        .and(path("/datatracker/doc/rfc9114/doc.json"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rfceditor/rfc/rfc9114.xml"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(over_limit_rfc.as_bytes(), "application/xml"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rfceditor/rfc/rfc9114.txt"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(b"RFC 9114 fallback plain text".as_slice(), "text/plain"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/huge.xml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(over_limit_article.as_bytes(), "application/xml"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/broken.xml"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(b"<article>".as_slice(), "application/xml"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(b"<rss/>".as_slice(), "application/xml"),
+        )
+        .mount(env.server())
+        .await;
+
+    let rfc_doc = env.resolve("RFC 9114").await.unwrap();
+    let huge_error = env
+        .resolve(&format!("{}/huge.xml", env.uri()))
+        .await
+        .unwrap_err();
+    let broken_error = env
+        .resolve(&format!("{}/broken.xml", env.uri()))
+        .await
+        .unwrap_err();
+    let feed_doc = env
+        .resolve(&format!("{}/feed.xml", env.uri()))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        rfc_doc.payload,
+        ExtractedPayload::FullText {
+            format: TextFormat::RfcText,
+            ..
+        }
+    ));
+    assert!(matches!(
+        huge_error,
+        AdfontesError::Extraction { format: "XML", ref detail } if detail.contains("250000")
+    ));
+    assert!(matches!(
+        broken_error,
+        AdfontesError::Extraction { format: "XML", .. }
+    ));
+    assert!(matches!(
+        feed_doc.payload,
+        ExtractedPayload::MetadataOnly {
+            reason: UnavailableReason::UnsupportedContentType { .. }
+        }
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn over_limit_jats_xml_records_upstream_unavailable_instead_of_safety_block() {
+    let env = MockResolverEnv::start().await;
+    let over_limit_article = over_limit_xml("article");
+    Mock::given(method("GET"))
+        .and(path_regex("^/epmc/webservices/rest/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resultList": {"result": [{"title": "Dense JATS Study", "pubYear": "2026"}]}
+        })))
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("PMC9114000/fullTextXML"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(over_limit_article.as_bytes(), "application/xml"),
+        )
+        .mount(env.server())
+        .await;
+
+    let doc = env.resolve("PMC9114000").await.unwrap();
+
+    assert!(matches!(
+        doc.payload,
+        ExtractedPayload::MetadataOnly {
+            reason: UnavailableReason::UpstreamUnavailable { ref detail }
+        } if detail.contains("250000-node limit")
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn arxiv_falls_back_to_pdf_on_unamplified_oversized_tex_and_blocks_bomb() {
+    let env = MockResolverEnv::start().await;
+    let huge_tex = format!(
+        "\\documentclass{{article}}\\begin{{document}}{}\\end{{document}}",
+        "x".repeat(11 * 1024 * 1024)
+    );
+    let bomb_main = format!(
+        "\\documentclass{{article}}\\begin{{document}}\n{}\\end{{document}}\n",
+        "\\input{b}\n".repeat(16)
+    );
+    let bomb_b = "\\input{c}\n".repeat(16);
+    let bomb_c = "A".repeat(64 * 1024);
+    let bomb_tar = build_uncompressed_tar(&[
+        ("main.tex", bomb_main.as_bytes()),
+        ("b.tex", bomb_b.as_bytes()),
+        ("c.tex", bomb_c.as_bytes()),
+    ]);
+    Mock::given(method("GET"))
+        .and(path("/src/2409.13750"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(huge_tex.into_bytes(), "text/plain"))
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/src/2409.13751"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(bomb_tar, "application/x-eprint-tar"))
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/pdf/2409\.1375[01]\.pdf$"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(b"%PDF-1.7\n%fallback-pdf".as_slice(), "application/pdf"),
+        )
+        .mount(env.server())
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(10)
+        .mount(env.server())
+        .await;
+
+    let fallback_doc = env.resolve("2409.13750").await.unwrap();
+    let bomb_error = env.resolve("2409.13751").await.unwrap_err();
+
+    assert!(matches!(
+        fallback_doc.payload,
+        ExtractedPayload::Pdf { ref fallback_skips, .. }
+            if fallback_skips
+                .iter()
+                .any(|skip| skip.reason.contains("TeX source output exceeded"))
+    ));
+    assert!(matches!(
+        bomb_error,
+        AdfontesError::SafetyBlock { ref reason } if reason.contains("8x amplification limit")
+    ));
+}
+
+fn over_limit_xml(root: &str) -> String {
+    format!("<{root}>{}</{root}>", "<p/>".repeat(250_005))
+}
+
+fn build_uncompressed_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    const BLOCK_LEN: usize = 512;
+    let mut archive = Vec::new();
+    for &(name, content) in entries {
+        let mut header = [0u8; BLOCK_LEN];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_field = format!("{:011o}\0", content.len());
+        header[124..136].copy_from_slice(size_field.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+        let checksum_field = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum_field.as_bytes());
+        archive.extend_from_slice(&header);
+        archive.extend_from_slice(content);
+        let remainder = content.len() % BLOCK_LEN;
+        if remainder != 0 {
+            archive.resize(archive.len() + (BLOCK_LEN - remainder), 0);
+        }
+    }
+    archive.resize(archive.len() + BLOCK_LEN * 2, 0);
+    archive
+}

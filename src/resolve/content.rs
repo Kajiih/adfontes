@@ -312,14 +312,14 @@ fn try_dispatch_xml_response(
     let raw_len = response.body.len();
     let xml = response.decode_text();
     let mut metadata = base_metadata.clone();
-    match extract_xml_document(&xml) {
-        Ok(XmlDocumentExtraction::Jats(JatsExtraction::FullText {
+    match extract_xml_document(&xml)? {
+        XmlDocumentExtraction::Jats(JatsExtraction::FullText {
             title,
             authors,
             year,
             abstract_text,
             markdown,
-        })) => {
+        }) => {
             metadata.title = title;
             metadata.authors = authors;
             metadata.year = year;
@@ -333,12 +333,12 @@ fn try_dispatch_xml_response(
                 raw_bytes_fetched: raw_len,
             }))
         }
-        Ok(XmlDocumentExtraction::Jats(JatsExtraction::BodyRestricted {
+        XmlDocumentExtraction::Jats(JatsExtraction::BodyRestricted {
             title,
             authors,
             year,
             abstract_text,
-        })) => {
+        }) => {
             metadata.title = title;
             metadata.authors = authors;
             metadata.year = year;
@@ -351,7 +351,7 @@ fn try_dispatch_xml_response(
                 raw_bytes_fetched: raw_len,
             }))
         }
-        Ok(XmlDocumentExtraction::Rfc(extracted)) if !extracted.markdown.is_empty() => {
+        XmlDocumentExtraction::Rfc(extracted) if !extracted.markdown.is_empty() => {
             metadata.title = extracted.title;
             Ok(Some(ExtractedDocument {
                 metadata,
@@ -362,11 +362,7 @@ fn try_dispatch_xml_response(
                 raw_bytes_fetched: raw_len,
             }))
         }
-        Ok(XmlDocumentExtraction::Rfc(_) | XmlDocumentExtraction::UnsupportedRoot) => Ok(None),
-        Err(error) => {
-            let _recoverable = error.into_recoverable()?;
-            Ok(None)
-        }
+        XmlDocumentExtraction::Rfc(_) | XmlDocumentExtraction::UnsupportedRoot => Ok(None),
     }
 }
 

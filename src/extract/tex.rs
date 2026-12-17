@@ -3,8 +3,9 @@
 //! Safely unpacks `.tar.gz`, uncompressed `.tar`, single-file `.tex.gz`, and plain `.tex`
 //! submissions via `Archive`, flattens `\input{}` / `\include{}` trees under cycle, depth,
 //! inclusion-count (`2,000`), cumulative scanned-byte (`20 MiB`), and cumulative expanded-byte
-//! (`10 MiB`) caps, and converts structural LaTeX commands to Markdown iteratively while preserving
-//! math spans verbatim.
+//! (`10 MiB`) caps (reporting `SafetyBlock` when byte expansion exceeds `8x` total unique `.tex`
+//! bytes and `Extraction` otherwise), and converts structural LaTeX commands to Markdown
+//! iteratively while preserving math spans verbatim.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,6 +32,7 @@ const MAX_TEX_INCLUDE_DEPTH: usize = 12;
 const MAX_TEX_INCLUSIONS: usize = 2_000;
 const MAX_EXPANDED_TEX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_SCANNED_TEX_BYTES: usize = 20 * 1024 * 1024;
+const MAX_TEX_EXPANSION_RATIO: usize = 8;
 const MAX_TEX_INCLUDE_TARGET_BYTES: usize = 512;
 const MAX_FAILED_LOOKAHEAD_BYTES: usize = 1024 * 1024;
 const MAX_INLINE_TEX_WRAP_DEPTH: usize = 32;
@@ -46,8 +48,10 @@ const PREFERRED_ROOT_NAMES: &[&str] = &[DEFAULT_MAIN_TEX, "paper.tex", "ms.tex",
 ///
 /// # Errors
 ///
-/// Returns [`AdfontesError::SafetyBlock`] if decompression, archive limits, or `\input` expansion
-/// caps are exceeded, or [`AdfontesError::Extraction`] if no valid LaTeX entrypoint exists.
+/// Returns [`AdfontesError::SafetyBlock`] if decompression, archive limits, `\input` inclusion
+/// count (`2,000`), or amplified (`> 8x` unique `.tex` bytes) expanded/scanned byte caps are
+/// exceeded; returns [`AdfontesError::Extraction`] if no valid LaTeX entrypoint exists or if an
+/// unamplified (`<= 8x`) source exceeds the expanded or scanned byte cap.
 pub fn extract_arxiv_source_archive(raw_bytes: &[u8]) -> Result<ExtractedText, AdfontesError> {
     if let Some(format_name) = rejected_archive_format(raw_bytes) {
         return Err(AdfontesError::SafetyBlock {
@@ -117,9 +121,10 @@ pub fn extract_arxiv_source_archive(raw_bytes: &[u8]) -> Result<ExtractedText, A
 ///
 /// # Errors
 ///
-/// Returns [`AdfontesError::SafetyBlock`] if expanded TeX output exceeds `10 MiB`, scanned TeX
-/// input exceeds `20 MiB`, or inclusions exceed `2,000`, or [`AdfontesError::Extraction`] if
-/// `entry_path` is missing from `files`.
+/// Returns [`AdfontesError::SafetyBlock`] if inclusions exceed `2,000` or if an amplified
+/// (`> 8x` total unique `.tex` bytes) expanded-output (`10 MiB`) or scanned-input (`20 MiB`) cap
+/// is exceeded; returns [`AdfontesError::Extraction`] if `entry_path` is missing from `files` or if
+/// an unamplified (`<= 8x`) source exceeds the expanded or scanned byte cap.
 fn flatten_and_convert_tex(
     files: &BTreeMap<String, String>,
     entry_path: &str,
@@ -131,8 +136,12 @@ fn flatten_and_convert_tex(
         });
     };
 
+    let unique_tex_bytes = files
+        .values()
+        .fold(0usize, |total, text| total.saturating_add(text.len()));
     let mut active_stack = BTreeSet::new();
     let mut state = ExpansionBudget {
+        unique_tex_bytes,
         expanded_bytes: 0,
         scanned_bytes: 0,
         inclusions: 0,
@@ -199,6 +208,7 @@ struct TexCandidate<'a> {
 }
 
 struct ExpansionBudget {
+    unique_tex_bytes: usize,
     expanded_bytes: usize,
     scanned_bytes: usize,
     inclusions: usize,
@@ -221,11 +231,12 @@ fn expand_tex_file<'a>(
     let source = files.get(current_path).map_or("", String::as_str);
     budget.scanned_bytes = budget.scanned_bytes.saturating_add(source.len());
     if budget.scanned_bytes > MAX_SCANNED_TEX_BYTES {
-        return Err(AdfontesError::SafetyBlock {
-            reason: format!(
-                "TeX \\input expansion scanned bytes exceeded {MAX_SCANNED_TEX_BYTES}-byte ceiling"
-            ),
-        });
+        return Err(tex_byte_limit_error(
+            budget,
+            "scanned bytes",
+            MAX_SCANNED_TEX_BYTES,
+            budget.scanned_bytes,
+        ));
     }
     let current_dir = current_path.rsplit_once('/').map_or("", |(dir, _)| dir);
 
@@ -235,11 +246,11 @@ fn expand_tex_file<'a>(
         while let Some(slice) = line.get(cursor..) {
             let Some(directive) = find_next_include_directive(slice, &mut budget.scan_budget)
             else {
-                append_bounded_tex(out, slice, &mut budget.expanded_bytes)?;
+                append_bounded_tex(out, slice, budget)?;
                 break;
             };
             if let Some(before) = slice.get(..directive.start) {
-                append_bounded_tex(out, before, &mut budget.expanded_bytes)?;
+                append_bounded_tex(out, before, budget)?;
             }
             if let Some(resolved_key) = resolve_tex_include_key(
                 files,
@@ -255,13 +266,13 @@ fn expand_tex_file<'a>(
                         ),
                     });
                 }
-                append_bounded_tex(out, "\n", &mut budget.expanded_bytes)?;
+                append_bounded_tex(out, "\n", budget)?;
                 expand_tex_file(files, resolved_key, depth + 1, active_stack, budget, out)?;
-                append_bounded_tex(out, "\n", &mut budget.expanded_bytes)?;
+                append_bounded_tex(out, "\n", budget)?;
             }
             cursor += directive.end;
         }
-        append_bounded_tex(out, "\n", &mut budget.expanded_bytes)?;
+        append_bounded_tex(out, "\n", budget)?;
     }
 
     active_stack.remove(current_path);
@@ -271,16 +282,48 @@ fn expand_tex_file<'a>(
 fn append_bounded_tex(
     out: &mut String,
     chunk: &str,
-    expanded_bytes: &mut usize,
+    budget: &mut ExpansionBudget,
 ) -> Result<(), AdfontesError> {
-    *expanded_bytes = expanded_bytes.saturating_add(chunk.len());
-    if *expanded_bytes > MAX_EXPANDED_TEX_BYTES {
-        return Err(AdfontesError::SafetyBlock {
-            reason: format!("TeX \\input expansion exceeded {MAX_EXPANDED_TEX_BYTES}-byte ceiling"),
-        });
+    budget.expanded_bytes = budget.expanded_bytes.saturating_add(chunk.len());
+    if budget.expanded_bytes > MAX_EXPANDED_TEX_BYTES {
+        return Err(tex_byte_limit_error(
+            budget,
+            "output",
+            MAX_EXPANDED_TEX_BYTES,
+            budget.expanded_bytes,
+        ));
     }
     out.push_str(chunk);
     Ok(())
+}
+
+fn tex_byte_limit_error(
+    budget: &ExpansionBudget,
+    metric: &str,
+    ceiling: usize,
+    observed: usize,
+) -> AdfontesError {
+    let subject = if budget.inclusions == 0 {
+        "TeX source"
+    } else {
+        "TeX \\input expansion"
+    };
+    if observed
+        > budget
+            .unique_tex_bytes
+            .saturating_mul(MAX_TEX_EXPANSION_RATIO)
+    {
+        AdfontesError::SafetyBlock {
+            reason: format!(
+                "{subject} {metric} exceeded {ceiling}-byte ceiling ({MAX_TEX_EXPANSION_RATIO}x amplification limit)"
+            ),
+        }
+    } else {
+        AdfontesError::Extraction {
+            format: TEX_FORMAT_LABEL,
+            detail: format!("{subject} {metric} exceeded {ceiling}-byte limit"),
+        }
+    }
 }
 
 /// Strips TeX `%` comments using exact preceding-backslash parity (`\%` kept, `\\%` stripped).
@@ -1321,5 +1364,106 @@ mod tests {
         );
         let extracted = flatten_and_convert_tex(&single, "main.tex").unwrap();
         assert!(extracted.markdown.contains("VisibleTail"));
+    }
+
+    #[test]
+    fn unamplified_oversized_tex_returns_extraction_instead_of_safety_block() {
+        let oversized_expanded = "x".repeat(MAX_EXPANDED_TEX_BYTES + 1);
+        let oversized_scanned = format!("%{}", "y".repeat(MAX_SCANNED_TEX_BYTES + 1));
+        let mut expanded_files = BTreeMap::new();
+        expanded_files.insert("main.tex".to_owned(), oversized_expanded);
+        let mut scanned_files = BTreeMap::new();
+        scanned_files.insert("main.tex".to_owned(), oversized_scanned);
+
+        let expanded_error = flatten_and_convert_tex(&expanded_files, "main.tex").unwrap_err();
+        let scanned_error = flatten_and_convert_tex(&scanned_files, "main.tex").unwrap_err();
+
+        assert!(matches!(
+            expanded_error,
+            AdfontesError::Extraction {
+                format: TEX_FORMAT_LABEL,
+                ref detail,
+            } if detail.starts_with("TeX source output exceeded")
+        ));
+        assert!(matches!(
+            scanned_error,
+            AdfontesError::Extraction {
+                format: TEX_FORMAT_LABEL,
+                ref detail,
+            } if detail.starts_with("TeX source scanned bytes exceeded")
+        ));
+    }
+
+    #[test]
+    fn tex_expansion_ratio_distinguishes_large_reuse_from_amplification_bomb() {
+        let mut within_ratio = BTreeMap::new();
+        within_ratio.insert("main.tex".to_owned(), "\\input{body}\n".repeat(4));
+        within_ratio.insert("body.tex".to_owned(), "a".repeat(3 * 1024 * 1024));
+        let mut over_ratio = BTreeMap::new();
+        over_ratio.insert("main.tex".to_owned(), "\\input{body}\n".repeat(11));
+        over_ratio.insert("body.tex".to_owned(), "a".repeat(1024 * 1024));
+
+        let within_error = flatten_and_convert_tex(&within_ratio, "main.tex").unwrap_err();
+        let over_error = flatten_and_convert_tex(&over_ratio, "main.tex").unwrap_err();
+
+        assert!(matches!(
+            within_error,
+            AdfontesError::Extraction {
+                format: TEX_FORMAT_LABEL,
+                ref detail,
+            } if detail.starts_with("TeX \\input expansion output exceeded")
+        ));
+        assert!(matches!(
+            over_error,
+            AdfontesError::SafetyBlock { ref reason }
+                if reason.contains("8x amplification limit")
+        ));
+    }
+
+    #[test]
+    fn tex_scanned_bytes_pins_exact_8x_amplification_boundary() {
+        const LEAF_LEN: usize = 7 * 350_000;
+        const EXACT_MAIN_LEN: usize = 350_000;
+        let includes = "\\input{b}\n".repeat(9);
+        let leaf = format!("%{}\n", "c".repeat(LEAF_LEN - 2));
+        let main_exact = format!(
+            "%{}\n{includes}",
+            "p".repeat(EXACT_MAIN_LEN - includes.len() - 2)
+        );
+        let main_over = format!(
+            "%{}\n{includes}",
+            "p".repeat(EXACT_MAIN_LEN - 1 - includes.len() - 2)
+        );
+        let leaf_len = leaf.len();
+        let main_exact_len = main_exact.len();
+
+        // With 9 inclusions of a comment-only leaf:
+        // - exact: unique = 2_800_000, scanned = 22_400_000 == 8 * unique -> Extraction
+        // - over:  unique = 2_799_999, scanned = 22_399_999 >  22_399_992 -> SafetyBlock
+        let mut exact_files = BTreeMap::new();
+        exact_files.insert("main.tex".to_owned(), main_exact);
+        exact_files.insert("b.tex".to_owned(), leaf.clone());
+        let mut over_files = BTreeMap::new();
+        over_files.insert("main.tex".to_owned(), main_over);
+        over_files.insert("b.tex".to_owned(), leaf);
+
+        let exact_error = flatten_and_convert_tex(&exact_files, "main.tex").unwrap_err();
+        let over_error = flatten_and_convert_tex(&over_files, "main.tex").unwrap_err();
+
+        assert_eq!(leaf_len, LEAF_LEN);
+        assert_eq!(main_exact_len, EXACT_MAIN_LEN);
+
+        assert!(matches!(
+            exact_error,
+            AdfontesError::Extraction {
+                format: TEX_FORMAT_LABEL,
+                ref detail,
+            } if detail.starts_with("TeX \\input expansion scanned bytes exceeded")
+        ));
+        assert!(matches!(
+            over_error,
+            AdfontesError::SafetyBlock { ref reason }
+                if reason.contains("8x amplification limit")
+        ));
     }
 }

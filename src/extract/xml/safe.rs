@@ -22,8 +22,9 @@ pub(super) fn parse_safe_xml(xml: &str) -> Result<Document<'_>, AdfontesError> {
         entity_resolver: None,
     };
     Document::parse_with_options(xml, options).map_err(|parse_error| match parse_error {
-        roxmltree::Error::NodesLimitReached => AdfontesError::SafetyBlock {
-            reason: format!("XML document exceeded safety limit of {XML_MAX_NODES} nodes"),
+        roxmltree::Error::NodesLimitReached => AdfontesError::Extraction {
+            format: XML_FORMAT_LABEL,
+            detail: format!("XML document exceeded {XML_MAX_NODES}-node limit"),
         },
         roxmltree::Error::EntityReferenceLoop(_) => AdfontesError::SafetyBlock {
             reason: "XML entity reference expansion loop detected".to_owned(),
@@ -184,14 +185,17 @@ mod tests {
     }
 
     #[test]
-    fn maps_xml_nodes_limit_exceeded_to_safety_block() {
+    fn maps_xml_nodes_limit_exceeded_to_extraction_error() {
         let xml = format!(
             "<article><body>{}</body></article>",
             "<p/>".repeat(usize::try_from(XML_MAX_NODES).unwrap() + 5)
         );
         assert!(matches!(
             parse_safe_xml(&xml).unwrap_err(),
-            AdfontesError::SafetyBlock { .. }
+            AdfontesError::Extraction {
+                format: XML_FORMAT_LABEL,
+                ref detail,
+            } if detail.contains("250000")
         ));
     }
 

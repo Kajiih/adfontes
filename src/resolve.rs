@@ -44,8 +44,8 @@ const GITHUB_BLOB_TAIL_INDEX: usize = 3;
 /// Propagates [`AdfontesError::SafetyBlock`] immediately if any transport, archive, or XML safety
 /// ceiling trips, [`AdfontesError::Configuration`] if lazy proxy client initialization fails,
 /// [`AdfontesError::PayloadTooLarge`] when a direct URL or the only available open-access PDF
-/// exceeds its active byte limit, [`AdfontesError::Extraction`] when a direct-URL HTML document
-/// exceeds DOM nesting, node-count, or attribute-count bounds, [`AdfontesError::Network`] or
+/// exceeds its active byte limit, [`AdfontesError::Extraction`] when a direct-URL HTML or XML
+/// document fails parsing or exceeds DOM/node bounds, [`AdfontesError::Network`] or
 /// [`AdfontesError::UpstreamStatus`] when a direct-URL request fails or returns a non-200 status,
 /// or [`AdfontesError::NoSourceSucceeded`] when all upstream endpoints fail without yielding
 /// bibliographic metadata (or the request budget expires).

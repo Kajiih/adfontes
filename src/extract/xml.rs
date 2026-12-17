@@ -51,12 +51,13 @@ pub enum XmlDocumentExtraction {
     UnsupportedRoot,
 }
 
-/// Parses XML once under DTD/node safety limits and dispatches `<article>` (`JATS`) or `<rfc>`.
+/// Parses XML once under DTD safety checks and node limits, dispatching `<article>` (`JATS`) or
+/// `<rfc>`.
 ///
 /// # Errors
 ///
-/// Returns [`AdfontesError::SafetyBlock`] on forbidden DTD/entity payloads or node-limit
-/// violations, or [`AdfontesError::Extraction`] on malformed XML.
+/// Returns [`AdfontesError::SafetyBlock`] on forbidden DTD/entity payloads, or
+/// [`AdfontesError::Extraction`] on malformed XML or node-limit violations.
 pub fn extract_xml_document(xml: &str) -> Result<XmlDocumentExtraction, AdfontesError> {
     let document = parse_safe_xml(xml)?;
     let extracted = match document.root_element().tag_name().name() {
@@ -71,8 +72,8 @@ pub fn extract_xml_document(xml: &str) -> Result<XmlDocumentExtraction, Adfontes
 ///
 /// # Errors
 ///
-/// Returns [`AdfontesError::SafetyBlock`] on forbidden DTD/entity payloads or
-/// [`AdfontesError::Extraction`] on malformed XML.
+/// Returns [`AdfontesError::SafetyBlock`] on forbidden DTD/entity payloads, or
+/// [`AdfontesError::Extraction`] on malformed XML or node-limit violations.
 pub fn extract_jats_xml(xml: &str) -> Result<JatsExtraction, AdfontesError> {
     let document = parse_safe_xml(xml)?;
     Ok(extract_jats_from_document(&document))
@@ -82,8 +83,8 @@ pub fn extract_jats_xml(xml: &str) -> Result<JatsExtraction, AdfontesError> {
 ///
 /// # Errors
 ///
-/// Returns [`AdfontesError::SafetyBlock`] on forbidden DTD/entity payloads or
-/// [`AdfontesError::Extraction`] on malformed XML.
+/// Returns [`AdfontesError::SafetyBlock`] on forbidden DTD/entity payloads, or
+/// [`AdfontesError::Extraction`] on malformed XML or node-limit violations.
 pub fn extract_rfc_xml(xml: &str) -> Result<ExtractedText, AdfontesError> {
     let document = parse_safe_xml(xml)?;
     Ok(extract_rfc_from_document(&document))
@@ -96,8 +97,9 @@ pub fn extract_rfc_xml(xml: &str) -> Result<ExtractedText, AdfontesError> {
 ///
 /// # Errors
 ///
-/// Returns [`AdfontesError::SafetyBlock`] on forbidden DTD/entity payloads or
-/// [`AdfontesError::Extraction`] if the feed is malformed or contains an `arXiv` API error entry.
+/// Returns [`AdfontesError::SafetyBlock`] on forbidden DTD/entity payloads, or
+/// [`AdfontesError::Extraction`] if the feed is malformed, exceeds the node limit, or contains an
+/// `arXiv` API error entry.
 pub fn parse_arxiv_atom_feed(xml: &str) -> Result<ArxivAtomEntry, AdfontesError> {
     let document = parse_safe_xml(xml)?;
     let root = document.root_element();
