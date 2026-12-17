@@ -1,9 +1,12 @@
-//! MCP stdio session state machine and method dispatcher.
+//! Dual-era (`2026-07-28` stateless and `2025-11-25`/`2025-06-18` handshake) MCP session state
+//! machine and method dispatcher.
 //!
-//! Layers MCP `2025-11-25` and `2025-06-18` handshake semantics and tool dispatch over the
-//! MCP-profile JSON-RPC 2.0 framing in [`super::jsonrpc`] and tool catalog in [`super::tools`].
+//! Layers MCP protocol-era selection, per-request `_meta` validation, response envelopes, and
+//! shared tool dispatch over the MCP-profile JSON-RPC 2.0 framing in [`super::jsonrpc`] and tool
+//! catalog in [`super::tools`].
 
 use std::io::{BufRead, Write};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -15,20 +18,57 @@ use super::jsonrpc::{
 use super::tools::{McpTools, ToolCallOutcome, build_tool_definitions, dispatch_tool_call};
 use crate::model::{AdfontesError, RunOutcome};
 
+const PROTOCOL_V2026_07_28: &str = "2026-07-28";
 const PROTOCOL_V2025_11_25: &str = "2025-11-25";
 const PROTOCOL_V2025_06_18: &str = "2025-06-18";
+
+/// Protocol revisions accepted in stateless per-request `_meta`.
+///
+/// Handshake-only legacy revisions (`2025-11-25`, `2025-06-18`) are intentionally omitted here
+/// (diverging from the illustrative example in the MCP `2026-07-28` versioning prose) so every
+/// advertised entry works on subsequent stateless `_meta` requests on the same process and
+/// `requested` never appears inside `UnsupportedProtocolVersionError.data.supported`.
+const SUPPORTED_MODERN_VERSIONS: &[&str] = &[PROTOCOL_V2026_07_28];
 
 const SERVER_NAME: &str = "adfontes";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SERVER_DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
 
 const METHOD_INITIALIZE: &str = "initialize";
+const METHOD_DISCOVER: &str = "server/discover";
 const METHOD_PING: &str = "ping";
 const METHOD_LIST_TOOLS: &str = "tools/list";
 const METHOD_CALL_TOOL: &str = "tools/call";
 
 const FIELD_ARGUMENTS: &str = "arguments";
+const FIELD_META: &str = "_meta";
 const FIELD_TOOLS: &str = "tools";
+const FIELD_CAPABILITIES: &str = "capabilities";
+const FIELD_RESULT_TYPE: &str = "resultType";
+const FIELD_TTL: &str = "ttlMs";
+const FIELD_CACHE_SCOPE: &str = "cacheScope";
+
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+const META_LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+
+/// Exact `io.modelcontextprotocol/*` request-metadata keys defined by `RequestMetaObject` in MCP
+/// `2026-07-28`. Matching only these keys avoids misclassifying legacy `progressToken` or official
+/// extension `_meta` keys (such as `io.modelcontextprotocol/related-task`) as modern.
+const MODERN_REQUEST_META_KEYS: &[&str] = &[
+    META_PROTOCOL_VERSION,
+    META_CLIENT_CAPABILITIES,
+    META_CLIENT_INFO,
+    META_LOG_LEVEL,
+];
+
+const RESULT_TYPE_COMPLETE: &str = "complete";
+const CACHE_SCOPE_PUBLIC: &str = "public";
+const STATIC_RESULT_TTL: Duration = Duration::from_secs(3_600);
+
+const ERROR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
 const MESSAGE_NOT_INITIALIZED: &str = "Server is not initialized; send `initialize` first";
 const MESSAGE_ALREADY_INITIALIZED: &str = "MCP session is already initialized";
@@ -76,13 +116,13 @@ where
 }
 
 struct McpSession {
-    negotiated_version: Option<ProtocolVersion>,
+    era: SessionEra,
 }
 
 impl McpSession {
     const fn new() -> Self {
         Self {
-            negotiated_version: None,
+            era: SessionEra::Undecided,
         }
     }
 
@@ -97,10 +137,19 @@ impl McpSession {
         S: FnMut() -> bool,
     {
         match incoming {
-            // Notifications (absent `id` key) must never receive a response.
+            // Notifications (absent `id` key) must never receive a response. Because this server
+            // is strictly synchronous, `notifications/cancelled` arrives only after completion (or
+            // for an unknown ID) and is ignored per MCP cancellation rules.
             Incoming::Notification => RunOutcome::Completed(None),
             Incoming::FrameError { id, error } => {
-                let error_id = id.map_or(ErrorId::Null, ErrorId::Request);
+                // JSON-RPC 2.0 §5 sends `"id": null` when an ID cannot be determined; `Undecided`
+                // keeps `null` for era-blind pre-init errors, while `Modern` omits `id` because
+                // MCP `2026-07-28` `JSONRPCErrorResponse` types `id` as optional string | integer.
+                let error_id = match (id, self.era) {
+                    (Some(request_id), _) => ErrorId::Request(request_id),
+                    (None, SessionEra::Modern) => ErrorId::Omitted,
+                    (None, SessionEra::Undecided | SessionEra::Legacy) => ErrorId::Null,
+                };
                 RunOutcome::Completed(Some(Response::Error {
                     id: error_id,
                     error,
@@ -108,7 +157,14 @@ impl McpSession {
             }
             Incoming::Request(request) => {
                 let Request { id, method, params } = request;
-                match self.dispatch_request(&method, &params, tools, should_stop) {
+                let outcome = match self.era {
+                    SessionEra::Undecided => {
+                        self.dispatch_undecided(&method, &params, tools, should_stop)
+                    }
+                    SessionEra::Modern => dispatch_modern(&method, &params, tools, should_stop),
+                    SessionEra::Legacy => dispatch_legacy(&method, &params, tools, should_stop),
+                };
+                match outcome {
                     Ok(result) => RunOutcome::Completed(Some(Response::Result { id, result })),
                     Err(RequestStop::Error(error)) => {
                         RunOutcome::Completed(Some(Response::Error {
@@ -122,7 +178,9 @@ impl McpSession {
         }
     }
 
-    fn dispatch_request<T, S>(
+    // Sole writer of `self.era`: `Modern` and `Legacy` dispatchers are free functions without
+    // `&mut self`, so both negotiated eras remain absorbing states for the session lifetime.
+    fn dispatch_undecided<T, S>(
         &mut self,
         method: &str,
         params: &Params,
@@ -133,48 +191,31 @@ impl McpSession {
         T: McpTools + ?Sized,
         S: FnMut() -> bool,
     {
+        if claims_modern_request(method, params) {
+            let params_object = validate_modern_meta(method, params)?;
+            self.era = SessionEra::Modern;
+            return dispatch_modern_validated(method, params_object, tools, should_stop);
+        }
         match method {
-            METHOD_INITIALIZE => Ok(self.handle_initialize(params)?),
-            METHOD_PING => Ok(handle_ping(params)?),
-            METHOD_LIST_TOOLS | METHOD_CALL_TOOL if self.negotiated_version.is_none() => {
-                Err(RpcError::invalid_request(MESSAGE_NOT_INITIALIZED).into())
+            METHOD_INITIALIZE => {
+                let result = handle_initialize(params)?;
+                self.era = SessionEra::Legacy;
+                Ok(result)
             }
-            METHOD_LIST_TOOLS => Ok(list_tools(params)?),
-            METHOD_CALL_TOOL => {
-                call_tool(params.require_object(METHOD_CALL_TOOL)?, tools, should_stop)
+            METHOD_PING => Ok(handle_ping(params)?),
+            METHOD_LIST_TOOLS | METHOD_CALL_TOOL => {
+                Err(RpcError::invalid_request(MESSAGE_NOT_INITIALIZED).into())
             }
             other => Err(RpcError::method_not_found(other).into()),
         }
     }
+}
 
-    fn handle_initialize(&mut self, params: &Params) -> Result<Map<String, Value>, RpcError> {
-        if self.negotiated_version.is_some() {
-            return Err(RpcError::invalid_request(MESSAGE_ALREADY_INITIALIZED));
-        }
-
-        let parsed: InitializeParams<'_> = params.parse_optional_object(METHOD_INITIALIZE)?;
-        let negotiated = ProtocolVersion::negotiate(parsed.protocol_version);
-        self.negotiated_version = Some(negotiated);
-
-        Ok(Map::from_iter([
-            (
-                "protocolVersion".to_owned(),
-                Value::String(negotiated.as_str().to_owned()),
-            ),
-            (
-                "capabilities".to_owned(),
-                json!({ FIELD_TOOLS: { "listChanged": false } }),
-            ),
-            (
-                "serverInfo".to_owned(),
-                json!({
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION,
-                    "description": SERVER_DESCRIPTION,
-                }),
-            ),
-        ]))
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEra {
+    Undecided,
+    Modern,
+    Legacy,
 }
 
 enum RequestStop {
@@ -188,25 +229,180 @@ impl From<RpcError> for RequestStop {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProtocolVersion {
-    V2025_11_25,
-    V2025_06_18,
+fn dispatch_modern<T, S>(
+    method: &str,
+    params: &Params,
+    tools: &mut T,
+    should_stop: &mut S,
+) -> Result<Map<String, Value>, RequestStop>
+where
+    T: McpTools + ?Sized,
+    S: FnMut() -> bool,
+{
+    let params_object = validate_modern_meta(method, params)?;
+    dispatch_modern_validated(method, params_object, tools, should_stop)
 }
 
-impl ProtocolVersion {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::V2025_11_25 => PROTOCOL_V2025_11_25,
-            Self::V2025_06_18 => PROTOCOL_V2025_06_18,
+fn dispatch_modern_validated<T, S>(
+    method: &str,
+    params_object: &Map<String, Value>,
+    tools: &mut T,
+    should_stop: &mut S,
+) -> Result<Map<String, Value>, RequestStop>
+where
+    T: McpTools + ?Sized,
+    S: FnMut() -> bool,
+{
+    let payload = match method {
+        METHOD_DISCOVER => discover_result(),
+        METHOD_LIST_TOOLS => {
+            let parsed: ListToolsParams<'_> =
+                parse_object_params(params_object, METHOD_LIST_TOOLS)?;
+            with_cache_hints(list_tools(&parsed)?)
         }
-    }
+        METHOD_CALL_TOOL => call_tool(params_object, tools, should_stop)?,
+        other => return Err(RpcError::method_not_found(other).into()),
+    };
+    Ok(wrap_modern_result(payload))
+}
 
-    fn negotiate(requested: Option<&str>) -> Self {
-        match requested {
-            Some(PROTOCOL_V2025_06_18) => Self::V2025_06_18,
-            _ => Self::V2025_11_25,
+fn dispatch_legacy<T, S>(
+    method: &str,
+    params: &Params,
+    tools: &mut T,
+    should_stop: &mut S,
+) -> Result<Map<String, Value>, RequestStop>
+where
+    T: McpTools + ?Sized,
+    S: FnMut() -> bool,
+{
+    match method {
+        METHOD_INITIALIZE => Err(RpcError::invalid_request(MESSAGE_ALREADY_INITIALIZED).into()),
+        METHOD_PING => Ok(handle_ping(params)?),
+        METHOD_LIST_TOOLS => {
+            let parsed: ListToolsParams<'_> = params.parse_optional_object(METHOD_LIST_TOOLS)?;
+            Ok(list_tools(&parsed)?)
         }
+        METHOD_CALL_TOOL => call_tool(params.require_object(METHOD_CALL_TOOL)?, tools, should_stop),
+        other => Err(RpcError::method_not_found(other).into()),
+    }
+}
+
+fn claims_modern_request(method: &str, params: &Params) -> bool {
+    if method == METHOD_DISCOVER {
+        return true;
+    }
+    let Params::Object(object) = params else {
+        return false;
+    };
+    object
+        .get(FIELD_META)
+        .and_then(Value::as_object)
+        .is_some_and(|meta| {
+            MODERN_REQUEST_META_KEYS
+                .iter()
+                .any(|key| meta.contains_key(*key))
+        })
+}
+
+fn validate_modern_meta<'a>(
+    method: &str,
+    params: &'a Params,
+) -> Result<&'a Map<String, Value>, RpcError> {
+    let Params::Object(params_object) = params else {
+        return Err(RpcError::invalid_params(format!(
+            "`{method}` `params` must be an object containing `{FIELD_META}`"
+        )));
+    };
+    let Some(meta) = params_object.get(FIELD_META).and_then(Value::as_object) else {
+        return Err(RpcError::invalid_params(format!(
+            "Missing or invalid required `params.{FIELD_META}` object"
+        )));
+    };
+    let Some(version) = meta.get(META_PROTOCOL_VERSION).and_then(Value::as_str) else {
+        return Err(RpcError::invalid_params(format!(
+            "Missing or invalid required `{FIELD_META}[\"{META_PROTOCOL_VERSION}\"]`"
+        )));
+    };
+    // Check `protocolVersion` before `clientCapabilities` so a newer client whose metadata schema
+    // changed still receives `-32022` instead of `-32602`.
+    if !SUPPORTED_MODERN_VERSIONS.contains(&version) {
+        let message = if matches!(version, PROTOCOL_V2025_11_25 | PROTOCOL_V2025_06_18) {
+            "Unsupported protocol version for stateless request; legacy versions require initialize on a fresh session"
+        } else {
+            "Unsupported protocol version"
+        };
+        return Err(RpcError::with_data(
+            ERROR_UNSUPPORTED_PROTOCOL_VERSION,
+            message,
+            json!({
+                "supported": SUPPORTED_MODERN_VERSIONS,
+                "requested": version,
+            }),
+        ));
+    }
+    if !meta
+        .get(META_CLIENT_CAPABILITIES)
+        .is_some_and(Value::is_object)
+    {
+        return Err(RpcError::invalid_params(format!(
+            "Missing or invalid required `{FIELD_META}[\"{META_CLIENT_CAPABILITIES}\"]`"
+        )));
+    }
+    Ok(params_object)
+}
+
+fn discover_result() -> Map<String, Value> {
+    with_cache_hints(Map::from_iter([
+        (
+            "supportedVersions".to_owned(),
+            json!(SUPPORTED_MODERN_VERSIONS),
+        ),
+        (FIELD_CAPABILITIES.to_owned(), server_capabilities()),
+    ]))
+}
+
+fn with_cache_hints(mut result: Map<String, Value>) -> Map<String, Value> {
+    let ttl_value = u64::try_from(STATIC_RESULT_TTL.as_millis()).unwrap_or(u64::MAX);
+    result.insert(FIELD_TTL.to_owned(), Value::from(ttl_value));
+    result.insert(
+        FIELD_CACHE_SCOPE.to_owned(),
+        Value::String(CACHE_SCOPE_PUBLIC.to_owned()),
+    );
+    result
+}
+
+fn wrap_modern_result(mut result: Map<String, Value>) -> Map<String, Value> {
+    result.insert(
+        FIELD_RESULT_TYPE.to_owned(),
+        Value::String(RESULT_TYPE_COMPLETE.to_owned()),
+    );
+    debug_assert!(!result.contains_key(FIELD_META));
+    result.insert(
+        FIELD_META.to_owned(),
+        json!({ META_SERVER_INFO: server_info() }),
+    );
+    result
+}
+
+fn handle_initialize(params: &Params) -> Result<Map<String, Value>, RpcError> {
+    let parsed: InitializeParams<'_> = params.parse_optional_object(METHOD_INITIALIZE)?;
+    let negotiated = negotiate_legacy_version(parsed.protocol_version);
+
+    Ok(Map::from_iter([
+        (
+            "protocolVersion".to_owned(),
+            Value::String(negotiated.to_owned()),
+        ),
+        (FIELD_CAPABILITIES.to_owned(), server_capabilities()),
+        ("serverInfo".to_owned(), server_info()),
+    ]))
+}
+
+fn negotiate_legacy_version(requested: Option<&str>) -> &'static str {
+    match requested {
+        Some(PROTOCOL_V2025_06_18) => PROTOCOL_V2025_06_18,
+        _ => PROTOCOL_V2025_11_25,
     }
 }
 
@@ -215,8 +411,18 @@ fn handle_ping(params: &Params) -> Result<Map<String, Value>, RpcError> {
     Ok(Map::new())
 }
 
-fn list_tools(params: &Params) -> Result<Map<String, Value>, RpcError> {
-    let _: EmptyParams = params.parse_optional_object(METHOD_LIST_TOOLS)?;
+#[derive(Default, Deserialize)]
+struct ListToolsParams<'a> {
+    // Intentionally treats `null` as absent per MCP pagination prose ("non-null value") and to
+    // match `FetchArgs`/`SlicePdfArgs`, rather than strict `schema.json` string-only typing.
+    #[serde(default)]
+    cursor: Option<&'a str>,
+}
+
+fn list_tools(parsed: &ListToolsParams<'_>) -> Result<Map<String, Value>, RpcError> {
+    if parsed.cursor.is_some() {
+        return Err(RpcError::invalid_params("Invalid cursor"));
+    }
     Ok(Map::from_iter([(
         FIELD_TOOLS.to_owned(),
         Value::Array(build_tool_definitions()),
@@ -252,6 +458,18 @@ where
         }
         ToolCallOutcome::Interrupted => Err(RequestStop::Interrupted),
     }
+}
+
+fn server_capabilities() -> Value {
+    json!({ FIELD_TOOLS: { "listChanged": false } })
+}
+
+fn server_info() -> Value {
+    json!({
+        "name": SERVER_NAME,
+        "version": SERVER_VERSION,
+        "description": SERVER_DESCRIPTION,
+    })
 }
 
 #[derive(Default, Deserialize)]
@@ -373,6 +591,7 @@ mod tests {
     }
 
     #[rstest]
+    #[case("2026-07-28", "2025-11-25")]
     #[case("2025-11-25", "2025-11-25")]
     #[case("2025-06-18", "2025-06-18")]
     #[case("2025-03-26", "2025-11-25")]
@@ -984,6 +1203,489 @@ mod tests {
                 include_pdf_index: true,
                 pdf_limit: PdfByteLimit::from_mib(180).unwrap(),
             }]
+        );
+    }
+
+    const MODERN_META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+
+    fn modern_discover_frame() -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":"discover-1","method":"server/discover","params":{{{MODERN_META},"_extra_ignored":true}}}}"#
+        )
+    }
+
+    fn with_optional_discover(after_discover: bool, body: &str) -> String {
+        if after_discover {
+            format!("{}\n{body}\n", modern_discover_frame())
+        } else {
+            format!("{body}\n")
+        }
+    }
+
+    fn cursor_session_input(modern: bool, cursor_json: &str) -> String {
+        if modern {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{{MODERN_META},"cursor":{cursor_json}}}}}"#
+            )
+        } else {
+            format!(
+                "{INIT_2025_11_25}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{{\"cursor\":{cursor_json}}}}}\n"
+            )
+        }
+    }
+
+    fn expected_server_info() -> Value {
+        json!({
+            "name": SERVER_NAME,
+            "version": SERVER_VERSION,
+            "description": SERVER_DESCRIPTION,
+        })
+    }
+
+    fn present_keys(object: &Map<String, Value>, candidates: &[&'static str]) -> Vec<&'static str> {
+        candidates
+            .iter()
+            .copied()
+            .filter(|key| object.contains_key(*key))
+            .collect()
+    }
+
+    #[test]
+    fn serves_modern_discover_and_tools_list_with_required_fields() {
+        let discover = r#"{"jsonrpc":"2.0","id":"discover-1","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"cli","version":"1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let list = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{{MODERN_META}}}}}"#
+        );
+        let responses = run_mcp_session(&format!("{discover}\n{list}\n"));
+        let expected_discover = json!({
+            "jsonrpc": "2.0",
+            "id": "discover-1",
+            "result": {
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": { "tools": { "listChanged": false } },
+                "ttlMs": 3_600_000,
+                "cacheScope": "public",
+                "_meta": { "io.modelcontextprotocol/serverInfo": expected_server_info() },
+            }
+        });
+        let list_result = responses[1]
+            .get("result")
+            .and_then(Value::as_object)
+            .unwrap();
+        let list_envelope = json!({
+            "resultType": list_result.get("resultType"),
+            "ttlMs": list_result.get("ttlMs"),
+            "cacheScope": list_result.get("cacheScope"),
+            "hasNextCursor": list_result.contains_key("nextCursor"),
+            "serverInfo": list_result.get("_meta").and_then(|meta| meta.get("io.modelcontextprotocol/serverInfo")),
+            "toolNames": list_result.get("tools").and_then(Value::as_array).map(|arr| {
+                arr.iter().filter_map(|tool| tool.get("name").and_then(Value::as_str)).collect::<Vec<_>>()
+            }),
+        });
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0], expected_discover);
+        assert_eq!(
+            list_envelope,
+            json!({
+                "resultType": "complete",
+                "ttlMs": 3_600_000,
+                "cacheScope": "public",
+                "hasNextCursor": false,
+                "serverInfo": expected_server_info(),
+                "toolNames": ["fetch", "slice_pdf"],
+            })
+        );
+    }
+
+    #[test]
+    fn serves_direct_modern_tools_call_without_discover_or_cache_hints() {
+        let mut tools = StubMcpTools {
+            fetch_results: VecDeque::from([
+                Ok(RunOutcome::Completed("STATUS: OK".to_owned())),
+                Err(AdfontesError::Extraction {
+                    format: "HTML",
+                    detail: "too deep".to_owned(),
+                }),
+            ]),
+            ..StubMcpTools::default()
+        };
+        let ok_call = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{{MODERN_META},"name":"fetch","arguments":{{"target":"2409.13740"}}}}}}"#
+        );
+        let error_call = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{{MODERN_META},"name":"fetch","arguments":{{"target":"2409.13740"}}}}}}"#
+        );
+        let responses = run_mcp_session_with(&format!("{ok_call}\n{error_call}\n"), &mut tools);
+        let error_result = responses[1]
+            .get("result")
+            .and_then(Value::as_object)
+            .unwrap();
+
+        assert_eq!(
+            responses[0],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "resultType": "complete",
+                    "content": [{ "type": "text", "text": "STATUS: OK" }],
+                    "isError": false,
+                    "_meta": { "io.modelcontextprotocol/serverInfo": expected_server_info() },
+                }
+            })
+        );
+        assert_eq!(error_result.get("resultType"), Some(&json!("complete")));
+        assert_eq!(error_result.get("isError"), Some(&json!(true)));
+        assert_eq!(
+            present_keys(error_result, &["ttlMs", "cacheScope"]),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn rejects_future_modern_version_before_capabilities_and_allows_legacy_fallback() {
+        let future_probe = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2099-01-01"}}}"#;
+        let legacy_fallback = run_mcp_session(&format!("{future_probe}\n{INIT_2025_11_25}\n"));
+
+        assert_eq!(
+            legacy_fallback[0],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {
+                    "code": -32022,
+                    "message": "Unsupported protocol version",
+                    "data": { "supported": ["2026-07-28"], "requested": "2099-01-01" },
+                }
+            })
+        );
+        assert_eq!(
+            legacy_fallback[1].pointer("/result/protocolVersion"),
+            Some(&json!("2025-11-25"))
+        );
+    }
+
+    #[test]
+    fn rejects_legacy_version_in_modern_meta_and_allows_modern_retry() {
+        let legacy_as_modern = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let modern_retry = run_mcp_session(&format!(
+            "{legacy_as_modern}\n{}\n",
+            modern_discover_frame()
+        ));
+
+        assert_eq!(modern_retry[0].pointer("/error/code"), Some(&json!(-32022)));
+        assert_eq!(
+            modern_retry[0].pointer("/error/data"),
+            Some(&json!({ "supported": ["2026-07-28"], "requested": "2025-11-25" }))
+        );
+        assert!(
+            modern_retry[0]
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| message.contains("initialize"))
+        );
+        assert_eq!(
+            modern_retry[1].pointer("/result/resultType"),
+            Some(&json!("complete"))
+        );
+    }
+
+    #[test]
+    fn rejects_legacy_version_after_modern_and_stays_modern() {
+        let discover = modern_discover_frame();
+        let legacy_as_modern = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let bare_followup = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
+        let input = [discover.as_str(), legacy_as_modern, bare_followup].join("\n");
+        let responses = run_mcp_session(&input);
+
+        assert_eq!(responses[1].pointer("/error/code"), Some(&json!(-32022)));
+        assert!(
+            responses[1]
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| message.contains("initialize"))
+        );
+        assert_eq!(responses[2].pointer("/error/code"), Some(&json!(-32602)));
+    }
+
+    #[rstest]
+    #[case(false, r#"{"jsonrpc":"2.0","id":2,"method":"server/discover"}"#)]
+    #[case(
+        false,
+        r#"{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}"#
+    )]
+    #[case(
+        false,
+        r#"{"jsonrpc":"2.0","id":2,"method":"server/discover","params":[1]}"#
+    )]
+    #[case(
+        false,
+        r#"{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{"_meta":[]}}"#
+    )]
+    #[case(false, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#)]
+    #[case(false, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":[]}}}"#)]
+    #[case(false, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{}}}}"#)]
+    #[case(false, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":null,"io.modelcontextprotocol/clientCapabilities":{}}}}"#)]
+    #[case(false, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":123,"io.modelcontextprotocol/clientCapabilities":{}}}}"#)]
+    #[case(false, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"c","version":"1"}}}}"#)]
+    #[case(false, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/logLevel":"info"}}}"#)]
+    #[case(true, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)]
+    #[case(true, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"progressToken":"p"}}}"#)]
+    #[case(true, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)]
+    #[case(true, r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#)]
+    fn rejects_modern_requests_missing_or_invalid_meta(
+        #[case] after_discover: bool,
+        #[case] frame: &str,
+    ) {
+        let input = with_optional_discover(after_discover, frame);
+        let responses = run_mcp_session(&input);
+        let reply = responses.last().unwrap();
+        assert_eq!(reply.pointer("/error/code"), Some(&json!(-32602)));
+        assert_eq!(reply.get("id"), Some(&json!(2)));
+    }
+
+    #[rstest]
+    #[case(false, "ping")]
+    #[case(false, "initialize")]
+    #[case(true, "ping")]
+    #[case(true, "initialize")]
+    #[case(true, "subscriptions/listen")]
+    #[case(true, "unknown/method")]
+    fn rejects_removed_and_unadvertised_methods_with_modern_meta(
+        #[case] after_discover: bool,
+        #[case] method: &str,
+    ) {
+        let probe =
+            format!(r#"{{"jsonrpc":"2.0","id":2,"method":"{method}","params":{{{MODERN_META}}}}}"#);
+        let bare_followup = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
+        let input = with_optional_discover(after_discover, &format!("{probe}\n{bare_followup}"));
+        let responses = run_mcp_session(&input);
+        let probe_reply = &responses[usize::from(after_discover)];
+        let followup_reply = responses.last().unwrap();
+
+        assert_eq!(probe_reply.pointer("/error/code"), Some(&json!(-32601)));
+        assert_eq!(followup_reply.pointer("/error/code"), Some(&json!(-32602)));
+    }
+
+    #[test]
+    fn omits_id_on_idless_errors_in_modern_mode() {
+        let oversized = "x".repeat(MAX_JSONRPC_LINE_BYTES + 16);
+        let input = formatdoc! {"
+            {discover}
+            {{not valid json
+            [{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}]
+            {{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"tools/list\"}}
+            {{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"tools/list\"}}
+            {{\"jsonrpc\":\"1.0\",\"id\":9,\"method\":\"tools/list\"}}
+            {oversized}
+        ", discover = modern_discover_frame()};
+        let responses = run_mcp_session(&input);
+        let summary: Vec<_> = responses[1..]
+            .iter()
+            .map(|reply| {
+                (
+                    reply.get("id").cloned(),
+                    reply.pointer("/error/code").and_then(Value::as_i64),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            summary,
+            vec![
+                (None, Some(-32700)),
+                (None, Some(-32600)),
+                (None, Some(-32600)),
+                (None, Some(-32600)),
+                (Some(json!(9)), Some(-32600)),
+                (None, Some(-32600)),
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_session_undecided_after_malformed_modern_meta() {
+        let malformed = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
+        let responses = run_mcp_session(&format!("{malformed}\n{INIT_2025_11_25}\n"));
+
+        assert_eq!(responses[0].pointer("/error/code"), Some(&json!(-32602)));
+        assert_eq!(
+            responses[1].pointer("/result/protocolVersion"),
+            Some(&json!("2025-11-25"))
+        );
+    }
+
+    #[test]
+    fn rejects_missing_name_and_unknown_tool_in_modern_mode() {
+        let missing_name = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{{MODERN_META}}}}}"#
+        );
+        let unknown_tool = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{{MODERN_META},"name":"missing_tool"}}}}"#
+        );
+        let responses = run_mcp_session(&format!("{missing_name}\n{unknown_tool}\n"));
+
+        assert_eq!(responses[0].pointer("/error/code"), Some(&json!(-32602)));
+        assert!(
+            responses[0]
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| message.contains("name"))
+        );
+        assert_eq!(responses[1].pointer("/error/code"), Some(&json!(-32602)));
+        assert!(
+            responses[1]
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| message.contains("Unknown tool"))
+        );
+    }
+
+    #[test]
+    fn exits_cleanly_without_frame_when_modern_tool_call_is_interrupted() {
+        let mut tools = StubMcpTools {
+            fetch_results: VecDeque::from([Ok(RunOutcome::Interrupted)]),
+            ..StubMcpTools::default()
+        };
+        let call = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{{MODERN_META},"name":"fetch","arguments":{{"target":"2409.13740"}}}}}}"#
+        );
+        let trailing = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{{MODERN_META}}}}}"#
+        );
+        let input = format!("{call}\n{trailing}\n");
+        let mut output = Vec::new();
+        let outcome = serve_io_until(
+            Cursor::new(input.as_bytes()),
+            &mut output,
+            &mut tools,
+            || false,
+        );
+
+        assert!(outcome.is_ok());
+        assert_eq!(output, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn preserves_legacy_semantics_for_extension_meta_and_post_init_modern_frames() {
+        let mut tools = StubMcpTools {
+            fetch_results: VecDeque::from([Ok(RunOutcome::Completed("STATUS: OK".to_owned()))]),
+            ..StubMcpTools::default()
+        };
+        let init_with_extension_meta = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","_meta":{"progressToken":"t","io.modelcontextprotocol/related-task":"task-1"}}}"#;
+        let discover = modern_discover_frame();
+        let list_with_modern_meta = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{{MODERN_META}}}}}"#
+        );
+        let call_with_modern_meta = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{{MODERN_META},"name":"fetch","arguments":{{"target":"2409.13740"}}}}}}"#
+        );
+        let input = [
+            init_with_extension_meta,
+            discover.as_str(),
+            list_with_modern_meta.as_str(),
+            call_with_modern_meta.as_str(),
+        ]
+        .join("\n");
+        let responses = run_mcp_session_with(&input, &mut tools);
+        let legacy_tools = responses[2]
+            .get("result")
+            .and_then(Value::as_object)
+            .unwrap();
+        let legacy_call = responses[3]
+            .get("result")
+            .and_then(Value::as_object)
+            .unwrap();
+
+        assert_eq!(
+            responses[0].pointer("/result/protocolVersion"),
+            Some(&json!("2025-11-25"))
+        );
+        assert_eq!(responses[1].pointer("/error/code"), Some(&json!(-32601)));
+        assert_eq!(
+            present_keys(
+                legacy_tools,
+                &["resultType", "ttlMs", "cacheScope", "_meta"]
+            ),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            present_keys(legacy_call, &["resultType", "ttlMs", "cacheScope", "_meta"]),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[rstest]
+    #[case(false, r#""""#, true)]
+    #[case(false, r#""opaque""#, true)]
+    #[case(false, "123", true)]
+    #[case(false, "true", true)]
+    #[case(false, "[]", true)]
+    #[case(false, "{}", true)]
+    #[case(false, "null", false)]
+    #[case(true, r#""""#, true)]
+    #[case(true, r#""opaque""#, true)]
+    #[case(true, "123", true)]
+    #[case(true, "true", true)]
+    #[case(true, "[]", true)]
+    #[case(true, "{}", true)]
+    #[case(true, "null", false)]
+    fn rejects_invalid_tools_list_cursors_in_both_eras(
+        #[case] modern: bool,
+        #[case] cursor_json: &str,
+        #[case] expect_error: bool,
+    ) {
+        let input = cursor_session_input(modern, cursor_json);
+        let responses = run_mcp_session(&input);
+        let reply = responses.last().unwrap();
+        let expected_code = expect_error.then_some(-32602);
+        assert_eq!(
+            reply.pointer("/error/code").and_then(Value::as_i64),
+            expected_code
+        );
+        assert_eq!(reply.pointer("/result/tools").is_some(), !expect_error);
+    }
+
+    #[test]
+    fn ignores_notifications_cancelled_silently_in_modern_mode() {
+        let discover = modern_discover_frame();
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"discover-1","reason":"timeout"}}"#;
+        let list = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{{MODERN_META}}}}}"#
+        );
+        let input = [discover.as_str(), cancel, list.as_str()].join("\n");
+        let responses = run_mcp_session(&input);
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0].get("id"), Some(&json!("discover-1")));
+        assert_eq!(responses[1].get("id"), Some(&json!(2)));
+        assert_eq!(
+            responses[1].pointer("/result/resultType"),
+            Some(&json!("complete"))
+        );
+    }
+
+    #[test]
+    fn serves_direct_modern_tools_list_and_keeps_extension_meta_pre_init_legacy() {
+        let direct_request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{{MODERN_META}}}}}"#
+        );
+        let modern_replies = run_mcp_session(&format!("{direct_request}\n"));
+        let extension_only = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/related-task":"t"}}}"#;
+        let pre_init_replies = run_mcp_session(&format!("{extension_only}\n"));
+
+        assert_eq!(
+            modern_replies[0].pointer("/result/resultType"),
+            Some(&json!("complete"))
+        );
+        assert_eq!(
+            modern_replies[0].pointer("/result/cacheScope"),
+            Some(&json!("public"))
+        );
+        assert_eq!(
+            pre_init_replies[0].pointer("/error/code"),
+            Some(&json!(-32600))
         );
     }
 }

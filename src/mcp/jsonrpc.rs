@@ -10,7 +10,7 @@
 use std::io::{self, BufRead, Write};
 
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::model::AdfontesError;
 
@@ -96,6 +96,7 @@ pub(super) struct Request {
 pub(super) struct RpcError {
     code: i64,
     message: String,
+    data: Option<Value>,
 }
 
 impl RpcError {
@@ -103,6 +104,7 @@ impl RpcError {
         Self {
             code: ERROR_INVALID_REQUEST,
             message: message.into(),
+            data: None,
         }
     }
 
@@ -110,6 +112,7 @@ impl RpcError {
         Self {
             code: ERROR_INVALID_PARAMS,
             message: message.into(),
+            data: None,
         }
     }
 
@@ -117,6 +120,15 @@ impl RpcError {
         Self {
             code: ERROR_METHOD_NOT_FOUND,
             message: format!("Method not found: {method}"),
+            data: None,
+        }
+    }
+
+    pub(super) fn with_data(code: i64, message: impl Into<String>, data: Value) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: Some(data),
         }
     }
 
@@ -124,14 +136,19 @@ impl RpcError {
         Self {
             code: ERROR_PARSE,
             message,
+            data: None,
         }
     }
 
     fn into_value(self) -> Value {
-        json!({
-            "code": self.code,
-            "message": self.message,
-        })
+        let mut error = Map::from_iter([
+            ("code".to_owned(), Value::from(self.code)),
+            ("message".to_owned(), Value::String(self.message)),
+        ]);
+        if let Some(detail) = self.data {
+            error.insert("data".to_owned(), detail);
+        }
+        Value::Object(error)
     }
 }
 
@@ -149,6 +166,7 @@ pub(super) enum Incoming {
 pub(super) enum ErrorId {
     Request(RequestId),
     Null,
+    Omitted,
 }
 
 #[derive(Debug)]
@@ -182,6 +200,7 @@ impl Response {
                     ErrorId::Null => {
                         envelope.insert(FIELD_ID.to_owned(), Value::Null);
                     }
+                    ErrorId::Omitted => {}
                 }
                 envelope.insert("error".to_owned(), error.into_value());
             }
