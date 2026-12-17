@@ -7,10 +7,14 @@
 //! `cssparser`-validated invisible prompt-injection vectors.
 
 mod parse;
+mod visible;
 
 use std::fmt::Write as _;
 
-use scraper::node::{Element, Node};
+// Raw `scraper` DOM node access is confined strictly to document-wide `<meta>` and `<title>`
+// lookup (needed because `<head>` is in `SKIPPED_HTML_TAGS`; see `extract_html_title`); all
+// content traversal goes through `visible`.
+use scraper::node::Node;
 use scraper::{ElementRef, Html};
 
 use self::parse::{
@@ -18,7 +22,9 @@ use self::parse::{
     MAX_HTML_DOM_NODES, MAX_HTML_FRAGMENT_ATTRIBUTES, MAX_HTML_FRAGMENT_NODES,
     parse_html_document_bounded, parse_html_fragment_bounded,
 };
-use super::css::is_hidden_inline_style;
+use self::visible::{
+    DescendantMatch, MathTexScript, VisibleElement, VisibleVisitor, WalkAction, walk_fragment,
+};
 use super::markdown::{
     BlockquoteToken, ExtractedText, ListKind, MAX_GFM_TABLE_COLUMNS, MarkdownWriter,
     sanitize_code_language,
@@ -33,27 +39,17 @@ const TAG_LI: &str = "li";
 const TAG_BLOCKQUOTE: &str = "blockquote";
 const TAG_TITLE: &str = "title";
 const TAG_MATH: &str = "math";
-const TAG_SCRIPT: &str = "script";
 const TAG_TR: &str = "tr";
 const TAG_TD: &str = "td";
 const TAG_TH: &str = "th";
 const ATTR_ALTTEXT: &str = "alttext";
-const ATTR_CLASS: &str = "class";
 const ATTR_BLOCK: &str = "block";
 const ATTR_DISPLAY: &str = "display";
-const ATTR_TYPE: &str = "type";
-const VALUE_TRUE: &str = "true";
-const ATTR_HIDDEN: &str = "hidden";
 const CLASS_KATEX_DISPLAY: &str = "katex-display";
 const MAX_SCORE_CHARS: usize = 50_000;
 const MIN_BODY_FALLBACK_CHARS: usize = 200;
 const ARTICLE_COVERAGE_DENOMINATOR: usize = 5;
 const ARTICLE_COVERAGE_NUMERATOR: usize = 2;
-
-const SKIPPED_HTML_TAGS: &[&str] = &[
-    "head", "style", "noscript", "svg", "canvas", "template", "iframe", "nav", "footer", "aside",
-    "form", "button", "select", "textarea", "input",
-];
 
 const BLOCK_NEWLINE_TAGS: &[&str] = &[
     "p",
@@ -114,36 +110,11 @@ pub fn clean_html_fragment(fragment: &str) -> String {
     ) else {
         return String::new();
     };
-    let mut output = String::new();
-    let mut stack: Vec<WalkStep<'_>> = Vec::new();
-    for child in parsed.tree.root().children().rev() {
-        if let Some(root_elem) = ElementRef::wrap(child) {
-            stack.push(WalkStep::EnterElement(root_elem));
-        } else if let Node::Text(chunk) = child.value() {
-            stack.push(WalkStep::Text(chunk.text.as_ref()));
-        }
-    }
-
-    while let Some(step) = stack.pop() {
-        match step {
-            WalkStep::Text(text) => output.push_str(text),
-            WalkStep::Exit(_) => output.push(' '),
-            WalkStep::EnterElement(elem_ref) => {
-                let element = elem_ref.value();
-                let tag = element.name();
-                if tag == TAG_SCRIPT || should_skip_element(tag, element) {
-                    continue;
-                }
-                if is_fragment_break_tag(tag) {
-                    output.push(' ');
-                    stack.push(WalkStep::Exit(CloseAction::None));
-                }
-                push_children_reversed(elem_ref, &mut stack);
-            }
-        }
-    }
-
-    sanitize_inline_text(&output)
+    let mut cleaner = FragmentCleaner {
+        output: String::new(),
+    };
+    walk_fragment(&parsed, &mut cleaner);
+    sanitize_inline_text(&cleaner.output)
 }
 
 fn extract_html_with_limits(
@@ -151,16 +122,47 @@ fn extract_html_with_limits(
     limits: HtmlParseLimits,
 ) -> Result<ExtractedText, AdfontesError> {
     let document = parse_html_document_bounded(html, limits).map_err(HtmlParseLimit::into_error)?;
-    let title = extract_html_title(&document);
-    let root_elem = select_content_root(&document);
+    let visible_root = VisibleElement::from_document(&document);
+    let title = extract_html_title(&document, visible_root);
+    let Some(root_element) = visible_root.map(select_content_root) else {
+        return Ok(ExtractedText {
+            title,
+            markdown: String::new(),
+        });
+    };
 
     let mut state = HtmlRenderState::new();
-    state.walk_element(root_elem, true);
+    root_element.walk_subtree(&mut state);
 
     Ok(ExtractedText {
         title,
         markdown: state.into_output(),
     })
+}
+
+struct FragmentCleaner {
+    output: String,
+}
+
+impl<'a> VisibleVisitor<'a> for FragmentCleaner {
+    type Exit = ();
+
+    fn enter(&mut self, element: VisibleElement<'a>) -> WalkAction<Self::Exit> {
+        if is_fragment_break_tag(element.tag()) {
+            self.output.push(' ');
+            WalkAction::DescendWith(())
+        } else {
+            WalkAction::Descend
+        }
+    }
+
+    fn exit(&mut self, (): Self::Exit) {
+        self.output.push(' ');
+    }
+
+    fn text(&mut self, text: &'a str) {
+        self.output.push_str(text);
+    }
 }
 
 struct HtmlRenderState {
@@ -194,149 +196,106 @@ impl HtmlRenderState {
         self.writer.finish_raw()
     }
 
-    fn walk_element<'a>(&mut self, root: ElementRef<'a>, include_self: bool) {
-        let mut stack: Vec<WalkStep<'a>> = Vec::new();
-        if include_self {
-            stack.push(WalkStep::EnterElement(root));
-        } else {
-            push_children_reversed(root, &mut stack);
+    fn enter_element(&mut self, element: VisibleElement<'_>) -> WalkAction<CloseAction> {
+        let tag = element.tag();
+
+        if element.has_class(CLASS_KATEX_DISPLAY) || element.has_class("katex") {
+            return self.enter_katex_element(element);
         }
 
-        while let Some(step) = stack.pop() {
-            match step {
-                WalkStep::Text(text) => self.push_text(text),
-                WalkStep::Exit(action) => self.apply_close(action),
-                WalkStep::EnterElement(elem_ref) => {
-                    if let Some(close_action) = self.enter_element(elem_ref) {
-                        stack.push(WalkStep::Exit(close_action));
-                        push_children_reversed(elem_ref, &mut stack);
-                    }
-                }
-            }
-        }
-    }
-
-    fn enter_element(&mut self, elem_ref: ElementRef<'_>) -> Option<CloseAction> {
-        let element = elem_ref.value();
-        let tag = element.name();
-
-        // MathJax v2 stores raw TeX inside `<script type="math/tex...">`.
-        if tag == TAG_SCRIPT {
-            if is_math_tex_script(element)
-                && let Some(script_type) = element.attr(ATTR_TYPE)
-            {
-                let tex = sanitize_inline_text(&collect_element_raw_text(elem_ref));
-                let is_display = script_type.to_ascii_lowercase().contains("mode=display");
-                self.writer.push_math(&tex, is_display);
-            }
-            return None;
-        }
-
-        if should_skip_element(tag, element) {
-            return None;
-        }
-
-        if has_class(element, CLASS_KATEX_DISPLAY) || has_class(element, "katex") {
-            return self.enter_katex_element(elem_ref, element);
-        }
-
-        if self.try_handle_special_element(tag, elem_ref, element) {
-            return None;
+        if self.try_handle_special_element(tag, element) {
+            return WalkAction::Skip;
         }
 
         if let Some(level) = parse_html_heading_level(tag) {
             self.writer.begin_heading(level);
-            return Some(CloseAction::BlankLine);
+            return WalkAction::DescendWith(CloseAction::BlankLine);
         }
 
         match tag {
             TAG_BR => {
                 self.writer.push_raw("\n");
-                None
+                WalkAction::Skip
             }
             TAG_HORIZONTAL_RULE => {
                 self.writer.ensure_blank_line();
                 self.writer.push_raw("---\n\n");
-                None
+                WalkAction::Skip
             }
             TAG_PRE => {
-                let lang = detect_code_block_language(elem_ref).unwrap_or_default();
-                let body = collect_visible_raw_text(elem_ref);
+                let lang = detect_code_block_language(element).unwrap_or_default();
+                let body = element.collect_raw_text();
                 self.writer.push_fenced_code(&lang, &body);
-                None
+                WalkAction::Skip
             }
             "code" => {
-                let inline = collect_visible_inline_text(elem_ref);
+                let inline = collect_visible_inline_text(element);
                 self.writer.push_inline_code(&inline);
-                None
+                WalkAction::Skip
             }
             "strong" | "b" => {
                 self.writer.push_raw("**");
-                Some(CloseAction::Bold)
+                WalkAction::DescendWith(CloseAction::Bold)
             }
             "em" | "i" => {
                 self.writer.push_raw("*");
-                Some(CloseAction::Italic)
+                WalkAction::DescendWith(CloseAction::Italic)
             }
             "a" => {
-                let href = element.attr("href").and_then(sanitize_safe_markdown_href);
-                if href.is_some() {
+                if let Some(href) = element.attr("href").and_then(sanitize_safe_markdown_href) {
                     self.writer.push_raw("[");
+                    WalkAction::DescendWith(CloseAction::Link(href))
+                } else {
+                    WalkAction::Descend
                 }
-                Some(CloseAction::Link(href))
             }
             "ul" => {
                 self.writer.begin_list(ListKind::Unordered);
-                Some(CloseAction::List)
+                WalkAction::DescendWith(CloseAction::List)
             }
             "ol" => {
                 let start = parse_ordered_list_start(element.attr("start"));
                 self.writer.begin_list(ListKind::Ordered { start });
-                Some(CloseAction::List)
+                WalkAction::DescendWith(CloseAction::List)
             }
             TAG_LI => {
                 self.writer.begin_list_item();
-                Some(CloseAction::Newline)
+                WalkAction::DescendWith(CloseAction::Newline)
             }
             TAG_BLOCKQUOTE => self
                 .writer
                 .begin_blockquote()
-                .map_or(Some(CloseAction::BlankLine), |token| {
-                    Some(CloseAction::Blockquote(token))
+                .map_or(WalkAction::DescendWith(CloseAction::BlankLine), |token| {
+                    WalkAction::DescendWith(CloseAction::Blockquote(token))
                 }),
             other if BLOCK_NEWLINE_TAGS.contains(&other) => {
                 self.writer.ensure_blank_line();
-                Some(CloseAction::BlankLine)
+                WalkAction::DescendWith(CloseAction::BlankLine)
             }
-            _ => Some(CloseAction::None),
+            _ => WalkAction::Descend,
         }
     }
 
-    fn enter_katex_element(
-        &mut self,
-        elem_ref: ElementRef<'_>,
-        element: &Element,
-    ) -> Option<CloseAction> {
+    fn enter_katex_element(&mut self, element: VisibleElement<'_>) -> WalkAction<CloseAction> {
         if self.in_unannotated_katex_depth == 0 {
-            let is_display = has_class(element, CLASS_KATEX_DISPLAY);
-            if let Some(tex) = find_tex_annotation(elem_ref) {
+            let is_display = element.has_class(CLASS_KATEX_DISPLAY);
+            if let Some(tex) = find_tex_annotation(element) {
                 self.writer.push_math(&tex, is_display);
-                return None;
+                return WalkAction::Skip;
             }
             self.in_unannotated_katex_depth = 1;
-            return Some(CloseAction::UnannotatedKatex);
+            return WalkAction::DescendWith(CloseAction::UnannotatedKatex);
         }
-        Some(CloseAction::None)
+        WalkAction::Descend
     }
 
     fn apply_close(&mut self, action: CloseAction) {
         match action {
-            CloseAction::None | CloseAction::Link(None) => {}
             CloseAction::BlankLine => self.writer.ensure_blank_line(),
             CloseAction::Newline => self.writer.ensure_newline(),
             CloseAction::Bold => self.writer.push_raw("**"),
             CloseAction::Italic => self.writer.push_raw("*"),
-            CloseAction::Link(Some(href)) => {
+            CloseAction::Link(href) => {
                 self.writer.push_raw("](");
                 self.writer.push_raw(&href);
                 self.writer.push_raw(")");
@@ -349,19 +308,14 @@ impl HtmlRenderState {
         }
     }
 
-    fn try_handle_special_element(
-        &mut self,
-        tag: &str,
-        elem_ref: ElementRef<'_>,
-        element: &Element,
-    ) -> bool {
+    fn try_handle_special_element(&mut self, tag: &str, element: VisibleElement<'_>) -> bool {
         if tag == "mjx-container" {
             let is_display = element
                 .attr(ATTR_DISPLAY)
-                .is_some_and(|val| val.eq_ignore_ascii_case(VALUE_TRUE));
-            let formula = find_tex_annotation(elem_ref)
-                .or_else(|| find_math_alttext(elem_ref))
-                .or_else(|| find_assistive_mathml_text(elem_ref));
+                .is_some_and(|val| val.eq_ignore_ascii_case("true"));
+            let formula = find_tex_annotation(element)
+                .or_else(|| find_math_alttext(element))
+                .or_else(|| find_assistive_mathml_text(element));
             if let Some(tex) = formula {
                 self.writer.push_math(&tex, is_display);
             }
@@ -372,8 +326,8 @@ impl HtmlRenderState {
             let is_display = element
                 .attr(ATTR_DISPLAY)
                 .is_some_and(|val| val.eq_ignore_ascii_case(ATTR_BLOCK));
-            let formula = extract_math_element_formula(elem_ref).or_else(|| {
-                let fallback = sanitize_inline_text(&collect_visible_raw_text(elem_ref));
+            let formula = extract_math_element_formula(element).or_else(|| {
+                let fallback = sanitize_inline_text(&element.collect_raw_text());
                 (!fallback.is_empty()).then_some(fallback)
             });
             if let Some(tex) = formula {
@@ -384,13 +338,13 @@ impl HtmlRenderState {
 
         if tag == "d-math" {
             let is_display = element.attr(ATTR_BLOCK).is_some();
-            let tex = sanitize_inline_text(&collect_visible_raw_text(elem_ref));
+            let tex = sanitize_inline_text(&element.collect_raw_text());
             self.writer.push_math(&tex, is_display);
             return true;
         }
 
         if tag == "d-code" {
-            let code = collect_visible_raw_text(elem_ref);
+            let code = element.collect_raw_text();
             if element.attr(ATTR_BLOCK).is_some() {
                 let lang = element.attr("language").unwrap_or_default();
                 self.writer.push_fenced_code(lang, &code);
@@ -407,14 +361,14 @@ impl HtmlRenderState {
                 // heap stack so arbitrarily deep `<table><tr><td>` markup never recurses.
                 return false;
             }
-            if has_class(element, "ltx_eqn_table")
-                || has_class(element, "ltx_equation")
-                || has_class(element, "ltx_equationgroup")
+            if element.has_class("ltx_eqn_table")
+                || element.has_class("ltx_equation")
+                || element.has_class("ltx_equationgroup")
             {
-                self.render_latexml_equation_table(elem_ref);
+                self.render_latexml_equation_table(element);
                 return true;
             }
-            let rows = collect_html_table_rows(elem_ref);
+            let rows = collect_html_table_rows(element);
             self.writer.push_table(&rows);
             return true;
         }
@@ -422,19 +376,15 @@ impl HtmlRenderState {
         false
     }
 
-    fn render_latexml_equation_table(&mut self, table: ElementRef<'_>) {
+    fn render_latexml_equation_table(&mut self, table: VisibleElement<'_>) {
         let mut emitted = false;
         let rows = collect_direct_tr_elements(table);
         for tr in rows {
             let mut row_formulas = Vec::new();
             let mut eqno: Option<String> = None;
 
-            for cell in tr.children().filter_map(ElementRef::wrap) {
-                let cell_tag = cell.value().name();
-                if should_skip_element(cell_tag, cell.value()) {
-                    continue;
-                }
-                if has_class(cell.value(), "ltx_eqn_eqno") {
+            for cell in tr.child_elements() {
+                if cell.has_class("ltx_eqn_eqno") {
                     let label = collect_visible_inline_text(cell);
                     if !label.is_empty() {
                         eqno = Some(label);
@@ -481,8 +431,30 @@ impl HtmlRenderState {
     }
 }
 
-fn select_content_root(document: &Html) -> ElementRef<'_> {
-    let root = document.root_element();
+impl<'a> VisibleVisitor<'a> for HtmlRenderState {
+    type Exit = CloseAction;
+
+    fn enter(&mut self, element: VisibleElement<'a>) -> WalkAction<Self::Exit> {
+        self.enter_element(element)
+    }
+
+    fn exit(&mut self, exit: Self::Exit) {
+        self.apply_close(exit);
+    }
+
+    fn text(&mut self, text: &'a str) {
+        self.push_text(text);
+    }
+
+    fn math_script(&mut self, script: MathTexScript<'a>) {
+        let mut raw = String::new();
+        script.for_each_text(|chunk| raw.push_str(chunk));
+        let tex = sanitize_inline_text(&raw);
+        self.writer.push_math(&tex, script.is_display());
+    }
+}
+
+fn select_content_root(root: VisibleElement<'_>) -> VisibleElement<'_> {
     let candidates = score_visible_root_candidates(root);
 
     if let Some(ltx_article) = candidates.best_ltx {
@@ -520,6 +492,85 @@ fn select_content_root(document: &Html) -> ElementRef<'_> {
     root
 }
 
+/// Scores all visible `ltx_document`, `<article>`, `<main>`, and `<body>` candidates in a single
+/// $O(N)$ iterative DFS pass, pruning hidden subtrees on entry without ancestor walks.
+fn score_visible_root_candidates(root: VisibleElement<'_>) -> RootCandidates<'_> {
+    let mut scorer = RootScorer {
+        candidates: RootCandidates {
+            best_ltx: None,
+            best_article: None,
+            best_main: None,
+            visible_body: None,
+        },
+        count_stack: vec![0],
+        next_pre_order: 0,
+    };
+    root.walk_subtree(&mut scorer);
+    scorer.candidates
+}
+
+struct RootScorer<'a> {
+    candidates: RootCandidates<'a>,
+    count_stack: Vec<usize>,
+    next_pre_order: usize,
+}
+
+impl RootScorer<'_> {
+    fn add_text_count(&mut self, chunk: &str) {
+        if let Some(current_count) = self.count_stack.last_mut()
+            && *current_count < MAX_SCORE_CHARS
+        {
+            let added = chunk
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .count();
+            *current_count = current_count.saturating_add(added).min(MAX_SCORE_CHARS);
+        }
+    }
+}
+
+impl<'a> VisibleVisitor<'a> for RootScorer<'a> {
+    type Exit = (VisibleElement<'a>, usize);
+
+    fn enter(&mut self, element: VisibleElement<'a>) -> WalkAction<Self::Exit> {
+        let pre_order = self.next_pre_order;
+        self.next_pre_order += 1;
+        self.count_stack.push(0);
+        WalkAction::DescendWith((element, pre_order))
+    }
+
+    fn exit(&mut self, (element, pre_order): Self::Exit) {
+        let char_count = self.count_stack.pop().unwrap_or(0);
+        if let Some(parent_count) = self.count_stack.last_mut() {
+            *parent_count = parent_count.saturating_add(char_count).min(MAX_SCORE_CHARS);
+        }
+        let candidate = VisibleCandidate {
+            element,
+            char_count,
+            pre_order,
+        };
+        let name = element.tag();
+        if name == "article" {
+            if element.has_class("ltx_document") {
+                update_best_candidate(&mut self.candidates.best_ltx, candidate);
+            }
+            update_best_candidate(&mut self.candidates.best_article, candidate);
+        } else if name == "main" {
+            update_best_candidate(&mut self.candidates.best_main, candidate);
+        } else if name == TAG_BODY {
+            update_best_candidate(&mut self.candidates.visible_body, candidate);
+        }
+    }
+
+    fn text(&mut self, text: &'a str) {
+        self.add_text_count(text);
+    }
+
+    fn math_script(&mut self, script: MathTexScript<'a>) {
+        script.for_each_text(|chunk| self.add_text_count(chunk));
+    }
+}
+
 struct RootCandidates<'a> {
     best_ltx: Option<VisibleCandidate<'a>>,
     best_article: Option<VisibleCandidate<'a>>,
@@ -529,98 +580,9 @@ struct RootCandidates<'a> {
 
 #[derive(Clone, Copy)]
 struct VisibleCandidate<'a> {
-    element: ElementRef<'a>,
+    element: VisibleElement<'a>,
     char_count: usize,
     pre_order: usize,
-}
-
-/// Scores all visible `ltx_document`, `<article>`, `<main>`, and `<body>` candidates in a single
-/// $O(N)$ iterative DFS pass, pruning hidden subtrees on entry without ancestor walks.
-fn score_visible_root_candidates(root: ElementRef<'_>) -> RootCandidates<'_> {
-    let mut candidates = RootCandidates {
-        best_ltx: None,
-        best_article: None,
-        best_main: None,
-        visible_body: None,
-    };
-    let mut stack = vec![ScoreStep::Enter(root)];
-    let mut count_stack: Vec<usize> = vec![0];
-    let mut next_pre_order: usize = 0;
-
-    while let Some(step) = stack.pop() {
-        match step {
-            ScoreStep::Text(chunk) => {
-                if let Some(current_count) = count_stack.last_mut()
-                    && *current_count < MAX_SCORE_CHARS
-                {
-                    let added = chunk
-                        .chars()
-                        .filter(|character| !character.is_whitespace())
-                        .count();
-                    *current_count = current_count.saturating_add(added).min(MAX_SCORE_CHARS);
-                }
-            }
-            ScoreStep::Enter(elem) => {
-                let tag = elem.value().name();
-                if (tag == TAG_SCRIPT && !is_math_tex_script(elem.value()))
-                    || should_skip_element(tag, elem.value())
-                {
-                    continue;
-                }
-                let pre_order = next_pre_order;
-                next_pre_order += 1;
-                count_stack.push(0);
-                stack.push(ScoreStep::Exit {
-                    element: elem,
-                    pre_order,
-                });
-                for child in elem.children().rev() {
-                    match child.value() {
-                        Node::Text(text) => stack.push(ScoreStep::Text(text.text.as_ref())),
-                        Node::Element(_) => {
-                            if let Some(child_elem) = ElementRef::wrap(child) {
-                                stack.push(ScoreStep::Enter(child_elem));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            ScoreStep::Exit { element, pre_order } => {
-                let char_count = count_stack.pop().unwrap_or(0);
-                if let Some(parent_count) = count_stack.last_mut() {
-                    *parent_count = parent_count.saturating_add(char_count).min(MAX_SCORE_CHARS);
-                }
-                let candidate = VisibleCandidate {
-                    element,
-                    char_count,
-                    pre_order,
-                };
-                let name = element.value().name();
-                if name == "article" {
-                    if has_class(element.value(), "ltx_document") {
-                        update_best_candidate(&mut candidates.best_ltx, candidate);
-                    }
-                    update_best_candidate(&mut candidates.best_article, candidate);
-                } else if name == "main" {
-                    update_best_candidate(&mut candidates.best_main, candidate);
-                } else if name == TAG_BODY {
-                    update_best_candidate(&mut candidates.visible_body, candidate);
-                }
-            }
-        }
-    }
-
-    candidates
-}
-
-enum ScoreStep<'a> {
-    Enter(ElementRef<'a>),
-    Text(&'a str),
-    Exit {
-        element: ElementRef<'a>,
-        pre_order: usize,
-    },
 }
 
 fn update_best_candidate<'a>(
@@ -637,7 +599,12 @@ fn update_best_candidate<'a>(
     }
 }
 
-fn extract_html_title(document: &Html) -> Option<String> {
+/// Extracts the document title from `<meta>` `property`/`name` `"citation_title"` or
+/// `"og:title"`, falling back to the first visible `<h1>` and then `<title>`.
+///
+/// The `<meta>` and `<title>` passes intentionally scan the raw DOM because `<head>` is skipped by
+/// [`VisibleElement`]; they do not skip `<template>` or hidden ancestors outside `<head>`.
+fn extract_html_title(document: &Html, visible_root: Option<VisibleElement<'_>>) -> Option<String> {
     let root = document.root_element();
     for descendant in root.descendants() {
         let Some(elem) = ElementRef::wrap(descendant) else {
@@ -661,7 +628,7 @@ fn extract_html_title(document: &Html) -> Option<String> {
         }
     }
 
-    if let Some(h1_title) = find_first_visible_h1(root) {
+    if let Some(h1_title) = visible_root.and_then(find_first_visible_h1) {
         return Some(h1_title);
     }
 
@@ -687,12 +654,12 @@ fn find_first_html_title_tag(root: ElementRef<'_>) -> Option<String> {
     None
 }
 
-fn find_first_visible_h1(root: ElementRef<'_>) -> Option<String> {
-    find_in_visible_descendants(root, |elem| {
-        if elem.value().name() != "h1" {
+fn find_first_visible_h1(root: VisibleElement<'_>) -> Option<String> {
+    root.find_descendant(|element| {
+        if element.tag() != "h1" {
             return DescendantMatch::Descend;
         }
-        let cleaned = collect_visible_inline_text(elem);
+        let cleaned = collect_visible_inline_text(element);
         if cleaned.is_empty() {
             DescendantMatch::SkipSubtree
         } else {
@@ -701,10 +668,10 @@ fn find_first_visible_h1(root: ElementRef<'_>) -> Option<String> {
     })
 }
 
-fn find_math_alttext(elem: ElementRef<'_>) -> Option<String> {
-    find_in_visible_descendants(elem, |child| {
-        if child.value().name() == TAG_MATH
-            && let Some(alt) = child.value().attr(ATTR_ALTTEXT)
+fn find_math_alttext(element: VisibleElement<'_>) -> Option<String> {
+    element.find_descendant(|child| {
+        if child.tag() == TAG_MATH
+            && let Some(alt) = child.attr(ATTR_ALTTEXT)
         {
             let cleaned = sanitize_inline_text(alt);
             if !cleaned.is_empty() {
@@ -715,13 +682,13 @@ fn find_math_alttext(elem: ElementRef<'_>) -> Option<String> {
     })
 }
 
-fn find_assistive_mathml_text(elem: ElementRef<'_>) -> Option<String> {
-    find_in_visible_descendants(elem, |child| {
-        let name = child.value().name();
+fn find_assistive_mathml_text(element: VisibleElement<'_>) -> Option<String> {
+    element.find_descendant(|child| {
+        let name = child.tag();
         if name != "mjx-assistive-mml" && name != TAG_MATH {
             return DescendantMatch::Descend;
         }
-        let cleaned = sanitize_inline_text(&collect_visible_raw_text(child));
+        let cleaned = sanitize_inline_text(&child.collect_raw_text());
         if cleaned.is_empty() {
             DescendantMatch::SkipSubtree
         } else {
@@ -730,40 +697,39 @@ fn find_assistive_mathml_text(elem: ElementRef<'_>) -> Option<String> {
     })
 }
 
-fn collect_visible_math_formulas(root: ElementRef<'_>, formulas: &mut Vec<String>) {
-    let _: Option<()> = find_in_visible_descendants(root, |elem| {
-        if elem.value().name() != TAG_MATH {
+fn collect_visible_math_formulas(root: VisibleElement<'_>, formulas: &mut Vec<String>) {
+    let _: Option<()> = root.find_descendant(|element| {
+        if element.tag() != TAG_MATH {
             return DescendantMatch::Descend;
         }
-        if let Some(tex) = extract_math_element_formula(elem) {
+        if let Some(tex) = extract_math_element_formula(element) {
             formulas.push(tex);
         }
         DescendantMatch::SkipSubtree
     });
 }
 
-fn extract_math_element_formula(elem: ElementRef<'_>) -> Option<String> {
-    elem.value()
+fn extract_math_element_formula(element: VisibleElement<'_>) -> Option<String> {
+    element
         .attr(ATTR_ALTTEXT)
         .map(sanitize_inline_text)
         .filter(|val| !val.is_empty())
-        .or_else(|| find_tex_annotation(elem))
+        .or_else(|| find_tex_annotation(element))
 }
 
-fn find_tex_annotation(elem: ElementRef<'_>) -> Option<String> {
-    find_in_visible_descendants(elem, |child| {
-        if child.value().name() != "annotation" {
+fn find_tex_annotation(element: VisibleElement<'_>) -> Option<String> {
+    element.find_descendant(|child| {
+        if child.tag() != "annotation" {
             return DescendantMatch::Descend;
         }
         let encoding = child
-            .value()
             .attr("encoding")
             .unwrap_or_default()
             .to_ascii_lowercase();
         if !encoding.contains("tex") {
             return DescendantMatch::Descend;
         }
-        let tex = sanitize_inline_text(&collect_visible_raw_text(child));
+        let tex = sanitize_inline_text(&child.collect_raw_text());
         if tex.is_empty() {
             DescendantMatch::SkipSubtree
         } else {
@@ -772,65 +738,36 @@ fn find_tex_annotation(elem: ElementRef<'_>) -> Option<String> {
     })
 }
 
-enum DescendantMatch<T> {
-    Found(T),
-    SkipSubtree,
-    Descend,
+fn detect_code_block_language(pre: VisibleElement<'_>) -> Option<String> {
+    extract_language_class(pre).or_else(|| {
+        pre.find_descendant(|element| {
+            extract_language_class(element).map_or(DescendantMatch::Descend, DescendantMatch::Found)
+        })
+    })
 }
 
-fn find_in_visible_descendants<'a, T>(
-    root: ElementRef<'a>,
-    mut predicate: impl FnMut(ElementRef<'a>) -> DescendantMatch<T>,
-) -> Option<T> {
-    let mut stack: Vec<ElementRef<'a>> =
-        root.children().rev().filter_map(ElementRef::wrap).collect();
-    while let Some(elem) = stack.pop() {
-        let tag = elem.value().name();
-        if tag == TAG_SCRIPT || should_skip_element(tag, elem.value()) {
-            continue;
-        }
-        match predicate(elem) {
-            DescendantMatch::Found(found) => return Some(found),
-            DescendantMatch::SkipSubtree => continue,
-            DescendantMatch::Descend => {}
-        }
-        stack.extend(elem.children().rev().filter_map(ElementRef::wrap));
-    }
-    None
-}
-
-fn detect_code_block_language(pre: ElementRef<'_>) -> Option<String> {
-    for descendant in pre.descendants() {
-        let Some(elem) = ElementRef::wrap(descendant) else {
-            continue;
-        };
-        if let Some(classes) = elem.value().attr(ATTR_CLASS) {
-            for cls in classes.split_whitespace() {
-                if let Some(lang) = cls
-                    .strip_prefix("language-")
-                    .or_else(|| cls.strip_prefix("lang-"))
-                {
-                    let clean = sanitize_code_language(lang);
-                    if !clean.is_empty() {
-                        return Some(clean);
-                    }
-                }
+fn extract_language_class(element: VisibleElement<'_>) -> Option<String> {
+    let classes = element.attr("class")?;
+    for token in classes.split_whitespace() {
+        if let Some(lang) = token
+            .strip_prefix("language-")
+            .or_else(|| token.strip_prefix("lang-"))
+        {
+            let clean = sanitize_code_language(lang);
+            if !clean.is_empty() {
+                return Some(clean);
             }
         }
     }
     None
 }
 
-fn collect_html_table_rows(table: ElementRef<'_>) -> Vec<Vec<String>> {
+fn collect_html_table_rows(table: VisibleElement<'_>) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     for tr in collect_direct_tr_elements(table) {
         let cells: Vec<String> = tr
-            .children()
-            .filter_map(ElementRef::wrap)
-            .filter(|cell| {
-                let name = cell.value().name();
-                (name == TAG_TH || name == TAG_TD) && !should_skip_element(name, cell.value())
-            })
+            .child_elements()
+            .filter(|cell| matches!(cell.tag(), TAG_TH | TAG_TD))
             .take(MAX_GFM_TABLE_COLUMNS)
             .map(render_table_cell_text)
             .collect();
@@ -841,30 +778,22 @@ fn collect_html_table_rows(table: ElementRef<'_>) -> Vec<Vec<String>> {
     rows
 }
 
-fn collect_direct_tr_elements(table: ElementRef<'_>) -> Vec<ElementRef<'_>> {
+fn collect_direct_tr_elements(table: VisibleElement<'_>) -> Vec<VisibleElement<'_>> {
     let mut result = Vec::new();
-    let mut stack: Vec<ElementRef<'_>> = vec![table];
-    while let Some(current) = stack.pop() {
-        let current_tag = current.value().name();
-        if current != table && should_skip_element(current_tag, current.value()) {
-            continue;
+    let _: Option<()> = table.find_descendant(|element| match element.tag() {
+        TAG_TR => {
+            result.push(element);
+            DescendantMatch::SkipSubtree
         }
-        if current_tag == TAG_TR {
-            result.push(current);
-            continue;
-        }
-        for child in current.children().rev().filter_map(ElementRef::wrap) {
-            if matches!(child.value().name(), TAG_TR | "thead" | "tbody" | "tfoot") {
-                stack.push(child);
-            }
-        }
-    }
+        "thead" | "tbody" | "tfoot" => DescendantMatch::Descend,
+        _ => DescendantMatch::SkipSubtree,
+    });
     result
 }
 
-fn render_table_cell_text(cell: ElementRef<'_>) -> String {
+fn render_table_cell_text(cell: VisibleElement<'_>) -> String {
     let mut state = HtmlRenderState::new_table_cell();
-    state.walk_element(cell, false);
+    cell.walk_children(&mut state);
     sanitize_inline_text(&state.into_raw_output())
 }
 
@@ -878,63 +807,8 @@ fn collect_element_raw_text(elem: ElementRef<'_>) -> String {
     text
 }
 
-fn collect_visible_inline_text(elem: ElementRef<'_>) -> String {
-    sanitize_inline_text(&collect_visible_raw_text(elem))
-}
-
-fn collect_visible_raw_text(elem: ElementRef<'_>) -> String {
-    let mut out = String::new();
-    let mut stack: Vec<WalkStep<'_>> = Vec::new();
-    push_children_reversed(elem, &mut stack);
-    while let Some(step) = stack.pop() {
-        match step {
-            WalkStep::Text(chunk) => out.push_str(chunk),
-            WalkStep::EnterElement(child_elem) => {
-                let tag = child_elem.value().name();
-                if tag != TAG_SCRIPT && !should_skip_element(tag, child_elem.value()) {
-                    push_children_reversed(child_elem, &mut stack);
-                }
-            }
-            WalkStep::Exit(_) => {}
-        }
-    }
-    out
-}
-
-fn should_skip_element(tag_lower: &str, element: &Element) -> bool {
-    if SKIPPED_HTML_TAGS.contains(&tag_lower) {
-        return true;
-    }
-    if is_explicitly_hidden(element) || has_aria_hidden_true(element) {
-        return true;
-    }
-    has_class(element, "katex-html")
-        || has_class(element, "ltx_page_navbar")
-        || has_class(element, "ltx_page_footer")
-}
-
-fn is_math_tex_script(element: &Element) -> bool {
-    !is_explicitly_hidden(element)
-        && !has_aria_hidden_true(element)
-        && element
-            .attr(ATTR_TYPE)
-            .is_some_and(|script_type| script_type.to_ascii_lowercase().contains("math/tex"))
-}
-
-fn is_explicitly_hidden(element: &Element) -> bool {
-    element.attr(ATTR_HIDDEN).is_some() || element.attr("style").is_some_and(is_hidden_inline_style)
-}
-
-fn has_aria_hidden_true(element: &Element) -> bool {
-    element
-        .attr("aria-hidden")
-        .is_some_and(|val| val.trim().eq_ignore_ascii_case(VALUE_TRUE))
-}
-
-fn has_class(element: &Element, target: &str) -> bool {
-    element
-        .attr(ATTR_CLASS)
-        .is_some_and(|classes| classes.split_whitespace().any(|cls| cls == target))
+fn collect_visible_inline_text(element: VisibleElement<'_>) -> String {
+    sanitize_inline_text(&element.collect_raw_text())
 }
 
 fn is_fragment_break_tag(tag_lower: &str) -> bool {
@@ -999,36 +873,15 @@ fn parse_html_heading_level(tag: &str) -> Option<usize> {
     Some(usize::from(*level - b'0'))
 }
 
-enum WalkStep<'a> {
-    EnterElement(ElementRef<'a>),
-    Exit(CloseAction),
-    Text(&'a str),
-}
-
 enum CloseAction {
-    None,
     BlankLine,
     Newline,
     Bold,
     Italic,
-    Link(Option<String>),
+    Link(String),
     List,
     Blockquote(BlockquoteToken),
     UnannotatedKatex,
-}
-
-fn push_children_reversed<'a>(elem: ElementRef<'a>, stack: &mut Vec<WalkStep<'a>>) {
-    for child in elem.children().rev() {
-        match child.value() {
-            Node::Text(chunk) => stack.push(WalkStep::Text(chunk.text.as_ref())),
-            Node::Element(_) => {
-                if let Some(child_elem) = ElementRef::wrap(child) {
-                    stack.push(WalkStep::EnterElement(child_elem));
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 fn collapse_inline_whitespace(input: &str) -> String {
@@ -1801,5 +1654,31 @@ mod tests {
         assert!(table_md.contains("| 1. x |"));
         assert!(table_md.contains("| # 1 |"));
         assert_eq!(headings, vec!["Real Heading"]);
+    }
+
+    #[test]
+    fn enforces_visibility_on_hidden_root_h1_skipped_math_script_and_code_language() {
+        let hidden_root =
+            "<html style=\"display:none\"><body><h1>SECRET</h1><p>Body</p></body></html>";
+        let hidden_root_with_title =
+            "<html style=\"display:none\"><title>Meta</title><body><h1>SECRET</h1></body></html>";
+        let skipped_script = "<article><script type=\"math/tex\" class=\"katex-html\">x+y</script><p>Ok</p></article>";
+        let hidden_lang = "<article><pre><code style=\"display:none\" class=\"language-python\"></code><code class=\"language-rust\">let x = 1;</code></pre></article>";
+
+        let hidden_extracted = extract_html_to_markdown(hidden_root).unwrap();
+        let hidden_title_extracted = extract_html_to_markdown(hidden_root_with_title).unwrap();
+        let script_extracted = extract_html_to_markdown(skipped_script).unwrap();
+        let lang_extracted = extract_html_to_markdown(hidden_lang).unwrap();
+
+        assert_eq!(
+            hidden_extracted,
+            ExtractedText {
+                title: None,
+                markdown: String::new(),
+            }
+        );
+        assert_eq!(hidden_title_extracted.title.as_deref(), Some("Meta"));
+        assert_eq!(script_extracted.markdown, "Ok");
+        assert!(lang_extracted.markdown.starts_with("```rust\n"));
     }
 }

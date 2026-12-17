@@ -147,7 +147,8 @@ define_architecture! {
         markdown => [],
         title    => [markdown],
         html     => [css, markdown] (modules: {
-            parse => [],
+            parse   => [],
+            visible => [],
         }),
         xml      => [markdown] (modules: {
             safe   => [],
