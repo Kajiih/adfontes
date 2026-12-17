@@ -56,26 +56,18 @@ pub(super) struct LandingFullText {
     pub(super) format: TextFormat,
     pub(super) title: Option<String>,
     pub(super) markdown: String,
-    pub(super) source_url: HttpUrl,
-    pub(super) raw_bytes_fetched: usize,
 }
 
 /// Outcome of extracting HTML full text from an `arXiv` / `ar5iv` HTML endpoint.
 #[derive(Debug)]
 pub(super) enum ArxivHtmlOutcome {
     /// Substantive HTML full text was extracted.
-    Extracted(ArxivHtmlText),
+    Extracted {
+        title: Option<String>,
+        markdown: String,
+    },
     /// Endpoint served an unusable response (redirect, non-HTML MIME, stub, short body, or over-limit DOM).
     Skipped(String),
-}
-
-/// Extracted HTML body from an `arXiv` / `ar5iv` HTML endpoint.
-#[derive(Debug)]
-pub(super) struct ArxivHtmlText {
-    pub(super) title: Option<String>,
-    pub(super) markdown: String,
-    pub(super) source_url: HttpUrl,
-    pub(super) raw_bytes_fetched: usize,
 }
 
 /// Classifies and extracts a direct HTTP 200 web response into an [`ExtractedDocument`].
@@ -177,7 +169,7 @@ pub(super) fn dispatch_http_response(
 
 /// Extracts substantive HTML or Markdown full text from a non-PDF open-access landing response.
 pub(super) fn extract_oa_landing_response(
-    resp: HttpResponse,
+    resp: &HttpResponse,
 ) -> Result<Option<LandingFullText>, AdfontesError> {
     let mime = resp.mime_type();
     if is_markdown_mime(&mime) {
@@ -190,8 +182,6 @@ pub(super) fn extract_oa_landing_response(
                 // Leave `title` unset for OA landing Markdown rather than inferring one from body headings.
                 title: None,
                 markdown,
-                source_url: resp.final_url,
-                raw_bytes_fetched: resp.body.len(),
             }));
         }
     } else if is_html_mime(&mime) {
@@ -203,8 +193,6 @@ pub(super) fn extract_oa_landing_response(
                 format: TextFormat::Html,
                 title: extracted.metadata.title,
                 markdown,
-                source_url: resp.final_url,
-                raw_bytes_fetched: resp.body.len(),
             }));
         }
     }
@@ -217,7 +205,7 @@ pub(super) fn extract_oa_landing_response(
 /// non-HTML MIME type, served an HTML-unavailable notice stub, exceeded HTML DOM bounds, or
 /// produced too little body text.
 pub(super) fn extract_arxiv_html_response(
-    resp: HttpResponse,
+    resp: &HttpResponse,
 ) -> Result<ArxivHtmlOutcome, AdfontesError> {
     if is_arxiv_abs_url(&resp.final_url) {
         return Ok(ArxivHtmlOutcome::Skipped("redirected to /abs/".to_owned()));
@@ -249,12 +237,10 @@ pub(super) fn extract_arxiv_html_response(
             "extracted body too short".to_owned(),
         ));
     }
-    Ok(ArxivHtmlOutcome::Extracted(ArxivHtmlText {
+    Ok(ArxivHtmlOutcome::Extracted {
         title: extracted.metadata.title,
         markdown,
-        source_url: resp.final_url,
-        raw_bytes_fetched: resp.body.len(),
-    }))
+    })
 }
 
 /// Returns `true` when `resp` carries a verified PDF MIME/magic payload.
@@ -453,9 +439,9 @@ mod tests {
             format!("<article><h1>Exact Bounds</h1><p>{body}</p></article>").as_bytes(),
         );
 
-        let abs_result = extract_arxiv_html_response(abs_resp).unwrap();
-        let stub_result = extract_arxiv_html_response(stub_resp).unwrap();
-        let good_result = extract_arxiv_html_response(good_resp).unwrap();
+        let abs_result = extract_arxiv_html_response(&abs_resp).unwrap();
+        let stub_result = extract_arxiv_html_response(&stub_resp).unwrap();
+        let good_result = extract_arxiv_html_response(&good_resp).unwrap();
 
         assert!(matches!(
             abs_result,
@@ -467,7 +453,7 @@ mod tests {
         ));
         assert!(matches!(
             good_result,
-            ArxivHtmlOutcome::Extracted(ref extracted) if extracted.title.as_deref() == Some("Exact Bounds")
+            ArxivHtmlOutcome::Extracted { ref title, .. } if title.as_deref() == Some("Exact Bounds")
         ));
     }
 
@@ -494,9 +480,13 @@ mod tests {
             .as_bytes(),
         );
 
-        assert!(extract_oa_landing_response(paywall_resp).unwrap().is_none());
+        assert!(
+            extract_oa_landing_response(&paywall_resp)
+                .unwrap()
+                .is_none()
+        );
         assert!(matches!(
-            extract_oa_landing_response(full_resp).unwrap(),
+            extract_oa_landing_response(&full_resp).unwrap(),
             Some(LandingFullText {
                 format: TextFormat::Html,
                 ..

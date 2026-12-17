@@ -150,6 +150,19 @@ impl Endpoint {
         }
     }
 
+    pub(super) async fn fetch_step(
+        self,
+        url: &HttpUrl,
+        accept: Option<&str>,
+        session: &mut WorkResolution,
+        budget: &ResolveBudget<'_>,
+    ) -> Result<Option<HttpResponse>, AdfontesError> {
+        if budget.check_exhausted_before_step() {
+            return Ok(None);
+        }
+        self.fetch_ok(url, accept, session, budget).await
+    }
+
     pub(super) async fn fetch_ok(
         self,
         url: &HttpUrl,
@@ -178,6 +191,25 @@ impl Endpoint {
         }
     }
 
+    pub(super) fn record_error_result<T>(
+        self,
+        session: &mut WorkResolution,
+        result: Result<T, AdfontesError>,
+        upstream_error: bool,
+    ) -> Result<Option<T>, AdfontesError> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) => {
+                let recoverable = error.into_recoverable()?;
+                if upstream_error {
+                    session.mark_upstream_error();
+                }
+                self.record_failure(session, concise_error_detail(&recoverable));
+                Ok(None)
+            }
+        }
+    }
+
     pub(super) fn record_recoverable_error(
         self,
         session: &mut WorkResolution,
@@ -199,6 +231,10 @@ impl Endpoint {
                 self.record_failure(session, concise_error_detail(&other));
             }
         }
+    }
+
+    pub(super) fn record_skip(self, session: &mut WorkResolution, reason: impl AsRef<str>) {
+        self.record_failure(session, reason);
     }
 
     fn record_failure(self, session: &mut WorkResolution, reason: impl AsRef<str>) {
@@ -262,7 +298,7 @@ pub(super) const fn is_transient_http_status(status: u16) -> bool {
     status == HTTP_TOO_MANY_REQUESTS || status >= HTTP_SERVER_ERROR_START
 }
 
-pub(super) fn concise_error_detail(error: &RecoverableError) -> String {
+fn concise_error_detail(error: &RecoverableError) -> String {
     match error {
         RecoverableError::Network { detail, .. } | RecoverableError::Extraction { detail, .. } => {
             detail.clone()

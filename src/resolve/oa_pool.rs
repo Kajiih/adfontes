@@ -5,7 +5,7 @@ use super::content::{
 };
 use super::http::{
     ACCEPT_PDF, ACCEPT_WEB_PREFERRED, BudgetError, Endpoint, FailureChannel, HTTP_OK,
-    ResolveBudget, concise_error_detail, is_transient_http_status,
+    ResolveBudget, is_transient_http_status,
 };
 use super::session::{
     AliasEnqueue, DeferredFallback, ResolvedPdf, ResolvedText, WorkResolution,
@@ -32,11 +32,12 @@ pub(super) async fn try_oa_pdf_pool(
     session: &mut WorkResolution,
     budget: &ResolveBudget<'_>,
 ) -> Result<Option<ResolvedPdf>, AdfontesError> {
+    let endpoint = Endpoint::pdf_capable(ENDPOINT_OA_PDF, FailureChannel::Endpoint);
     while let Some(candidate) = session.pop_next_pdf() {
         if budget.check_exhausted_before_step() {
             break;
         }
-        let Some(resp) = Endpoint::pdf_capable(ENDPOINT_OA_PDF, FailureChannel::Endpoint)
+        let Some(resp) = endpoint
             .fetch_ok(&candidate.url, Some(ACCEPT_PDF), session, budget)
             .await?
         else {
@@ -48,7 +49,7 @@ pub(super) async fn try_oa_pdf_pool(
             }
             continue;
         }
-        session.record_endpoint_failure(ENDPOINT_OA_PDF, "not a PDF");
+        endpoint.record_skip(session, "not a PDF");
     }
     Ok(None)
 }
@@ -57,6 +58,7 @@ pub(super) async fn try_oa_landing_pool(
     session: &mut WorkResolution,
     budget: &ResolveBudget<'_>,
 ) -> Result<LandingPoolOutcome, AdfontesError> {
+    let landing_endpoint = Endpoint::metadata(ENDPOINT_OA_LANDING);
     while let Some(candidate) = session.pop_next_landing() {
         if budget.check_exhausted_before_step() {
             break;
@@ -71,11 +73,11 @@ pub(super) async fn try_oa_landing_pool(
                 }
                 if is_transient_http_status(status) {
                     session.mark_upstream_error();
-                    session.record_endpoint_failure(ENDPOINT_OA_LANDING, format!("HTTP {status}"));
+                    landing_endpoint.record_skip(session, format!("HTTP {status}"));
                 }
             }
             Err(BudgetError::Exhausted(kind)) => {
-                session.record_endpoint_failure(ENDPOINT_OA_LANDING, kind.detail());
+                landing_endpoint.record_skip(session, kind.detail());
                 break;
             }
             Err(BudgetError::Request(error)) => {
@@ -152,32 +154,24 @@ fn extract_non_stub_landing(
     if skip_html {
         return Ok(None);
     }
-    match extract_oa_landing_response(resp) {
-        Ok(Some(LandingFullText {
-            format,
-            title,
-            markdown,
-            source_url,
-            raw_bytes_fetched,
-        })) => {
-            session.set_title_if_missing(title);
-            Ok(Some(DeferredFallback::FullText(ResolvedText {
-                origin,
-                format,
-                markdown,
-                source_url,
-                raw_bytes_fetched,
-            })))
-        }
-        Ok(None) => Ok(None),
-        Err(error) => {
-            let recoverable = error.into_recoverable()?;
-            session.mark_upstream_error();
-            session
-                .record_endpoint_failure(ENDPOINT_OA_LANDING, concise_error_detail(&recoverable));
-            Ok(None)
-        }
-    }
+    let Some(LandingFullText {
+        format,
+        title,
+        markdown,
+    }) = Endpoint::metadata(ENDPOINT_OA_LANDING)
+        .record_error_result(session, extract_oa_landing_response(&resp), true)?
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    session.set_title_if_missing(title);
+    Ok(Some(DeferredFallback::FullText(ResolvedText {
+        origin,
+        format,
+        markdown,
+        source_url: resp.final_url,
+        raw_bytes_fetched: resp.body.len(),
+    })))
 }
 
 fn try_index_oa_pdf(
@@ -186,21 +180,18 @@ fn try_index_oa_pdf(
     session: &mut WorkResolution,
 ) -> Result<Option<ResolvedPdf>, AdfontesError> {
     let raw_bytes_fetched = resp.body.len();
-    match index_pdf_bytes(&resp.body) {
-        Ok(indexed) => Ok(Some(ResolvedPdf {
-            origin,
-            bytes: resp.body,
-            indexed,
-            source_url: resp.final_url,
-            raw_bytes_fetched,
-        })),
-        Err(error) => {
-            let recoverable = error.into_recoverable()?;
-            session.mark_upstream_error();
-            session.record_endpoint_failure(ENDPOINT_OA_PDF, concise_error_detail(&recoverable));
-            Ok(None)
-        }
-    }
+    let Some(indexed) = Endpoint::pdf_capable(ENDPOINT_OA_PDF, FailureChannel::Endpoint)
+        .record_error_result(session, index_pdf_bytes(&resp.body), true)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ResolvedPdf {
+        origin,
+        bytes: resp.body,
+        indexed,
+        source_url: resp.final_url,
+        raw_bytes_fetched,
+    }))
 }
 
 #[cfg(test)]

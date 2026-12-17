@@ -7,8 +7,7 @@ use super::content::{
 };
 use super::http::{
     ACCEPT_CSL_JSON, ACCEPT_HTML, ACCEPT_JSON, ACCEPT_XML, Endpoint, FailureChannel,
-    JsonFetchOutcome, ResolveBudget, concise_error_detail, fetch_provider_json,
-    record_json_unavailable,
+    JsonFetchOutcome, ResolveBudget, fetch_provider_json, record_json_unavailable,
 };
 use super::providers::ProviderDiscovery;
 use super::session::{DeferredFallback, FrontierEntry, ResolvedPdf, ResolvedText, WorkResolution};
@@ -21,6 +20,7 @@ use crate::model::{
     WorkMetadata,
 };
 use crate::pdf::index_pdf_bytes;
+use crate::transport::HttpResponse;
 
 pub(super) const ENDPOINT_ARXIV_HTML: &str = "arxiv-html";
 pub(super) const ENDPOINT_AR5IV: &str = "ar5iv";
@@ -73,9 +73,6 @@ async fn expand_arxiv(
     fetch_arxiv_atom_metadata(id, depth, session, budget, config).await?;
 
     // 2. Official arXiv LaTeXML HTML (`arxiv.org/html/<id>`).
-    if budget.check_exhausted_before_step() {
-        return Ok(None);
-    }
     let arxiv_html_url = config.arxiv_html_url(id)?;
     if let Some(full_text) = try_arxiv_html_endpoint(
         &arxiv_html_url,
@@ -90,9 +87,6 @@ async fn expand_arxiv(
     }
 
     // 3. ar5iv HTML mirror (`ar5iv.labs.arxiv.org/html/<id>`).
-    if budget.check_exhausted_before_step() {
-        return Ok(None);
-    }
     let ar5iv_url = config.ar5iv_html_url(id)?;
     if let Some(full_text) =
         try_arxiv_html_endpoint(&ar5iv_url, &origin, ENDPOINT_AR5IV, session, budget).await?
@@ -120,27 +114,20 @@ async fn fetch_arxiv_atom_metadata(
     config: &ResolverConfig,
 ) -> Result<(), AdfontesError> {
     let atom_url = config.arxiv_atom_url(id)?;
-    let Some(resp) = Endpoint::metadata(ENDPOINT_ARXIV_ATOM)
+    let endpoint = Endpoint::metadata(ENDPOINT_ARXIV_ATOM);
+    let Some(resp) = endpoint
         .fetch_ok(&atom_url, Some(ACCEPT_XML), session, budget)
         .await?
     else {
         return Ok(());
     };
     let xml = resp.decode_text();
-    match parse_arxiv_atom_feed(&xml) {
-        Ok(entry) => {
-            session.merge_metadata(entry.metadata.into());
-            if let Some(raw_doi) = entry.doi
-                && let Ok(alias) = ScholarlyId::parse(&raw_doi)
-            {
-                session.enqueue_alias(alias, depth.saturating_add(1));
-            }
-        }
-        Err(error) => {
-            let recoverable = error.into_recoverable()?;
-            session.mark_upstream_error();
-            session
-                .record_endpoint_failure(ENDPOINT_ARXIV_ATOM, concise_error_detail(&recoverable));
+    if let Some(entry) = endpoint.record_error_result(session, parse_arxiv_atom_feed(&xml), true)? {
+        session.merge_metadata(entry.metadata.into());
+        if let Some(raw_doi) = entry.doi
+            && let Ok(alias) = ScholarlyId::parse(&raw_doi)
+        {
+            session.enqueue_alias(alias, depth.saturating_add(1));
         }
     }
     Ok(())
@@ -153,25 +140,25 @@ async fn try_arxiv_html_endpoint(
     session: &mut WorkResolution,
     budget: &ResolveBudget<'_>,
 ) -> Result<Option<ResolvedText>, AdfontesError> {
-    let Some(resp) = Endpoint::structured(label)
-        .fetch_ok(url, Some(ACCEPT_HTML), session, budget)
+    let endpoint = Endpoint::structured(label);
+    let Some(resp) = endpoint
+        .fetch_step(url, Some(ACCEPT_HTML), session, budget)
         .await?
     else {
         return Ok(None);
     };
-    match extract_arxiv_html_response(resp)? {
-        ArxivHtmlOutcome::Extracted(extracted) => {
-            session.set_title_if_missing(extracted.title);
-            Ok(Some(ResolvedText {
-                origin: origin.clone(),
-                format: TextFormat::Html,
-                markdown: extracted.markdown,
-                source_url: extracted.source_url,
-                raw_bytes_fetched: extracted.raw_bytes_fetched,
-            }))
+    match extract_arxiv_html_response(&resp)? {
+        ArxivHtmlOutcome::Extracted { title, markdown } => {
+            session.set_title_if_missing(title);
+            Ok(Some(resolved_text(
+                origin.clone(),
+                TextFormat::Html,
+                markdown,
+                resp,
+            )))
         }
         ArxivHtmlOutcome::Skipped(reason) => {
-            session.record_structured_skip(label, reason);
+            endpoint.record_skip(session, reason);
             Ok(None)
         }
     }
@@ -185,59 +172,41 @@ async fn try_arxiv_source_endpoint(
     config: &ResolverConfig,
 ) -> Result<Option<ResolvedText>, AdfontesError> {
     let src_url = config.arxiv_source_url(id)?;
+    let endpoint = Endpoint::pdf_capable(ENDPOINT_ARXIV_SRC, FailureChannel::StructuredSkip);
     let mut cached_pdf = false;
-    if let Some(resp) = Endpoint::pdf_capable(ENDPOINT_ARXIV_SRC, FailureChannel::StructuredSkip)
-        .fetch_ok(&src_url, None, session, budget)
-        .await?
-    {
+    if let Some(resp) = endpoint.fetch_ok(&src_url, None, session, budget).await? {
         if is_pdf_response(&resp) {
             let raw_bytes_fetched = resp.body.len();
-            match index_pdf_bytes(&resp.body) {
-                Ok(indexed) => {
-                    session.record_structured_skip(ENDPOINT_ARXIV_SRC, "PDF-only archive");
-                    session.record_deferred_fallback(DeferredFallback::Pdf(ResolvedPdf {
-                        origin: origin.clone(),
-                        bytes: resp.body,
-                        indexed,
-                        source_url: resp.final_url,
-                        raw_bytes_fetched,
-                    }));
-                    cached_pdf = true;
-                }
-                Err(error) => {
-                    let recoverable = error.into_recoverable()?;
-                    session.mark_upstream_error();
-                    session.record_structured_skip(
-                        ENDPOINT_ARXIV_SRC,
-                        concise_error_detail(&recoverable),
-                    );
-                }
+            if let Some(indexed) =
+                endpoint.record_error_result(session, index_pdf_bytes(&resp.body), true)?
+            {
+                endpoint.record_skip(session, "PDF-only archive");
+                session.record_deferred_fallback(DeferredFallback::Pdf(ResolvedPdf {
+                    origin: origin.clone(),
+                    bytes: resp.body,
+                    indexed,
+                    source_url: resp.final_url,
+                    raw_bytes_fetched,
+                }));
+                cached_pdf = true;
             }
-        } else {
-            match extract_arxiv_source_archive(&resp.body) {
-                Ok(ExtractedText {
-                    metadata,
-                    body: Some(markdown),
-                }) if markdown.len() >= MIN_FULLTEXT_CHARS => {
-                    session.set_title_if_missing(metadata.title);
-                    return Ok(Some(ResolvedText {
-                        origin: origin.clone(),
-                        format: TextFormat::Latex,
-                        markdown,
-                        source_url: resp.final_url,
-                        raw_bytes_fetched: resp.body.len(),
-                    }));
-                }
-                Ok(_) => session
-                    .record_structured_skip(ENDPOINT_ARXIV_SRC, "extracted TeX was too short"),
-                Err(error) => {
-                    let recoverable = error.into_recoverable()?;
-                    session.record_structured_skip(
-                        ENDPOINT_ARXIV_SRC,
-                        concise_error_detail(&recoverable),
-                    );
-                }
+        } else if let Some(ExtractedText { metadata, body }) = endpoint.record_error_result(
+            session,
+            extract_arxiv_source_archive(&resp.body),
+            false,
+        )? {
+            if let Some(markdown) = body
+                && markdown.len() >= MIN_FULLTEXT_CHARS
+            {
+                session.set_title_if_missing(metadata.title);
+                return Ok(Some(resolved_text(
+                    origin.clone(),
+                    TextFormat::Latex,
+                    markdown,
+                    resp,
+                )));
             }
+            endpoint.record_skip(session, "extracted TeX was too short");
         }
     }
 
@@ -272,40 +241,33 @@ async fn expand_pmcid(
         }
     }
 
-    if budget.check_exhausted_before_step() {
-        return Ok(None);
-    }
     let xml_url = config.europe_pmc_full_text_xml_url(pmcid)?;
-    let Some(resp) = Endpoint::structured(ENDPOINT_EPMC_XML)
-        .fetch_ok(&xml_url, Some(ACCEPT_XML), session, budget)
+    let xml_endpoint = Endpoint::structured(ENDPOINT_EPMC_XML);
+    let Some(resp) = xml_endpoint
+        .fetch_step(&xml_url, Some(ACCEPT_XML), session, budget)
         .await?
     else {
         return Ok(None);
     };
     let xml = resp.decode_text();
-    match extract_jats_xml(&xml) {
-        Ok(extracted) => {
-            session.merge_metadata(extracted.metadata.into());
-            if let Some(markdown) = extracted.body {
-                return Ok(Some(ResolvedText {
-                    origin,
-                    format: TextFormat::JatsXml,
-                    markdown,
-                    source_url: resp.final_url,
-                    raw_bytes_fetched: resp.body.len(),
-                }));
-            }
-            session.mark_metadata_seen();
-            session.mark_body_restricted();
-            session.set_source_url_if_caller_depth(depth, resp.final_url);
-            session.record_structured_skip(ENDPOINT_EPMC_XML, "body restricted");
-        }
-        Err(error) => {
-            let recoverable = error.into_recoverable()?;
-            session.mark_upstream_error();
-            session.record_structured_skip(ENDPOINT_EPMC_XML, concise_error_detail(&recoverable));
-        }
+    let Some(extracted) =
+        xml_endpoint.record_error_result(session, extract_jats_xml(&xml), true)?
+    else {
+        return Ok(None);
+    };
+    session.merge_metadata(extracted.metadata.into());
+    if let Some(markdown) = extracted.body {
+        return Ok(Some(resolved_text(
+            origin,
+            TextFormat::JatsXml,
+            markdown,
+            resp,
+        )));
     }
+    session.mark_metadata_seen();
+    session.mark_body_restricted();
+    session.set_source_url_if_caller_depth(depth, resp.final_url);
+    xml_endpoint.record_skip(session, "body restricted");
     Ok(None)
 }
 
@@ -435,17 +397,11 @@ async fn expand_rfc(
     }
 
     // 2. Structured RFCXML v3 (`rfc<N>.xml`).
-    if budget.check_exhausted_before_step() {
-        return Ok(None);
-    }
     if let Some(full_text) = try_rfc_xml_endpoint(rfc, &origin, session, budget, config).await? {
         return Ok(Some(full_text));
     }
 
     // 3. Paginated plain-text RFC (`rfc<N>.txt`) with `\x0c` stripping and MIME check.
-    if budget.check_exhausted_before_step() {
-        return Ok(None);
-    }
     try_rfc_text_endpoint(rfc, &origin, session, budget, config).await
 }
 
@@ -457,38 +413,29 @@ async fn try_rfc_xml_endpoint(
     config: &ResolverConfig,
 ) -> Result<Option<ResolvedText>, AdfontesError> {
     let xml_url = config.rfc_editor_xml_url(rfc)?;
-    let Some(resp) = Endpoint::structured(ENDPOINT_RFC_XML)
-        .fetch_ok(&xml_url, Some(ACCEPT_XML), session, budget)
+    let endpoint = Endpoint::structured(ENDPOINT_RFC_XML);
+    let Some(resp) = endpoint
+        .fetch_step(&xml_url, Some(ACCEPT_XML), session, budget)
         .await?
     else {
         return Ok(None);
     };
     let xml = resp.decode_text();
-    match extract_rfc_xml(&xml) {
-        Ok(ExtractedText {
-            metadata,
-            body: Some(markdown),
-        }) => {
-            session.set_title_if_missing(metadata.title);
-            Ok(Some(ResolvedText {
-                origin: origin.clone(),
-                format: TextFormat::RfcXml,
-                markdown,
-                source_url: resp.final_url,
-                raw_bytes_fetched: resp.body.len(),
-            }))
-        }
-        Ok(_) => {
-            session.record_structured_skip(ENDPOINT_RFC_XML, "empty RFCXML body");
-            Ok(None)
-        }
-        Err(error) => {
-            let recoverable = error.into_recoverable()?;
-            session.mark_upstream_error();
-            session.record_structured_skip(ENDPOINT_RFC_XML, concise_error_detail(&recoverable));
-            Ok(None)
-        }
-    }
+    let Some(extracted) = endpoint.record_error_result(session, extract_rfc_xml(&xml), true)?
+    else {
+        return Ok(None);
+    };
+    let Some(markdown) = extracted.body else {
+        endpoint.record_skip(session, "empty RFCXML body");
+        return Ok(None);
+    };
+    session.set_title_if_missing(extracted.metadata.title);
+    Ok(Some(resolved_text(
+        origin.clone(),
+        TextFormat::RfcXml,
+        markdown,
+        resp,
+    )))
 }
 
 async fn try_rfc_text_endpoint(
@@ -499,8 +446,9 @@ async fn try_rfc_text_endpoint(
     config: &ResolverConfig,
 ) -> Result<Option<ResolvedText>, AdfontesError> {
     let txt_url = config.rfc_editor_txt_url(rfc)?;
-    let Some(resp) = Endpoint::metadata(ENDPOINT_RFC_TXT)
-        .fetch_ok(&txt_url, Some(MIME_PLAIN_TEXT), session, budget)
+    let endpoint = Endpoint::metadata(ENDPOINT_RFC_TXT);
+    let Some(resp) = endpoint
+        .fetch_step(&txt_url, Some(MIME_PLAIN_TEXT), session, budget)
         .await?
     else {
         return Ok(None);
@@ -509,17 +457,31 @@ async fn try_rfc_text_endpoint(
     if is_plain_text_mime(&mime) || mime.is_empty() {
         let extracted = clean_rfc_text(&resp.decode_text());
         session.set_title_if_missing(extracted.metadata.title);
-        return Ok(Some(ResolvedText {
-            origin: origin.clone(),
-            format: TextFormat::RfcText,
-            markdown: extracted.body.unwrap_or_default(),
-            source_url: resp.final_url,
-            raw_bytes_fetched: resp.body.len(),
-        }));
+        return Ok(Some(resolved_text(
+            origin.clone(),
+            TextFormat::RfcText,
+            extracted.body.unwrap_or_default(),
+            resp,
+        )));
     }
-    session.record_endpoint_failure(
-        ENDPOINT_RFC_TXT,
+    endpoint.record_skip(
+        session,
         format!("RFC text endpoint returned unexpected MIME `{mime}`"),
     );
     Ok(None)
+}
+
+fn resolved_text(
+    origin: ScholarlyId,
+    format: TextFormat,
+    markdown: String,
+    resp: HttpResponse,
+) -> ResolvedText {
+    ResolvedText {
+        origin,
+        format,
+        markdown,
+        source_url: resp.final_url,
+        raw_bytes_fetched: resp.body.len(),
+    }
 }
