@@ -13,8 +13,8 @@ use super::http::{
 use super::providers::ProviderDiscovery;
 use super::session::{DeferredFallback, FrontierEntry, ResolvedPdf, ResolvedText, WorkResolution};
 use crate::extract::{
-    JatsExtraction, clean_rfc_text, extract_arxiv_source_archive, extract_jats_xml,
-    extract_rfc_xml, parse_arxiv_atom_feed,
+    ExtractedText, clean_rfc_text, extract_arxiv_source_archive, extract_jats_xml, extract_rfc_xml,
+    parse_arxiv_atom_feed,
 };
 use crate::model::{
     AdfontesError, ArxivId, Doi, HttpUrl, PmcId, Pmid, RfcNumber, ScholarlyId, TextFormat,
@@ -141,13 +141,7 @@ async fn fetch_arxiv_atom_metadata(
     let xml = resp.decode_text();
     match parse_arxiv_atom_feed(&xml) {
         Ok(entry) => {
-            session.merge_metadata(WorkMetadata {
-                title: entry.title,
-                authors: entry.authors,
-                year: entry.year,
-                abstract_text: entry.abstract_text,
-                ..WorkMetadata::default()
-            });
+            session.merge_metadata(entry.metadata.into());
             if let Some(raw_doi) = entry.doi
                 && let Ok(alias) = ScholarlyId::parse(&raw_doi)
             {
@@ -238,12 +232,15 @@ async fn try_arxiv_source_endpoint(
             }
         } else {
             match extract_arxiv_source_archive(&resp.body) {
-                Ok(extracted) if extracted.markdown.len() >= MIN_FULLTEXT_CHARS => {
-                    session.set_title_if_missing(extracted.title);
+                Ok(ExtractedText {
+                    metadata,
+                    body: Some(markdown),
+                }) if markdown.len() >= MIN_FULLTEXT_CHARS => {
+                    session.set_title_if_missing(metadata.title);
                     return Ok(Some(ResolvedText {
                         origin: origin.clone(),
                         format: TextFormat::Latex,
-                        markdown: extracted.markdown,
+                        markdown,
                         source_url: resp.final_url,
                         raw_bytes_fetched: resp.body.len(),
                     }));
@@ -316,43 +313,19 @@ async fn expand_pmcid(
     };
     let xml = resp.decode_text();
     match extract_jats_xml(&xml) {
-        Ok(JatsExtraction::FullText {
-            title,
-            authors,
-            year,
-            abstract_text,
-            markdown,
-        }) => {
-            session.merge_metadata(WorkMetadata {
-                title,
-                authors,
-                year,
-                abstract_text,
-                ..WorkMetadata::default()
-            });
-            return Ok(Some(ResolvedText {
-                origin,
-                format: TextFormat::JatsXml,
-                markdown,
-                source_url: resp.final_url,
-                raw_bytes_fetched: resp.body.len(),
-            }));
-        }
-        Ok(JatsExtraction::BodyRestricted {
-            title,
-            authors,
-            year,
-            abstract_text,
-        }) => {
+        Ok(extracted) => {
+            session.merge_metadata(extracted.metadata.into());
+            if let Some(markdown) = extracted.body {
+                return Ok(Some(ResolvedText {
+                    origin,
+                    format: TextFormat::JatsXml,
+                    markdown,
+                    source_url: resp.final_url,
+                    raw_bytes_fetched: resp.body.len(),
+                }));
+            }
             session.mark_metadata_seen();
             session.mark_body_restricted();
-            session.merge_metadata(WorkMetadata {
-                title,
-                authors,
-                year,
-                abstract_text,
-                ..WorkMetadata::default()
-            });
             session.set_source_url_if_caller_depth(depth, resp.final_url);
             session.record_structured_skip(ENDPOINT_EPMC_XML, "body restricted");
         }
@@ -547,12 +520,15 @@ async fn try_rfc_xml_endpoint(
     };
     let xml = resp.decode_text();
     match extract_rfc_xml(&xml) {
-        Ok(extracted) if !extracted.markdown.is_empty() => {
-            session.set_title_if_missing(extracted.title);
+        Ok(ExtractedText {
+            metadata,
+            body: Some(markdown),
+        }) => {
+            session.set_title_if_missing(metadata.title);
             Ok(Some(ResolvedText {
                 origin: origin.clone(),
                 format: TextFormat::RfcXml,
-                markdown: extracted.markdown,
+                markdown,
                 source_url: resp.final_url,
                 raw_bytes_fetched: resp.body.len(),
             }))
@@ -590,11 +566,11 @@ async fn try_rfc_text_endpoint(
     let mime = resp.mime_type();
     if is_plain_text_mime(&mime) || mime.is_empty() {
         let extracted = clean_rfc_text(&resp.decode_text());
-        session.set_title_if_missing(extracted.title);
+        session.set_title_if_missing(extracted.metadata.title);
         return Ok(Some(ResolvedText {
             origin: origin.clone(),
             format: TextFormat::RfcText,
-            markdown: extracted.markdown,
+            markdown: extracted.body.unwrap_or_default(),
             source_url: resp.final_url,
             raw_bytes_fetched: resp.body.len(),
         }));

@@ -7,7 +7,7 @@ use super::inline::{
     TAG_DISP_FORMULA, TAG_TABLE, collect_inline_xml_text, collect_raw_text, collect_xml_table_rows,
     extract_jats_formula, render_xml_list,
 };
-use crate::extract::markdown::{ListKind, MarkdownWriter};
+use crate::extract::markdown::{ExtractedText, FrontMatter, ListKind, MarkdownWriter};
 
 const TAG_ARTICLE: &str = "article";
 const TAG_ARTICLE_TITLE: &str = "article-title";
@@ -23,36 +23,7 @@ const TAG_LABEL: &str = "label";
 const TAG_CAPTION: &str = "caption";
 const BOLD_DELIMITER: &str = "**";
 
-/// Result of parsing a NISO JATS article XML payload from Europe PMC or PubMed Central.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JatsExtraction {
-    /// Complete open-access JATS article containing a non-empty `<body>`.
-    FullText {
-        /// Article title from `<front>/<article-meta>/<title-group>/<article-title>`.
-        title: Option<String>,
-        /// Ordered author names from `<front>/<article-meta>`.
-        authors: Vec<String>,
-        /// Publication year from `<front>/<article-meta>/<pub-date>/<year>`.
-        year: Option<u16>,
-        /// Extracted abstract text.
-        abstract_text: Option<String>,
-        /// Normalized Markdown rendering of title, abstract, and `<body>`.
-        markdown: String,
-    },
-    /// Bibliographic `<front>` metadata arrived without a `<body>` (restricted full text).
-    BodyRestricted {
-        /// Article title from `<article-title>`.
-        title: Option<String>,
-        /// Ordered author names.
-        authors: Vec<String>,
-        /// Publication year.
-        year: Option<u16>,
-        /// Extracted abstract text.
-        abstract_text: Option<String>,
-    },
-}
-
-pub(super) fn extract_jats_from_document(document: &Document<'_>) -> JatsExtraction {
+pub(super) fn extract_jats_from_document(document: &Document<'_>) -> ExtractedText {
     let root = document.root_element();
     let article = find_jats_article_root(root);
     let article_meta = find_jats_article_meta(article);
@@ -66,31 +37,27 @@ pub(super) fn extract_jats_from_document(document: &Document<'_>) -> JatsExtract
         .and_then(select_jats_abstract_node)
         .map(|node| render_jats_container(node, ABSTRACT_SUBHEADING_LEVEL))
         .filter(|text| !text.is_empty());
+    let metadata = FrontMatter {
+        title,
+        authors,
+        year,
+        abstract_text,
+    };
 
     let Some(body_node) = article.children().find(|node| node.has_tag_name("body")) else {
-        return JatsExtraction::BodyRestricted {
-            title,
-            authors,
-            year,
-            abstract_text,
-        };
+        return ExtractedText::from_parts(metadata, None);
     };
 
     let body_markdown = render_jats_container(body_node, 2);
     if body_markdown.is_empty() {
-        return JatsExtraction::BodyRestricted {
-            title,
-            authors,
-            year,
-            abstract_text,
-        };
+        return ExtractedText::from_parts(metadata, None);
     }
 
     let mut writer = MarkdownWriter::new();
-    if let Some(ref heading) = title {
+    if let Some(ref heading) = metadata.title {
         writer.push_heading(1, heading);
     }
-    if let Some(ref abstract_body) = abstract_text {
+    if let Some(ref abstract_body) = metadata.abstract_text {
         writer.push_heading(ABSTRACT_HEADING_LEVEL, ABSTRACT_HEADING);
         writer.push_raw(abstract_body);
         writer.ensure_blank_line();
@@ -102,13 +69,7 @@ pub(super) fn extract_jats_from_document(document: &Document<'_>) -> JatsExtract
         render_jats_appendices(back_node, &mut writer);
     }
 
-    JatsExtraction::FullText {
-        title,
-        authors,
-        year,
-        abstract_text,
-        markdown: writer.finish(),
-    }
+    ExtractedText::from_parts(metadata, Some(writer.finish()))
 }
 
 fn find_jats_article_root<'a, 'input>(root: Node<'a, 'input>) -> Node<'a, 'input> {
@@ -456,7 +417,7 @@ mod tests {
     use super::*;
     use crate::extract::markdown::MAX_GFM_TABLE_COLUMNS;
 
-    fn parse_test_jats(xml: &str) -> JatsExtraction {
+    fn parse_test_jats(xml: &str) -> ExtractedText {
         let document = Document::parse_with_options(
             xml,
             ParsingOptions {
@@ -470,26 +431,18 @@ mod tests {
 
     #[test]
     fn isolates_jats_frontmatter_metadata_from_references_and_subarticles() {
-        let JatsExtraction::FullText {
-            title,
-            authors,
-            year,
-            ..
-        } = parse_test_jats(sample_jats_article())
-        else {
-            panic!("expected full text JATS");
-        };
-        assert_eq!(title.as_deref(), Some("Clinical Trial Synthesis"));
-        assert_eq!(authors, vec!["Marie Curie"]);
-        assert_eq!(year, Some(2025));
+        let extracted = parse_test_jats(sample_jats_article());
+        assert_eq!(
+            extracted.metadata.title.as_deref(),
+            Some("Clinical Trial Synthesis")
+        );
+        assert_eq!(extracted.metadata.authors, vec!["Marie Curie"]);
+        assert_eq!(extracted.metadata.year, Some(2025));
     }
 
     #[test]
     fn renders_jats_headings_math_lists_tables_and_isolates_nested_tables() {
-        let JatsExtraction::FullText { markdown, .. } = parse_test_jats(sample_jats_article())
-        else {
-            panic!("expected full text JATS");
-        };
+        let markdown = parse_test_jats(sample_jats_article()).body.unwrap();
         insta::assert_snapshot!(markdown, @"
         # Clinical Trial Synthesis
 
@@ -520,10 +473,12 @@ mod tests {
               <front><article-meta><title-group><article-title>Restricted Study</article-title></title-group></article-meta></front>
             </article>
         "};
-        assert!(matches!(
-            parse_test_jats(jats),
-            JatsExtraction::BodyRestricted { .. }
-        ));
+        let extracted = parse_test_jats(jats);
+        assert_eq!(
+            extracted.metadata.title.as_deref(),
+            Some("Restricted Study")
+        );
+        assert_eq!(extracted.body, None);
     }
 
     #[test]
@@ -532,9 +487,7 @@ mod tests {
         let close = "</italic>".repeat(4_000);
         let xml = format!("<article><body><p>{open}DeepLeaf{close}</p></body></article>");
 
-        let JatsExtraction::FullText { markdown, .. } = parse_test_jats(&xml) else {
-            panic!("expected full text");
-        };
+        let markdown = parse_test_jats(&xml).body.unwrap();
         assert!(markdown.contains("DeepLeaf"));
     }
 
@@ -545,9 +498,7 @@ mod tests {
         let jats = format!(
             "<article><body><table-wrap><table><tr>{wide_header}</tr>{narrow_rows}</table></table-wrap></body></article>"
         );
-        let JatsExtraction::FullText { markdown, .. } = parse_test_jats(&jats) else {
-            panic!("expected FullText extraction");
-        };
+        let markdown = parse_test_jats(&jats).body.unwrap();
         assert!(markdown.len() < 40_000);
         assert!(markdown.contains("| v |"));
         assert_eq!(
@@ -562,9 +513,7 @@ mod tests {
     #[test]
     fn escapes_pipes_in_jats_table_cells_once() {
         let jats = "<article><body><table-wrap><table><tr><th>Expr</th></tr><tr><td>A | B</td></tr></table></table-wrap></body></article>";
-        let JatsExtraction::FullText { markdown, .. } = parse_test_jats(jats) else {
-            panic!("expected FullText extraction");
-        };
+        let markdown = parse_test_jats(jats).body.unwrap();
         assert!(markdown.contains(r"| A \| B |"));
         assert!(!markdown.contains(r"A \\| B"));
     }
@@ -579,9 +528,7 @@ mod tests {
               <list list-type='bullet'><list-item><p># bullet</p></list-item></list>
             </body></article>
         "};
-        let JatsExtraction::FullText { markdown, .. } = parse_test_jats(jats) else {
-            panic!("expected FullText extraction");
-        };
+        let markdown = parse_test_jats(jats).body.unwrap();
         assert!(markdown.contains(r"\# not a heading"));
         assert!(markdown.contains(r"\___"));
         assert!(markdown.contains("``` ``x`` ```"));

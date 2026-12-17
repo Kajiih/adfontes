@@ -10,7 +10,8 @@ const YEAR_DIGIT_COUNT: usize = 4;
 const CENTERED_TITLE_MIN_INDENT: usize = 4;
 
 /// Strips paginated `\x0c` running headers and `[Page N]` footers from plain-text IETF RFCs
-/// while preserving ASCII diagrams, BNF grammars, and paragraph structure.
+/// while preserving ASCII diagrams, BNF grammars, and paragraph structure. Populates
+/// `metadata.title` only.
 #[must_use]
 pub fn clean_rfc_text(raw: &str) -> ExtractedText {
     let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
@@ -36,8 +37,8 @@ pub fn clean_rfc_text(raw: &str) -> ExtractedText {
     }
 
     let title = detect_rfc_text_title(&cleaned_lines);
-    let markdown = normalize_markdown_spacing(&cleaned_lines.join("\n"));
-    ExtractedText { title, markdown }
+    let body = normalize_markdown_spacing(&cleaned_lines.join("\n"));
+    ExtractedText::from_title(title, body)
 }
 
 struct RfcLine<'a> {
@@ -215,8 +216,8 @@ mod tests {
             "                field-value OWS\n",
         );
         let extracted = clean_rfc_text(sample);
-        assert_eq!(extracted.title.as_deref(), Some("HTTP Semantics"));
-        insta::assert_snapshot!(extracted.markdown, @r#"
+        assert_eq!(extracted.metadata.title.as_deref(), Some("HTTP Semantics"));
+        insta::assert_snapshot!(extracted.body.unwrap(), @r#"
         Internet Engineering Task Force (IETF)                        R. Fielding
         Request for Comments: 9110                                      June 2022
 
@@ -243,8 +244,8 @@ mod tests {
             "\x0c   continued prose after bare form feed\n",
         );
         let extracted = clean_rfc_text(sample);
-        assert_eq!(extracted.title.as_deref(), Some("Test Protocol"));
-        insta::assert_snapshot!(extracted.markdown, @"
+        assert_eq!(extracted.metadata.title.as_deref(), Some("Test Protocol"));
+        insta::assert_snapshot!(extracted.body.unwrap(), @"
         Network Working Group                                           J. Author
         Request for Comments: 9999                                   January 2026
 

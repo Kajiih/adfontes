@@ -63,10 +63,7 @@ pub(super) fn extract_rfc_from_document(document: &Document<'_>) -> ExtractedTex
         }
     }
 
-    ExtractedText {
-        title,
-        markdown: writer.finish(),
-    }
+    ExtractedText::from_title(title, writer.finish())
 }
 
 fn render_rfc_single_section(
@@ -225,8 +222,8 @@ mod tests {
             </rfc>
         "#};
         let rfc = parse_test_rfc(rfc_xml);
-        assert_eq!(rfc.title.as_deref(), Some("HTTP Semantics"));
-        insta::assert_snapshot!(rfc.markdown, @"
+        assert_eq!(rfc.metadata.title.as_deref(), Some("HTTP Semantics"));
+        insta::assert_snapshot!(rfc.body.unwrap(), @"
         # HTTP Semantics
 
         ## Overview
@@ -255,7 +252,7 @@ mod tests {
             </rfc>
         "#};
         let rfc = parse_test_rfc(rfc_xml);
-        insta::assert_snapshot!(rfc.markdown, @"
+        insta::assert_snapshot!(rfc.body.unwrap(), @"
         # HTTP Semantics
 
         ## Grammar
@@ -279,9 +276,9 @@ mod tests {
         let rfc_xml = format!(
             "<rfc><front><title>Quoted Spec</title></front><middle><section><name>Intro</name>{open}<t>Leaf</t>{close}</section></middle></rfc>"
         );
-        let extracted = parse_test_rfc(&rfc_xml);
-        assert!(extracted.markdown.contains("Leaf"));
-        assert!(!extracted.markdown.contains("> > > > > > > > >"));
+        let markdown = parse_test_rfc(&rfc_xml).body.unwrap();
+        assert!(markdown.contains("Leaf"));
+        assert!(!markdown.contains("> > > > > > > > >"));
     }
 
     #[test]
@@ -292,10 +289,10 @@ mod tests {
         let rfc_xml = format!(
             "<rfc><front><title>Xref Spec</title></front><middle><section><name>Intro</name><t>{open}{padding}<xref target=\"inner\"/>{close} <xref target=\"sec2\"/></t></section></middle></rfc>"
         );
-        let extracted = parse_test_rfc(&rfc_xml);
-        assert!(extracted.markdown.contains("[inner]"));
-        assert!(!extracted.markdown.contains("[sec1]"));
-        assert!(extracted.markdown.contains("[sec2]"));
+        let markdown = parse_test_rfc(&rfc_xml).body.unwrap();
+        assert!(markdown.contains("[inner]"));
+        assert!(!markdown.contains("[sec1]"));
+        assert!(markdown.contains("[sec2]"));
     }
 
     #[test]
@@ -308,9 +305,9 @@ mod tests {
               <ul><li># bullet</li></ul>
             </section></middle></rfc>
         "};
-        let extracted = parse_test_rfc(rfc_xml);
-        assert!(extracted.markdown.contains(r"\# literal hash"));
-        assert!(extracted.markdown.contains("``` ``x`` ```"));
-        assert!(extracted.markdown.contains(r"- \# bullet"));
+        let markdown = parse_test_rfc(rfc_xml).body.unwrap();
+        assert!(markdown.contains(r"\# literal hash"));
+        assert!(markdown.contains("``` ``x`` ```"));
+        assert!(markdown.contains(r"- \# bullet"));
     }
 }

@@ -44,7 +44,8 @@ const BEGIN_ENV_PREFIX: &str = "\\begin{";
 const PREFERRED_ROOT_NAMES: &[&str] = &[DEFAULT_MAIN_TEX, "paper.tex", "ms.tex", "manuscript.tex"];
 
 /// Unpacks an `arXiv` `/src/<id>` archive (`.tar.gz`, `.tar`, single `.tex.gz`, or plain `.tex`)
-/// and converts the flattened LaTeX source into math-preserving Markdown.
+/// and converts the flattened LaTeX source into math-preserving Markdown. Populates
+/// `metadata.title` only.
 ///
 /// # Errors
 ///
@@ -164,10 +165,10 @@ fn flatten_and_convert_tex(
 
     let body = slice_document_body(&flattened);
     let converted = convert_tex_body_to_markdown(body, title.as_deref());
-    Ok(ExtractedText {
+    Ok(ExtractedText::from_title(
         title,
-        markdown: normalize_markdown_spacing(&converted),
-    })
+        normalize_markdown_spacing(&converted),
+    ))
 }
 
 fn select_primary_tex_file(files: &BTreeMap<String, String>) -> Option<String> {
@@ -1181,10 +1182,10 @@ mod tests {
         let files = sample_multifile_tex();
         let extracted = flatten_and_convert_tex(&files, "main.tex").unwrap();
         assert_eq!(
-            extracted.title.as_deref(),
+            extracted.metadata.title.as_deref(),
             Some(r"Fractional **Sizing** with {Nested {Braces}} \\")
         );
-        insta::assert_snapshot!(extracted.markdown, @r"
+        insta::assert_snapshot!(extracted.body.unwrap(), @r"
         # Fractional **Sizing** with {Nested {Braces}} \\
 
         ## Abstract
@@ -1227,7 +1228,7 @@ mod tests {
         let parsed_tar = extract_arxiv_source_archive(&good_targz).unwrap();
         let parsed_single = extract_arxiv_source_archive(&single_gz).unwrap();
         assert_eq!(parsed_tar, parsed_single);
-        insta::assert_snapshot!(parsed_tar.markdown, @"
+        insta::assert_snapshot!(parsed_tar.body.unwrap(), @"
         ## Hello
 
         World
@@ -1254,8 +1255,11 @@ mod tests {
             r"\documentclass{{article}}\begin{{document}}{open}DeepMathLeaf{close}\end{{document}}"
         );
 
-        let extracted = extract_arxiv_source_archive(tex.as_bytes()).unwrap();
-        assert!(extracted.markdown.contains("DeepMathLeaf"));
+        let markdown = extract_arxiv_source_archive(tex.as_bytes())
+            .unwrap()
+            .body
+            .unwrap();
+        assert!(markdown.contains("DeepMathLeaf"));
     }
 
     fn build_repeat_inputs(target: &str) -> String {
@@ -1299,8 +1303,11 @@ mod tests {
         let tex = format!(
             r"\documentclass{{article}}\begin{{document}}{openers}TailToken\end{{document}}"
         );
-        let extracted = extract_arxiv_source_archive(tex.as_bytes()).unwrap();
-        assert!(extracted.markdown.contains("TailToken"));
+        let markdown = extract_arxiv_source_archive(tex.as_bytes())
+            .unwrap()
+            .body
+            .unwrap();
+        assert!(markdown.contains("TailToken"));
     }
 
     #[test]
@@ -1309,10 +1316,13 @@ mod tests {
         let tex = format!(
             r"\documentclass{{article}}\begin{{document}}Price $5 and \section{{Cost is $5}}\vspace 1em {padding} \section{{Methods}} Formula \[E = mc^2\] and \textbf{{bold}}.\end{{document}}"
         );
-        let extracted = extract_arxiv_source_archive(tex.as_bytes()).unwrap();
-        assert!(extracted.markdown.contains("## Methods"));
-        assert!(extracted.markdown.contains("E = mc^2"));
-        assert!(extracted.markdown.contains("**bold**"));
+        let markdown = extract_arxiv_source_archive(tex.as_bytes())
+            .unwrap()
+            .body
+            .unwrap();
+        assert!(markdown.contains("## Methods"));
+        assert!(markdown.contains("E = mc^2"));
+        assert!(markdown.contains("**bold**"));
     }
 
     #[test]
@@ -1323,8 +1333,11 @@ mod tests {
         let tex = format!(
             r"\documentclass{{article}}\begin{{document}}{repeated_inputs} {nested_brackets} {nested_text}\end{{document}}"
         );
-        let extracted = extract_arxiv_source_archive(tex.as_bytes()).unwrap();
-        assert!(extracted.markdown.contains("DeepLeaf"));
+        let markdown = extract_arxiv_source_archive(tex.as_bytes())
+            .unwrap()
+            .body
+            .unwrap();
+        assert!(markdown.contains("DeepLeaf"));
     }
 
     #[test]
@@ -1362,8 +1375,11 @@ mod tests {
                 "\\documentclass{{article}}\\begin{{document}}\\input{{{huge_target}}}VisibleTail\\end{{document}}"
             ),
         );
-        let extracted = flatten_and_convert_tex(&single, "main.tex").unwrap();
-        assert!(extracted.markdown.contains("VisibleTail"));
+        let markdown = flatten_and_convert_tex(&single, "main.tex")
+            .unwrap()
+            .body
+            .unwrap();
+        assert!(markdown.contains("VisibleTail"));
     }
 
     #[test]

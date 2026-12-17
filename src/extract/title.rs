@@ -1,17 +1,30 @@
-//! Document title extraction from YAML frontmatter, PEP/RFC-822 headers, Markdown H1, and RST titles.
+//! Pass-through text/Markdown normalization and document title heuristics (YAML frontmatter,
+//! PEP/RFC-822 headers, Markdown H1, and RST titles).
 
 use std::ops::ControlFlow;
 
-use super::markdown::{scan_yaml_frontmatter, visit_markdown_headings};
+use super::markdown::{
+    ExtractedText, normalize_markdown_spacing, scan_yaml_frontmatter, visit_markdown_headings,
+};
 use crate::model::sanitize_inline_text;
 
 const MAX_HEADER_SCAN_LINES: usize = 40;
 const MIN_SETEXT_UNDERLINE_LEN: usize = 3;
 const TITLE_HEADER_PREFIX: &str = "title:";
 
-/// Extracts a document title from YAML frontmatter, PEP/RFC-822 headers, Markdown H1, or RST titles.
+/// Normalizes spacing of pass-through Markdown or plain text and detects its title via header and
+/// heading heuristics. Populates `metadata.title` only.
 #[must_use]
-pub fn extract_text_title(text: &str) -> Option<String> {
+pub fn extract_plain_text(raw: &str) -> ExtractedText {
+    let body = normalize_markdown_spacing(raw);
+    if body.is_empty() {
+        return ExtractedText::default();
+    }
+    let title = extract_text_title(&body);
+    ExtractedText::from_title(title, body)
+}
+
+fn extract_text_title(text: &str) -> Option<String> {
     let header_lines: Vec<&str> = text.lines().take(MAX_HEADER_SCAN_LINES + 2).collect();
     extract_yaml_frontmatter_title(&header_lines)
         .or_else(|| extract_pep_header_title(&header_lines))
@@ -78,6 +91,9 @@ fn extract_pep_header_title(lines: &[&str]) -> Option<String> {
 }
 
 fn extract_markdown_h1_title(markdown: &str) -> Option<String> {
+    if !markdown.contains('#') {
+        return None;
+    }
     let mut title = None;
     let _ = visit_markdown_headings(markdown, |parsed| {
         // Restrict fallback H1 title extraction to ATX `#` headings so PEP/RST `===` documents
@@ -250,5 +266,19 @@ mod tests {
             Some("Alpha Beta")
         );
         assert_eq!(extract_markdown_h1_title("# C#").as_deref(), Some("C#"));
+    }
+
+    #[test]
+    fn extract_plain_text_normalizes_spacing_and_maps_empty_body_to_none() {
+        let raw = ["", "# Hello", "", "", "World   ", ""].join("\r\n");
+        let extracted = extract_plain_text(&raw);
+        let empty = extract_plain_text("   \r\n\t\n");
+
+        assert_eq!(extracted.metadata.title.as_deref(), Some("Hello"));
+        assert_eq!(
+            extracted.body.as_deref(),
+            Some(["# Hello", "", "World"].join("\n").as_str())
+        );
+        assert_eq!(empty, ExtractedText::default());
     }
 }

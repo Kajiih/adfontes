@@ -11,11 +11,10 @@ mod rfcxml;
 mod safe;
 
 use self::inline::collect_inline_xml_text;
-pub use self::jats::JatsExtraction;
 use self::jats::extract_jats_from_document;
 use self::rfcxml::extract_rfc_from_document;
 use self::safe::{XML_FORMAT_LABEL, parse_safe_xml};
-use super::markdown::ExtractedText;
+use super::markdown::{ExtractedText, FrontMatter};
 use crate::model::AdfontesError;
 
 const TAG_ARTICLE: &str = "article";
@@ -28,14 +27,8 @@ const TAG_AUTHOR: &str = "author";
 /// Bibliographic metadata parsed from an `export.arxiv.org/api/query` Atom feed entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArxivAtomEntry {
-    /// Paper title.
-    pub title: Option<String>,
-    /// Ordered author names.
-    pub authors: Vec<String>,
-    /// Publication year from `<published>`.
-    pub year: Option<u16>,
-    /// Abstract from `<summary>`.
-    pub abstract_text: Option<String>,
+    /// Bibliographic front-matter from the `<entry>`.
+    pub metadata: FrontMatter,
     /// Optional journal DOI (`<arxiv:doi>`).
     pub doi: Option<String>,
 }
@@ -43,9 +36,9 @@ pub struct ArxivAtomEntry {
 /// Single-pass extracted XML payload dispatched by root element local name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XmlDocumentExtraction {
-    /// NISO JATS `<article>` payload (full text or restricted front-matter metadata).
-    Jats(JatsExtraction),
-    /// IETF RFCXML v3 `<rfc>` document.
+    /// NISO JATS `<article>` payload (`body: None` indicates a restricted or missing `<body>`).
+    Jats(ExtractedText),
+    /// IETF `RFCXML` v3 `<rfc>` document.
     Rfc(ExtractedText),
     /// Valid XML document whose root element is neither `<article>` nor `<rfc>`.
     UnsupportedRoot,
@@ -68,18 +61,20 @@ pub fn extract_xml_document(xml: &str) -> Result<XmlDocumentExtraction, Adfontes
     Ok(extracted)
 }
 
-/// Parses a NISO JATS XML document into normalized Markdown or [`JatsExtraction::BodyRestricted`].
+/// Parses a NISO JATS XML document into [`ExtractedText`] (`body: None` when `<body>` is absent
+/// or empty, indicating restricted full text).
 ///
 /// # Errors
 ///
 /// Returns [`AdfontesError::SafetyBlock`] on forbidden DTD/entity payloads, or
 /// [`AdfontesError::Extraction`] on malformed XML or node-limit violations.
-pub fn extract_jats_xml(xml: &str) -> Result<JatsExtraction, AdfontesError> {
+pub fn extract_jats_xml(xml: &str) -> Result<ExtractedText, AdfontesError> {
     let document = parse_safe_xml(xml)?;
     Ok(extract_jats_from_document(&document))
 }
 
-/// Parses an IETF RFCXML v3 (`rfc<N>.xml`) specification into normalized Markdown.
+/// Parses an IETF `RFCXML` v3 (`rfc<N>.xml`) specification into normalized Markdown. Populates
+/// `metadata.title` only.
 ///
 /// # Errors
 ///
@@ -174,10 +169,12 @@ pub fn parse_arxiv_atom_feed(xml: &str) -> Result<ArxivAtomEntry, AdfontesError>
         .filter(|text| !text.is_empty());
 
     Ok(ArxivAtomEntry {
-        title,
-        authors,
-        year,
-        abstract_text,
+        metadata: FrontMatter {
+            title,
+            authors,
+            year,
+            abstract_text,
+        },
         doi,
     })
 }
@@ -203,10 +200,12 @@ mod tests {
             </feed>
         "#};
         let expected = ArxivAtomEntry {
-            title: Some("Error".to_owned()),
-            authors: vec!["Ada Lovelace".to_owned()],
-            year: Some(2024),
-            abstract_text: Some("Real paper titled Error.".to_owned()),
+            metadata: FrontMatter {
+                title: Some("Error".to_owned()),
+                authors: vec!["Ada Lovelace".to_owned()],
+                year: Some(2024),
+                abstract_text: Some("Real paper titled Error.".to_owned()),
+            },
             doi: Some("10.1000/test".to_owned()),
         };
         assert_eq!(parse_arxiv_atom_feed(atom_ok).unwrap(), expected);
@@ -241,11 +240,11 @@ mod tests {
 
         assert!(matches!(
             jats,
-            XmlDocumentExtraction::Jats(JatsExtraction::FullText { .. })
+            XmlDocumentExtraction::Jats(ExtractedText { body: Some(_), .. })
         ));
         assert!(matches!(
             ns_jats,
-            XmlDocumentExtraction::Jats(JatsExtraction::BodyRestricted { .. })
+            XmlDocumentExtraction::Jats(ExtractedText { body: None, .. })
         ));
         assert!(matches!(rfc, XmlDocumentExtraction::Rfc(_)));
         assert_eq!(other, XmlDocumentExtraction::UnsupportedRoot);

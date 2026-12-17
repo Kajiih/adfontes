@@ -4,8 +4,8 @@
 //! frontier-state dependencies.
 
 use crate::extract::{
-    JatsExtraction, XmlDocumentExtraction, extract_html_to_markdown, extract_markdown_toc,
-    extract_text_title, extract_xml_document, normalize_markdown_spacing,
+    XmlDocumentExtraction, extract_html_to_markdown, extract_markdown_toc, extract_plain_text,
+    extract_xml_document,
 };
 use crate::model::{
     AdfontesError, ExtractedDocument, ExtractedPayload, HttpUrl, RecoverableError, TextFormat,
@@ -107,14 +107,13 @@ pub(super) fn dispatch_http_response(
     if is_markdown_mime(&mime)
         || (is_plain_text_mime(&mime) && looks_like_markdown_path(response.final_url.path()))
     {
-        let text = response.decode_text();
-        let markdown = normalize_markdown_spacing(&text);
-        metadata.title = extract_text_title(&markdown);
+        let extracted = extract_plain_text(&response.decode_text());
+        metadata.title = extracted.metadata.title;
         return Ok(ExtractedDocument {
             metadata,
             payload: ExtractedPayload::FullText {
                 format: TextFormat::Markdown,
-                markdown,
+                markdown: extracted.body.unwrap_or_default(),
             },
             raw_bytes_fetched: raw_len,
         });
@@ -122,8 +121,8 @@ pub(super) fn dispatch_http_response(
 
     if is_html_mime(&mime) {
         let extracted = extract_html_to_markdown(&response.decode_text())?;
-        metadata.title = extracted.title;
-        if extracted.markdown.trim().is_empty() {
+        metadata.title = extracted.metadata.title;
+        let Some(markdown) = extracted.body else {
             return Ok(ExtractedDocument {
                 metadata,
                 payload: ExtractedPayload::MetadataOnly {
@@ -133,26 +132,25 @@ pub(super) fn dispatch_http_response(
                 },
                 raw_bytes_fetched: raw_len,
             });
-        }
+        };
         return Ok(ExtractedDocument {
             metadata,
             payload: ExtractedPayload::FullText {
                 format: TextFormat::Html,
-                markdown: extracted.markdown,
+                markdown,
             },
             raw_bytes_fetched: raw_len,
         });
     }
 
     if is_plain_text_mime(&mime) {
-        let text = response.decode_text();
-        let normalized = normalize_markdown_spacing(&text);
-        metadata.title = extract_text_title(&normalized);
+        let extracted = extract_plain_text(&response.decode_text());
+        metadata.title = extracted.metadata.title;
         return Ok(ExtractedDocument {
             metadata,
             payload: ExtractedPayload::FullText {
                 format: TextFormat::PlainText,
-                markdown: normalized,
+                markdown: extracted.body.unwrap_or_default(),
             },
             raw_bytes_fetched: raw_len,
         });
@@ -183,10 +181,13 @@ pub(super) fn extract_oa_landing_response(
 ) -> Result<Option<LandingFullText>, AdfontesError> {
     let mime = resp.mime_type();
     if is_markdown_mime(&mime) {
-        let markdown = normalize_markdown_spacing(&resp.decode_text());
-        if markdown.len() >= MIN_FULLTEXT_CHARS {
+        let extracted = extract_plain_text(&resp.decode_text());
+        if let Some(markdown) = extracted.body
+            && markdown.len() >= MIN_FULLTEXT_CHARS
+        {
             return Ok(Some(LandingFullText {
                 format: TextFormat::Markdown,
+                // Leave `title` unset for OA landing Markdown rather than inferring one from body headings.
                 title: None,
                 markdown,
                 source_url: resp.final_url,
@@ -195,11 +196,13 @@ pub(super) fn extract_oa_landing_response(
         }
     } else if is_html_mime(&mime) {
         let extracted = extract_html_to_markdown(&resp.decode_text())?;
-        if is_substantive_oa_html(&extracted.markdown) {
+        if let Some(markdown) = extracted.body
+            && is_substantive_oa_html(&markdown)
+        {
             return Ok(Some(LandingFullText {
                 format: TextFormat::Html,
-                title: extracted.title,
-                markdown: extracted.markdown,
+                title: extracted.metadata.title,
+                markdown,
                 source_url: resp.final_url,
                 raw_bytes_fetched: resp.body.len(),
             }));
@@ -235,21 +238,20 @@ pub(super) fn extract_arxiv_html_response(
             other => return Err(other.into()),
         },
     };
-    if extracted.markdown.len() < MAX_ARXIV_STUB_CHECK_LEN
-        && looks_like_arxiv_no_html_stub(&extracted.markdown)
-    {
+    let markdown = extracted.body.unwrap_or_default();
+    if markdown.len() < MAX_ARXIV_STUB_CHECK_LEN && looks_like_arxiv_no_html_stub(&markdown) {
         return Ok(ArxivHtmlOutcome::Skipped(
             "HTML unavailable notice".to_owned(),
         ));
     }
-    if extracted.markdown.len() < MIN_FULLTEXT_CHARS {
+    if markdown.len() < MIN_FULLTEXT_CHARS {
         return Ok(ArxivHtmlOutcome::Skipped(
             "extracted body too short".to_owned(),
         ));
     }
     Ok(ArxivHtmlOutcome::Extracted(ArxivHtmlText {
-        title: extracted.title,
-        markdown: extracted.markdown,
+        title: extracted.metadata.title,
+        markdown,
         source_url: resp.final_url,
         raw_bytes_fetched: resp.body.len(),
     }))
@@ -301,56 +303,41 @@ fn try_dispatch_xml_response(
     let xml = response.decode_text();
     let mut metadata = base_metadata.clone();
     match extract_xml_document(&xml)? {
-        XmlDocumentExtraction::Jats(JatsExtraction::FullText {
-            title,
-            authors,
-            year,
-            abstract_text,
-            markdown,
-        }) => {
-            metadata.title = title;
-            metadata.authors = authors;
-            metadata.year = year;
-            metadata.abstract_text = abstract_text;
+        XmlDocumentExtraction::Jats(extracted) => {
+            metadata.title = extracted.metadata.title;
+            metadata.authors = extracted.metadata.authors;
+            metadata.year = extracted.metadata.year;
+            metadata.abstract_text = extracted.metadata.abstract_text;
+            let payload = extracted.body.map_or(
+                ExtractedPayload::MetadataOnly {
+                    reason: UnavailableReason::BodyRestricted,
+                },
+                |markdown| ExtractedPayload::FullText {
+                    format: TextFormat::JatsXml,
+                    markdown,
+                },
+            );
+            Ok(Some(ExtractedDocument {
+                metadata,
+                payload,
+                raw_bytes_fetched: raw_len,
+            }))
+        }
+        XmlDocumentExtraction::Rfc(extracted) => {
+            let Some(markdown) = extracted.body else {
+                return Ok(None);
+            };
+            metadata.title = extracted.metadata.title;
             Ok(Some(ExtractedDocument {
                 metadata,
                 payload: ExtractedPayload::FullText {
-                    format: TextFormat::JatsXml,
+                    format: TextFormat::RfcXml,
                     markdown,
                 },
                 raw_bytes_fetched: raw_len,
             }))
         }
-        XmlDocumentExtraction::Jats(JatsExtraction::BodyRestricted {
-            title,
-            authors,
-            year,
-            abstract_text,
-        }) => {
-            metadata.title = title;
-            metadata.authors = authors;
-            metadata.year = year;
-            metadata.abstract_text = abstract_text;
-            Ok(Some(ExtractedDocument {
-                metadata,
-                payload: ExtractedPayload::MetadataOnly {
-                    reason: UnavailableReason::BodyRestricted,
-                },
-                raw_bytes_fetched: raw_len,
-            }))
-        }
-        XmlDocumentExtraction::Rfc(extracted) if !extracted.markdown.is_empty() => {
-            metadata.title = extracted.title;
-            Ok(Some(ExtractedDocument {
-                metadata,
-                payload: ExtractedPayload::FullText {
-                    format: TextFormat::RfcXml,
-                    markdown: extracted.markdown,
-                },
-                raw_bytes_fetched: raw_len,
-            }))
-        }
-        XmlDocumentExtraction::Rfc(_) | XmlDocumentExtraction::UnsupportedRoot => Ok(None),
+        XmlDocumentExtraction::UnsupportedRoot => Ok(None),
     }
 }
 

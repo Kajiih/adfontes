@@ -65,7 +65,8 @@ const BLOCK_NEWLINE_TAGS: &[&str] = &[
     "dd",
 ];
 
-/// Extracts clean, math-preserving Markdown and document title from raw HTML5.
+/// Extracts clean, math-preserving Markdown and document title from raw `HTML5`. Populates
+/// `metadata.title` only.
 ///
 /// Enforces incremental DOM nesting-depth (`512` levels), node-count (`1,000,000` nodes), and
 /// cumulative attribute-count (`2,000,000` attributes) limits during `html5ever` parsing so
@@ -125,19 +126,13 @@ fn extract_html_with_limits(
     let visible_root = VisibleElement::from_document(&document);
     let title = extract_html_title(&document, visible_root);
     let Some(root_element) = visible_root.map(select_content_root) else {
-        return Ok(ExtractedText {
-            title,
-            markdown: String::new(),
-        });
+        return Ok(ExtractedText::from_title(title, String::new()));
     };
 
     let mut state = HtmlRenderState::new();
     root_element.walk_subtree(&mut state);
 
-    Ok(ExtractedText {
-        title,
-        markdown: state.into_output(),
-    })
+    Ok(ExtractedText::from_title(title, state.into_output()))
 }
 
 struct FragmentCleaner {
@@ -971,7 +966,7 @@ mod tests {
             </article>
         "#};
         let extracted = extract_html_to_markdown(html).unwrap();
-        insta::assert_snapshot!(extracted.markdown, @r"
+        insta::assert_snapshot!(extracted.body.unwrap(), @r"
         KaTeX: $\alpha + \beta$
 
         MathJax2: $f(x) = x^2$
@@ -996,7 +991,7 @@ mod tests {
             </article>
         "#};
         let extracted = extract_html_to_markdown(html).unwrap();
-        insta::assert_snapshot!(extracted.markdown, @r"
+        insta::assert_snapshot!(extracted.body.unwrap(), @r"
         $$
         \mathrm{SE} = \sqrt{\mathrm{Var}/n} \quad (4)
         $$
@@ -1071,6 +1066,7 @@ mod tests {
             style = style
         );
         let extracted = extract_html_to_markdown(&html).unwrap();
+        let markdown = extracted.body.unwrap();
         let leaked: Vec<&str> = [
             "HIDDEN TITLE",
             "HIDDEN ROOT",
@@ -1083,11 +1079,11 @@ mod tests {
             "secret",
         ]
         .into_iter()
-        .filter(|needle| extracted.markdown.contains(needle))
+        .filter(|needle| markdown.contains(needle))
         .collect();
-        assert_eq!(extracted.title.as_deref(), Some("Visible Title"));
-        assert!(extracted.markdown.contains("Visible"));
-        assert!(extracted.markdown.contains("| OK |"));
+        assert_eq!(extracted.metadata.title.as_deref(), Some("Visible Title"));
+        assert!(markdown.contains("Visible"));
+        assert!(markdown.contains("| OK |"));
         assert!(leaked.is_empty(), "leaked {leaked:?} for style {style}");
     }
 
@@ -1103,7 +1099,7 @@ mod tests {
             </body>
         "};
         let extracted = extract_html_to_markdown(html).unwrap();
-        insta::assert_snapshot!(extracted.markdown, @"
+        insta::assert_snapshot!(extracted.body.unwrap(), @"
         # Full Research Paper
 
         This is the actual body of the engineering paper with full derivations and results.
@@ -1129,7 +1125,7 @@ mod tests {
             </article>
         "};
         let extracted = extract_html_to_markdown(html).unwrap();
-        insta::assert_snapshot!(extracted.markdown, @r"
+        insta::assert_snapshot!(extracted.body.unwrap(), @r"
         | Metric | Value |
         | --- | --- |
         | Row 1 | 10 |
@@ -1152,7 +1148,7 @@ mod tests {
             </article>
         "#};
         let extracted = extract_html_to_markdown(html).unwrap();
-        insta::assert_snapshot!(extracted.markdown, @r#"
+        insta::assert_snapshot!(extracted.body.unwrap(), @r#"
         > Line one.
         >
         > Line two.
@@ -1177,26 +1173,18 @@ mod tests {
               </p>
             </article>
         "#};
-        let extracted = extract_html_to_markdown(html).unwrap();
-        assert!(
-            extracted
-                .markdown
-                .contains("[Safe](https://example.com/a%29%20[evil]%28https://x.test)")
-        );
-        assert!(
-            extracted
-                .markdown
-                .contains("[Slash](https://example.com/p%5C)")
-        );
-        assert!(!extracted.markdown.contains("file:///etc/passwd"));
-        assert!(!extracted.markdown.contains("alert(1)"));
+        let markdown = extract_html_to_markdown(html).unwrap().body.unwrap();
+        assert!(markdown.contains("[Safe](https://example.com/a%29%20[evil]%28https://x.test)"));
+        assert!(markdown.contains("[Slash](https://example.com/p%5C)"));
+        assert!(!markdown.contains("file:///etc/passwd"));
+        assert!(!markdown.contains("alert(1)"));
     }
 
     #[test]
     fn handles_deeply_nested_dom_without_stack_overflow() {
         let html = build_nested_divs(500, "<p>Deep Leaf Content</p>");
         let extracted = extract_html_to_markdown(&html).unwrap();
-        assert_eq!(extracted.markdown, "Deep Leaf Content");
+        assert_eq!(extracted.body.as_deref(), Some("Deep Leaf Content"));
     }
 
     #[test]
@@ -1205,7 +1193,7 @@ mod tests {
         let close = "</td></tr></table>".repeat(120);
         let html = format!("<article>{open}TableLeaf{close}</article>");
         let extracted = extract_html_to_markdown(&html).unwrap();
-        assert!(extracted.markdown.contains("TableLeaf"));
+        assert!(extracted.body.as_deref().unwrap().contains("TableLeaf"));
     }
 
     #[test]
@@ -1214,8 +1202,9 @@ mod tests {
         let close = "</blockquote>".repeat(400);
         let html = format!("<article>{open}<p>Quoted</p>{close}</article>");
         let extracted = extract_html_to_markdown(&html).unwrap();
-        assert!(extracted.markdown.contains("Quoted"));
-        assert!(!extracted.markdown.contains("> > > > > > > > >"));
+        let markdown = extracted.body.unwrap();
+        assert!(markdown.contains("Quoted"));
+        assert!(!markdown.contains("> > > > > > > > >"));
     }
 
     #[test]
@@ -1224,16 +1213,15 @@ mod tests {
         let items = "<li>Item</li>".repeat(2_000);
         let close = "</ul>".repeat(400);
         let html = format!("<article>{open}{items}{close}</article>");
-        let extracted = extract_html_to_markdown(&html).unwrap();
-        let max_indent = extracted
-            .markdown
+        let markdown = extract_html_to_markdown(&html).unwrap().body.unwrap();
+        let max_indent = markdown
             .lines()
             .map(|line| line.bytes().take_while(|&byte| byte == b' ').count())
             .max()
             .unwrap_or(0);
-        assert!(extracted.markdown.contains("- Item"));
+        assert!(markdown.contains("- Item"));
         assert_eq!(max_indent, MAX_LIST_INDENT_DEPTH * 2);
-        assert!(extracted.markdown.len() < 80_000);
+        assert!(markdown.len() < 80_000);
     }
 
     #[test]
@@ -1241,12 +1229,11 @@ mod tests {
         let wide_header = "<th>H</th>".repeat(1_000);
         let narrow_rows = "<tr><td>v</td></tr>".repeat(4_000);
         let html = format!("<article><table><tr>{wide_header}</tr>{narrow_rows}</table></article>");
-        let extracted = extract_html_to_markdown(&html).unwrap();
-        assert!(extracted.markdown.len() < 40_000);
-        assert!(extracted.markdown.contains("| v |"));
+        let markdown = extract_html_to_markdown(&html).unwrap().body.unwrap();
+        assert!(markdown.len() < 40_000);
+        assert!(markdown.contains("| v |"));
         assert_eq!(
-            extracted
-                .markdown
+            markdown
                 .lines()
                 .find(|line| line.starts_with("| --- |"))
                 .map_or(0, |line| line.matches(" --- |").count()),
@@ -1272,11 +1259,11 @@ mod tests {
               </mjx-container>
             </article>
         "#};
-        let extracted = extract_html_to_markdown(html).unwrap();
-        assert!(extracted.markdown.contains("$a + b$"));
-        assert!(extracted.markdown.contains("$c + d$"));
-        assert!(extracted.markdown.contains("$e + f$"));
-        assert!(!extracted.markdown.contains("INJECT_"));
+        let markdown = extract_html_to_markdown(html).unwrap().body.unwrap();
+        assert!(markdown.contains("$a + b$"));
+        assert!(markdown.contains("$c + d$"));
+        assert!(markdown.contains("$e + f$"));
+        assert!(!markdown.contains("INJECT_"));
     }
 
     #[test]
@@ -1295,8 +1282,8 @@ mod tests {
             "<html><body>{nested_svg_titles}<article>{nested_mml}<p>VisibleBody</p></article><title>Real Title</title></body></html>"
         );
         let extracted = extract_html_to_markdown(&html).unwrap();
-        assert_eq!(extracted.title.as_deref(), Some("Real Title"));
-        assert!(extracted.markdown.contains("VisibleBody"));
+        assert_eq!(extracted.metadata.title.as_deref(), Some("Real Title"));
+        assert!(extracted.body.as_deref().unwrap().contains("VisibleBody"));
     }
 
     #[test]
@@ -1305,7 +1292,7 @@ mod tests {
         let close = "</article>".repeat(400);
         let html = format!("<body>{open}<p>ArticleLeaf</p>{close}</body>");
         let extracted = extract_html_to_markdown(&html).unwrap();
-        assert!(extracted.markdown.contains("ArticleLeaf"));
+        assert!(extracted.body.as_deref().unwrap().contains("ArticleLeaf"));
     }
 
     #[test]
@@ -1323,9 +1310,9 @@ mod tests {
         let html = format!(
             "<article>{empty_h1s}{katex}<d-math>x + <script>INJECT_SCRIPT</script>1</d-math></article>"
         );
-        let extracted = extract_html_to_markdown(&html).unwrap();
-        assert!(extracted.markdown.contains("Leaf"));
-        assert!(!extracted.markdown.contains("INJECT_SCRIPT"));
+        let markdown = extract_html_to_markdown(&html).unwrap().body.unwrap();
+        assert!(markdown.contains("Leaf"));
+        assert!(!markdown.contains("INJECT_SCRIPT"));
     }
 
     #[test]
@@ -1341,7 +1328,7 @@ mod tests {
         let over_limit_error = extract_html_to_markdown(&over_limit).unwrap_err();
         let spoof_error = extract_html_to_markdown(&spoofed).unwrap_err();
 
-        assert_eq!(extracted.markdown, "ExactLimit");
+        assert_eq!(extracted.body.as_deref(), Some("ExactLimit"));
         assert!(matches!(
             over_limit_error,
             AdfontesError::Extraction {
@@ -1394,7 +1381,14 @@ mod tests {
         let amplification_error = extract_html_with_limits(&amplified, limits).unwrap_err();
         let flood_error = extract_html_with_limits(&flood, limits).unwrap_err();
 
-        assert!(below_result.unwrap().markdown.contains("Tail"));
+        assert!(
+            below_result
+                .unwrap()
+                .body
+                .as_deref()
+                .unwrap()
+                .contains("Tail")
+        );
         assert!(matches!(
             amplification_error,
             AdfontesError::Extraction {
@@ -1426,7 +1420,7 @@ mod tests {
         let below_result = extract_html_with_limits(&below_limit, limits).unwrap();
         let over_limit_error = extract_html_with_limits(&over_limit, limits).unwrap_err();
 
-        assert!(below_result.markdown.contains('x'));
+        assert!(below_result.body.as_deref().unwrap().contains('x'));
         assert!(matches!(
             over_limit_error,
             AdfontesError::Extraction {
@@ -1461,8 +1455,8 @@ mod tests {
         let at_limit_result = extract_html_to_markdown(&template_at_limit).unwrap();
         let over_limit_error = extract_html_to_markdown(&template_over_limit).unwrap_err();
 
-        assert_eq!(entities_result.markdown, "Visible");
-        assert_eq!(at_limit_result.markdown, "Inside");
+        assert_eq!(entities_result.body.as_deref(), Some("Visible"));
+        assert_eq!(at_limit_result.body.as_deref(), Some("Inside"));
         assert!(matches!(
             over_limit_error,
             AdfontesError::Extraction {
@@ -1501,7 +1495,7 @@ mod tests {
         let after_error = extract_html_with_limits(&after_reparent, reparent_limits).unwrap_err();
         let tokens_result = extract_html_to_markdown(&post_reparent_tokens).unwrap();
 
-        assert!(before_result.markdown.contains("inner"));
+        assert!(before_result.body.as_deref().unwrap().contains("inner"));
         assert!(matches!(
             after_error,
             AdfontesError::Extraction {
@@ -1509,7 +1503,7 @@ mod tests {
                 ref detail,
             } if detail.contains("23-level")
         ));
-        assert!(tokens_result.markdown.starts_with("Done"));
+        assert!(tokens_result.body.as_deref().unwrap().starts_with("Done"));
     }
 
     #[test]
@@ -1523,7 +1517,9 @@ mod tests {
         let extracted = extract_html_to_markdown(&html).unwrap();
         assert!(
             extracted
-                .markdown
+                .body
+                .as_deref()
+                .unwrap()
                 .contains("a∑ split & **bold** across boundary")
         );
     }
@@ -1581,7 +1577,7 @@ mod tests {
     fn honors_html_ordered_list_start_attribute(#[case] list_html: &str, #[case] expected: &str) {
         let html = format!("<article>{list_html}</article>");
         let extracted = extract_html_to_markdown(&html).unwrap();
-        assert_eq!(extracted.markdown, expected);
+        assert_eq!(extracted.body.as_deref(), Some(expected));
     }
 
     #[rstest]
@@ -1635,7 +1631,7 @@ mod tests {
     ) {
         let html = format!("<article>{body_html}</article>");
         let extracted = extract_html_to_markdown(&html).unwrap();
-        assert_eq!(extracted.markdown, expected);
+        assert_eq!(extracted.body.as_deref(), Some(expected));
     }
 
     #[test]
@@ -1643,8 +1639,8 @@ mod tests {
         let table_html = "<article><table><tr><th>H</th></tr><tr><td>-</td></tr><tr><td>1. x</td></tr><tr><td># 1</td></tr></table></article>";
         let prose_html = "<article><p># fake</p><p>Title<br>===</p><p>```</p><h2>Real Heading</h2><p>---</p><p>Body</p></article>";
 
-        let table_md = extract_html_to_markdown(table_html).unwrap().markdown;
-        let prose_md = extract_html_to_markdown(prose_html).unwrap().markdown;
+        let table_md = extract_html_to_markdown(table_html).unwrap().body.unwrap();
+        let prose_md = extract_html_to_markdown(prose_html).unwrap().body.unwrap();
         let headings: Vec<String> = crate::extract::extract_markdown_toc(&prose_md)
             .into_iter()
             .map(|entry| entry.heading)
@@ -1670,15 +1666,24 @@ mod tests {
         let script_extracted = extract_html_to_markdown(skipped_script).unwrap();
         let lang_extracted = extract_html_to_markdown(hidden_lang).unwrap();
 
+        assert_eq!(hidden_extracted, ExtractedText::default());
         assert_eq!(
-            hidden_extracted,
-            ExtractedText {
-                title: None,
-                markdown: String::new(),
-            }
+            hidden_title_extracted.metadata.title.as_deref(),
+            Some("Meta")
         );
-        assert_eq!(hidden_title_extracted.title.as_deref(), Some("Meta"));
-        assert_eq!(script_extracted.markdown, "Ok");
-        assert!(lang_extracted.markdown.starts_with("```rust\n"));
+        assert_eq!(script_extracted.body.as_deref(), Some("Ok"));
+        assert!(
+            lang_extracted
+                .body
+                .as_deref()
+                .unwrap()
+                .starts_with("```rust\n")
+        );
+    }
+
+    #[test]
+    fn maps_nbsp_only_html_body_to_none() {
+        let extracted = extract_html_to_markdown("<article><p>\u{00A0}</p></article>").unwrap();
+        assert_eq!(extracted, ExtractedText::default());
     }
 }

@@ -7,7 +7,7 @@ use std::ops::{ControlFlow, Range};
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
-use crate::model::sanitize_inline_text;
+use crate::model::{WorkMetadata, sanitize_inline_text};
 
 const MAX_FRONTMATTER_LINES: usize = 40;
 const MIN_FENCE_LEN: usize = 3;
@@ -25,13 +25,71 @@ const YAML_FRONTMATTER_END_DOTS: &str = "...";
 pub(super) const MAX_GFM_TABLE_COLUMNS: usize = 128;
 pub(super) const MAX_LIST_INDENT_DEPTH: usize = 8;
 
-/// Normalized full-text Markdown alongside an optional extracted document title.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtractedText {
-    /// Extracted title when detected in document metadata or headings.
+/// Bibliographic front-matter parsed from a document or metadata feed entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrontMatter {
+    /// Document title when present in metadata or headings.
     pub title: Option<String>,
-    /// Clean UTF-8 Markdown or plain text body.
-    pub markdown: String,
+    /// Ordered author display names.
+    pub authors: Vec<String>,
+    /// Publication or preprint year.
+    pub year: Option<u16>,
+    /// Extracted abstract text.
+    pub abstract_text: Option<String>,
+}
+
+impl From<FrontMatter> for WorkMetadata {
+    fn from(front: FrontMatter) -> Self {
+        Self {
+            title: front.title,
+            authors: front.authors,
+            year: front.year,
+            abstract_text: front.abstract_text,
+            ..Self::default()
+        }
+    }
+}
+
+/// Unified output of every document extractor: bibliographic metadata plus an optional body
+/// (Markdown or plain text).
+///
+/// Extract constructors map empty strings (after normalization) to `None`; this is a constructor
+/// contract rather than a type-level invariant. `normalize_markdown_spacing` strips only ASCII
+/// `' '` and `'\t'` trailing whitespace, so non-ASCII whitespace-only plain-text inputs remain
+/// `Some`, whereas HTML, JATS, and `RFCXML` collapse Unicode whitespace beforehand. Callers
+/// interpret `None` according to the format they requested (for example, a restricted or missing
+/// JATS `<body>` versus an empty HTML page or `RFCXML` document).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtractedText {
+    /// Extracted bibliographic metadata (non-JATS document extractors populate `title` only).
+    pub metadata: FrontMatter,
+    /// Normalized UTF-8 Markdown or plain-text body, or `None` when empty or restricted.
+    pub body: Option<String>,
+}
+
+impl ExtractedText {
+    /// Constructs an extraction from full bibliographic front-matter and an optional body, mapping
+    /// an empty string to `None`.
+    #[must_use]
+    pub(super) fn from_parts(metadata: FrontMatter, body: Option<String>) -> Self {
+        Self {
+            metadata,
+            body: body.filter(|text| !text.is_empty()),
+        }
+    }
+
+    /// Constructs an extraction from an optional title and a body, mapping an empty string to
+    /// `None`.
+    #[must_use]
+    pub(super) fn from_title(title: Option<String>, body: String) -> Self {
+        Self::from_parts(
+            FrontMatter {
+                title,
+                ..FrontMatter::default()
+            },
+            Some(body),
+        )
+    }
 }
 
 /// Line-numbered Markdown heading entry in a document's Table of Contents.
@@ -45,53 +103,6 @@ pub struct TocEntry {
     pub start_line: NonZeroUsize,
     /// 1-indexed inclusive end line of the section in the document.
     pub end_line: NonZeroUsize,
-}
-
-/// Normalizes line endings, strips trailing horizontal whitespace, and collapses excessive blank
-/// lines outside `CommonMark` fenced code blocks.
-#[must_use]
-pub fn normalize_markdown_spacing(raw: &str) -> String {
-    let unified = normalize_line_endings(raw);
-    let fence_ranges = collect_fenced_code_ranges(&unified);
-    let mut result = String::with_capacity(unified.len());
-    let mut consecutive_blanks: usize = 0;
-    let mut line_start: usize = 0;
-    let mut fence_idx: usize = 0;
-
-    for line in unified.split('\n') {
-        while fence_ranges
-            .get(fence_idx)
-            .is_some_and(|range| line_start >= range.end)
-        {
-            fence_idx += 1;
-        }
-        let in_fence = fence_ranges
-            .get(fence_idx)
-            .is_some_and(|range| line_start >= range.start && line_start < range.end);
-        let trimmed_end = line.trim_end_matches([' ', '\t']);
-        line_start = line_start.saturating_add(line.len()).saturating_add(1);
-
-        if !in_fence && trimmed_end.is_empty() {
-            if result.is_empty() {
-                continue;
-            }
-            consecutive_blanks += 1;
-            if consecutive_blanks <= 1 {
-                result.push('\n');
-            }
-            continue;
-        }
-        consecutive_blanks = 0;
-        if !result.is_empty() {
-            result.push('\n');
-        }
-        result.push_str(trimmed_end);
-    }
-
-    while result.ends_with('\n') {
-        result.pop();
-    }
-    result
 }
 
 /// Extracts a `CommonMark` 1-indexed line-ranged Markdown Table of Contents via `pulldown_cmark`.
@@ -137,6 +148,53 @@ pub fn extract_markdown_toc(markdown: &str) -> Vec<TocEntry> {
         }
     }
     entries
+}
+
+/// Normalizes line endings, strips trailing horizontal ASCII whitespace, and collapses excessive
+/// blank lines outside `CommonMark` fenced code blocks.
+#[must_use]
+pub(super) fn normalize_markdown_spacing(raw: &str) -> String {
+    let unified = normalize_line_endings(raw);
+    let fence_ranges = collect_fenced_code_ranges(&unified);
+    let mut result = String::with_capacity(unified.len());
+    let mut consecutive_blanks: usize = 0;
+    let mut line_start: usize = 0;
+    let mut fence_idx: usize = 0;
+
+    for line in unified.split('\n') {
+        while fence_ranges
+            .get(fence_idx)
+            .is_some_and(|range| line_start >= range.end)
+        {
+            fence_idx += 1;
+        }
+        let in_fence = fence_ranges
+            .get(fence_idx)
+            .is_some_and(|range| line_start >= range.start && line_start < range.end);
+        let trimmed_end = line.trim_end_matches([' ', '\t']);
+        line_start = line_start.saturating_add(line.len()).saturating_add(1);
+
+        if !in_fence && trimmed_end.is_empty() {
+            if result.is_empty() {
+                continue;
+            }
+            consecutive_blanks += 1;
+            if consecutive_blanks <= 1 {
+                result.push('\n');
+            }
+            continue;
+        }
+        consecutive_blanks = 0;
+        if !result.is_empty() {
+            result.push('\n');
+        }
+        result.push_str(trimmed_end);
+    }
+
+    while result.ends_with('\n') {
+        result.pop();
+    }
+    result
 }
 
 /// List numbering kind for [`MarkdownWriter::begin_list`].
