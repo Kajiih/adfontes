@@ -21,10 +21,12 @@ mod tests;
 pub use self::config::ResolverConfig;
 use self::config::{fallback_metadata_source_url, initial_caller_source_url};
 use self::content::dispatch_http_response;
-use self::http::{ACCEPT_WEB_PREFERRED, HTTP_OK, ResolveBudget};
+use self::http::{ACCEPT_WEB_PREFERRED, BudgetError, HTTP_OK, ResolveBudget};
 use self::oa_pool::{LandingPoolOutcome, try_oa_landing_pool, try_oa_pdf_pool};
 use self::repositories::expand_frontier_entry;
-use self::session::{DeferredFallback, UnavailableOutcome, UnavailableTrace, WorkResolution};
+use self::session::{
+    BudgetExhaustion, DeferredFallback, UnavailableOutcome, UnavailableTrace, WorkResolution,
+};
 use crate::model::{
     AdfontesError, ExtractedDocument, HttpUrl, ParsedTarget, PayloadSizeLimit, PdfByteLimit,
     RecoverableError, ScholarlyId, UrlHost, classify_known_scholarly_url,
@@ -40,11 +42,13 @@ const GITHUB_BLOB_TAIL_INDEX: usize = 3;
 /// # Errors
 ///
 /// Propagates [`AdfontesError::SafetyBlock`] immediately if any transport, archive, or XML safety
-/// ceiling trips, [`AdfontesError::PayloadTooLarge`] when a direct URL or the only available
-/// open-access PDF exceeds its active byte limit, [`AdfontesError::Extraction`] when a direct-URL
-/// HTML document exceeds DOM nesting, node-count, or attribute-count bounds, or
-/// [`AdfontesError::Transport`] when all upstream endpoints fail without yielding bibliographic
-/// metadata.
+/// ceiling trips, [`AdfontesError::Configuration`] on invalid proxy/client configuration,
+/// [`AdfontesError::PayloadTooLarge`] when a direct URL or the only available open-access PDF
+/// exceeds its active byte limit, [`AdfontesError::Extraction`] when a direct-URL HTML document
+/// exceeds DOM nesting, node-count, or attribute-count bounds, [`AdfontesError::Network`] or
+/// [`AdfontesError::UpstreamStatus`] when a direct-URL request fails or returns a non-200 status,
+/// or [`AdfontesError::NoSourceSucceeded`] when all upstream endpoints fail without yielding
+/// bibliographic metadata (or the request budget expires).
 pub async fn resolve_target(
     target: &ParsedTarget,
     client: &HttpClient,
@@ -68,14 +72,17 @@ async fn resolve_url(
     let response = if let Some(ref raw_github) = initial_raw_github {
         match budget.get(raw_github, Some(ACCEPT_WEB_PREFERRED)).await {
             Ok(resp) if resp.status == HTTP_OK => resp,
-            Err(error) => {
-                propagate_direct_url_fatal(error)?;
-                budget.get(url, Some(ACCEPT_WEB_PREFERRED)).await?
+            Err(BudgetError::Exhausted(kind)) => {
+                return Err(budget_exhausted_url_error(url, kind));
             }
-            Ok(_) => budget.get(url, Some(ACCEPT_WEB_PREFERRED)).await?,
+            Err(BudgetError::Request(error)) => {
+                propagate_direct_url_fatal(error)?;
+                get_direct_url(budget, url).await?
+            }
+            Ok(_) => get_direct_url(budget, url).await?,
         }
     } else {
-        budget.get(url, Some(ACCEPT_WEB_PREFERRED)).await?
+        get_direct_url(budget, url).await?
     };
 
     // Reclassify intermediate and final post-redirect scholarly URLs BEFORE rejecting non-200
@@ -92,24 +99,44 @@ async fn resolve_url(
     {
         match budget.get(&raw_github, Some(ACCEPT_WEB_PREFERRED)).await {
             Ok(raw_resp) if raw_resp.status == HTTP_OK => raw_resp,
-            Err(error) => {
+            Err(BudgetError::Exhausted(_)) | Ok(_) => response,
+            Err(BudgetError::Request(error)) => {
                 propagate_direct_url_fatal(error)?;
                 response
             }
-            Ok(_) => response,
         }
     } else {
         response
     };
 
     if response.status != HTTP_OK {
-        return Err(AdfontesError::Transport {
+        return Err(AdfontesError::UpstreamStatus {
             url: response.final_url.as_str().to_owned(),
-            detail: format!("HTTP {}", response.status),
+            status: response.status,
         });
     }
 
     dispatch_http_response(response)
+}
+
+async fn get_direct_url(
+    budget: &ResolveBudget<'_>,
+    url: &HttpUrl,
+) -> Result<HttpResponse, AdfontesError> {
+    budget
+        .get(url, Some(ACCEPT_WEB_PREFERRED))
+        .await
+        .map_err(|error| match error {
+            BudgetError::Exhausted(kind) => budget_exhausted_url_error(url, kind),
+            BudgetError::Request(request_error) => request_error,
+        })
+}
+
+fn budget_exhausted_url_error(url: &HttpUrl, kind: BudgetExhaustion) -> AdfontesError {
+    AdfontesError::NoSourceSucceeded {
+        target: url.to_string(),
+        detail: kind.detail(),
+    }
 }
 
 /// Rewrites `https://github.com/<owner>/<repo>/blob/<ref>/<path>` to `raw.githubusercontent.com`.
@@ -218,63 +245,17 @@ async fn resolve_work(
             declared_bytes: oversized.declared_bytes,
             limit: PayloadSizeLimit::Pdf(oversized.limit),
         }),
-        UnavailableOutcome::TransportFailed(trace) => {
-            Err(build_caller_transport_error(caller_id, &trace, config))
-        }
+        UnavailableOutcome::Exhausted(trace) => Err(build_no_source_error(caller_id, &trace)),
     }
 }
 
-fn build_caller_transport_error(
-    caller_id: &ScholarlyId,
-    trace: &UnavailableTrace,
-    config: &ResolverConfig,
-) -> AdfontesError {
-    let (url, fallback_prefix, wrap_trace) = match caller_id {
-        ScholarlyId::Arxiv(id) => (
-            format!(
-                "{}/pdf/{}.pdf",
-                config.endpoints.arxiv_org.trim_end_matches('/'),
-                id.as_str()
-            ),
-            "all arXiv retrieval endpoints failed",
-            true,
-        ),
-        ScholarlyId::Doi(doi) => (
-            format!(
-                "{}/{}",
-                config.endpoints.doi_org.trim_end_matches('/'),
-                doi.percent_encoded_path()
-            ),
-            "DOI resolution failed across doi.org and OpenAlex",
-            true,
-        ),
-        ScholarlyId::PmcId(pmcid) => (
-            format!(
-                "{}/webservices/rest/{}/fullTextXML",
-                config.endpoints.europe_pmc.trim_end_matches('/'),
-                pmcid.as_str()
-            ),
-            "Europe PMC returned neither metadata nor fullTextXML",
-            true,
-        ),
-        ScholarlyId::Pmid(pmid) => (
-            format!(
-                "{}/webservices/rest/search?query=EXT_ID:{}%20AND%20SRC:MED&format=json&resultType=core",
-                config.endpoints.europe_pmc.trim_end_matches('/'),
-                pmid.as_str()
-            ),
-            "Europe PMC PMID lookup failed",
-            false,
-        ),
-        ScholarlyId::Rfc(rfc) => (
-            format!(
-                "{}/rfc/rfc{}.txt",
-                config.endpoints.rfc_editor.trim_end_matches('/'),
-                rfc.get()
-            ),
-            "all RFC retrieval endpoints failed",
-            false,
-        ),
+fn build_no_source_error(caller_id: &ScholarlyId, trace: &UnavailableTrace) -> AdfontesError {
+    let (fallback_prefix, wrap_trace) = match caller_id {
+        ScholarlyId::Arxiv(_) => ("all arXiv retrieval endpoints failed", true),
+        ScholarlyId::Doi(_) => ("DOI resolution failed across doi.org and OpenAlex", true),
+        ScholarlyId::PmcId(_) => ("Europe PMC returned neither metadata nor fullTextXML", true),
+        ScholarlyId::Pmid(_) => ("Europe PMC PMID lookup failed", false),
+        ScholarlyId::Rfc(_) => ("all RFC retrieval endpoints failed", false),
     };
     let detail = if trace.failure_summary.is_empty() {
         fallback_prefix.to_owned()
@@ -283,5 +264,8 @@ fn build_caller_transport_error(
     } else {
         trace.failure_summary.clone()
     };
-    AdfontesError::Transport { url, detail }
+    AdfontesError::NoSourceSucceeded {
+        target: caller_id.to_string(),
+        detail,
+    }
 }

@@ -258,8 +258,11 @@ pub(super) fn scrub_hop_error(
     proxy: Option<&ValidatedProxy>,
 ) -> AdfontesError {
     match (error, proxy) {
-        (AdfontesError::Transport { url, detail }, Some(proxy)) => AdfontesError::Transport {
+        (AdfontesError::Network { url, detail }, Some(proxy)) => AdfontesError::Network {
             url: scrub_proxy_userinfo(&url, proxy),
+            detail: scrub_proxy_userinfo(&detail, proxy),
+        },
+        (AdfontesError::Configuration { detail }, Some(proxy)) => AdfontesError::Configuration {
             detail: scrub_proxy_userinfo(&detail, proxy),
         },
         (other, _) => other,
@@ -330,16 +333,18 @@ fn parse_http_proxy_url(raw_proxy: &str) -> Result<reqwest::Url, AdfontesError> 
         .then(|| reqwest::Url::parse(raw_proxy).ok())
         .flatten()
         .filter(|url| !url.cannot_be_a_base())
-        .ok_or_else(|| AdfontesError::Transport {
-            url: redact_proxy_url(raw_proxy),
-            detail: "invalid proxy URL (expected http:// or https:// URL with host)".to_owned(),
+        .ok_or_else(|| AdfontesError::Configuration {
+            detail: format!(
+                "invalid proxy URL `{}` (expected http:// or https:// URL with host)",
+                redact_proxy_url(raw_proxy)
+            ),
         })?;
     if !matches!(parsed.scheme(), SCHEME_HTTP | SCHEME_HTTPS) {
-        return Err(AdfontesError::Transport {
-            url: redact_proxy_url(raw_proxy),
+        return Err(AdfontesError::Configuration {
             detail: format!(
-                "unsupported proxy scheme `{}` (only http and https proxies are supported)",
-                parsed.scheme()
+                "unsupported proxy scheme `{}` for `{}` (only http and https proxies are supported)",
+                parsed.scheme(),
+                redact_proxy_url(raw_proxy)
             ),
         });
     }
@@ -352,9 +357,11 @@ fn parse_http_proxy_url(raw_proxy: &str) -> Result<reqwest::Url, AdfontesError> 
         || parsed.host_str().is_none_or(str::is_empty)
         || has_ambiguous_at
     {
-        return Err(AdfontesError::Transport {
-            url: redact_proxy_url(raw_proxy),
-            detail: "invalid proxy URL authority".to_owned(),
+        return Err(AdfontesError::Configuration {
+            detail: format!(
+                "invalid proxy URL authority `{}`",
+                redact_proxy_url(raw_proxy)
+            ),
         });
     }
     Ok(parsed)
@@ -397,7 +404,7 @@ mod tests {
         let url = HttpUrl::parse("https://example.org/paper.pdf").unwrap();
         assert!(matches!(
             config.select_proxy_for_url(&url, false, &[]).unwrap_err(),
-            AdfontesError::Transport { .. }
+            AdfontesError::Configuration { .. }
         ));
     }
 

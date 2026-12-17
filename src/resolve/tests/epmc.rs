@@ -263,8 +263,9 @@ async fn missing_pmid_reports_not_found_and_still_allows_seed_aliases() {
 
     assert!(matches!(
         missing_error,
-        AdfontesError::Transport { ref detail, .. }
-            if detail.contains("PMID 99999999 not found in Europe PMC")
+        AdfontesError::NoSourceSucceeded { ref target, ref detail }
+            if target == "PMID:99999999"
+                && detail.contains("PMID 99999999 not found in Europe PMC")
     ));
     assert!(matches!(
         seeded_doc.payload,
@@ -375,8 +376,10 @@ async fn pmcid_5xx_returns_upstream_unavailable_and_total_outage_surfaces_trace(
     ));
     assert!(matches!(
         total_outage,
-        AdfontesError::Transport { ref detail, .. }
-            if detail.contains("epmc-search: HTTP 503") && detail.contains("epmc-xml: HTTP 502")
+        AdfontesError::NoSourceSucceeded { ref target, ref detail }
+            if target == "PMC8888888"
+                && detail.contains("epmc-search: HTTP 503")
+                && detail.contains("epmc-xml: HTTP 502")
     ));
 }
 

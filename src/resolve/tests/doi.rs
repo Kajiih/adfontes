@@ -393,15 +393,21 @@ async fn empty_json_does_not_mark_metadata_seen_and_surfaces_http_statuses() {
     let outage_doi_error = env.resolve("10.1000/outage").await.unwrap_err();
     let empty_rfc_error = env.resolve("RFC 99999").await.unwrap_err();
 
-    assert!(matches!(empty_doi_error, AdfontesError::Transport { .. }));
+    assert!(matches!(
+        empty_doi_error,
+        AdfontesError::NoSourceSucceeded { ref target, .. } if target == "10.1000/empty-json"
+    ));
     assert!(matches!(
         outage_doi_error,
-        AdfontesError::Transport { ref detail, .. }
-            if detail.contains("doi-csl: HTTP 503") && detail.contains("openalex: HTTP 429")
+        AdfontesError::NoSourceSucceeded { ref target, ref detail }
+            if target == "10.1000/outage"
+                && detail.contains("doi-csl: HTTP 503")
+                && detail.contains("openalex: HTTP 429")
     ));
     assert!(matches!(
         empty_rfc_error,
-        AdfontesError::Transport { ref detail, .. } if detail.contains("HTTP 503")
+        AdfontesError::NoSourceSucceeded { ref target, ref detail }
+            if target == "RFC 99999" && detail.contains("HTTP 503")
     ));
 }
 

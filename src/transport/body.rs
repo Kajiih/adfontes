@@ -86,7 +86,7 @@ pub(super) fn extract_content_encoding_tokens(
 ) -> Result<Vec<String>, AdfontesError> {
     let mut tokens = Vec::new();
     for raw_value in headers.get_all(CONTENT_ENCODING) {
-        let text = raw_value.to_str().map_err(|_| AdfontesError::Transport {
+        let text = raw_value.to_str().map_err(|_| AdfontesError::Network {
             url: url.to_owned(),
             detail: "HTTP Content-Encoding header contains non-ASCII bytes".to_owned(),
         })?;
@@ -158,11 +158,11 @@ pub(super) async fn read_bounded_http_body(
         let chunk_timeout = remaining_total.min(policy.idle_timeout);
         let next_chunk = tokio::time::timeout(chunk_timeout, response.chunk())
             .await
-            .map_err(|_| AdfontesError::Transport {
+            .map_err(|_| AdfontesError::Network {
                 url: url.to_owned(),
                 detail: "HTTP response body read timed out".to_owned(),
             })?
-            .map_err(|http_error| AdfontesError::Transport {
+            .map_err(|http_error| AdfontesError::Network {
                 url: url.to_owned(),
                 detail: format!(
                     "failed reading HTTP body: {}",
@@ -247,7 +247,7 @@ pub(super) fn decode_content_encoding(
 pub(super) fn remaining_timeout(deadline: Instant, url: &str) -> Result<Duration, AdfontesError> {
     let now = Instant::now();
     if now >= deadline {
-        return Err(AdfontesError::Transport {
+        return Err(AdfontesError::Network {
             url: url.to_owned(),
             detail: "HTTP request exceeded end-to-end timeout deadline".to_owned(),
         });

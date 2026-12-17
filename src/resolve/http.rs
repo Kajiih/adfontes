@@ -23,6 +23,11 @@ pub(super) const HTTP_OK: u16 = 200;
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
 const HTTP_SERVER_ERROR_START: u16 = 500;
 
+pub(super) enum BudgetError {
+    Exhausted(BudgetExhaustion),
+    Request(AdfontesError),
+}
+
 pub(super) struct ResolveBudget<'a> {
     client: &'a HttpClient,
     pdf_limit: PdfByteLimit,
@@ -66,9 +71,13 @@ impl<'a> ResolveBudget<'a> {
         &self,
         url: &HttpUrl,
         accept: Option<&str>,
-    ) -> Result<HttpResponse, AdfontesError> {
-        self.try_acquire_request_slot(url)?;
-        self.client.get(url, accept, self.pdf_limit).await
+    ) -> Result<HttpResponse, BudgetError> {
+        self.try_acquire_request_slot()
+            .map_err(BudgetError::Exhausted)?;
+        self.client
+            .get(url, accept, self.pdf_limit)
+            .await
+            .map_err(BudgetError::Request)
     }
 
     pub(super) fn exhaustion(&self) -> Option<BudgetExhaustion> {
@@ -78,7 +87,7 @@ impl<'a> ResolveBudget<'a> {
             .exhaustion
     }
 
-    fn try_acquire_request_slot(&self, url: &HttpUrl) -> Result<(), AdfontesError> {
+    fn try_acquire_request_slot(&self) -> Result<(), BudgetExhaustion> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let exhausted_kind = if self.started_at.elapsed() >= MAX_WATERFALL_DURATION {
             Some(BudgetExhaustion::Deadline)
@@ -89,12 +98,9 @@ impl<'a> ResolveBudget<'a> {
             None
         };
         if let Some(kind) = exhausted_kind {
-            let detail = guard.exhaustion.get_or_insert(kind).detail();
+            let active = *guard.exhaustion.get_or_insert(kind);
             drop(guard);
-            return Err(AdfontesError::Transport {
-                url: url.as_str().to_owned(),
-                detail,
-            });
+            return Err(active);
         }
         drop(guard);
         Ok(())
@@ -160,7 +166,11 @@ impl Endpoint {
                 self.record_failure(session, format!("HTTP {}", resp.status));
                 Ok(None)
             }
-            Err(error) => {
+            Err(BudgetError::Exhausted(kind)) => {
+                self.record_failure(session, kind.detail());
+                Ok(None)
+            }
+            Err(BudgetError::Request(error)) => {
                 let recoverable = error.into_recoverable()?;
                 self.record_recoverable_error(session, recoverable);
                 Ok(None)
@@ -222,7 +232,11 @@ pub(super) async fn fetch_provider_json(
             reason: format!("HTTP {}", resp.status),
             transient: is_transient_http_status(resp.status),
         }),
-        Err(error) => {
+        Err(BudgetError::Exhausted(kind)) => Ok(JsonFetchOutcome::Unavailable {
+            reason: kind.detail(),
+            transient: false,
+        }),
+        Err(BudgetError::Request(error)) => {
             let recoverable = error.into_recoverable()?;
             Ok(JsonFetchOutcome::Unavailable {
                 reason: concise_error_detail(&recoverable),
@@ -250,39 +264,135 @@ pub(super) const fn is_transient_http_status(status: u16) -> bool {
 
 pub(super) fn concise_error_detail(error: &RecoverableError) -> String {
     match error {
-        RecoverableError::Transport { detail, .. }
-        | RecoverableError::Extraction { detail, .. } => detail.clone(),
+        RecoverableError::Network { detail, .. } | RecoverableError::Extraction { detail, .. } => {
+            detail.clone()
+        }
+        RecoverableError::UpstreamStatus { status, .. } => format!("HTTP {status}"),
         RecoverableError::InvalidTarget { reason, .. } => reason.clone(),
         RecoverableError::PayloadTooLarge { limit, .. } => limit.concise_detail(),
         RecoverableError::Io { context, source } => {
-            format!("filesystem error while {context}: {source}")
+            format!("I/O error while {context}: {source}")
         }
     }
 }
 
 const fn is_transient_error(error: &RecoverableError) -> bool {
-    matches!(error, RecoverableError::Transport { .. })
+    match error {
+        RecoverableError::Network { .. } => true,
+        RecoverableError::UpstreamStatus { status, .. } => is_transient_http_status(*status),
+        RecoverableError::InvalidTarget { .. }
+        | RecoverableError::PayloadTooLarge { .. }
+        | RecoverableError::Extraction { .. }
+        | RecoverableError::Io { .. } => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
     #[test]
-    fn concise_error_detail_preserves_transport_and_extraction_causes() {
-        let transport = RecoverableError::Transport {
+    fn concise_error_detail_formats_recoverable_variants() {
+        let network = RecoverableError::Network {
             url: "https://ar5iv.labs.arxiv.org/html/0710.5005".to_owned(),
             detail: "request timed out".to_owned(),
+        };
+        let status = RecoverableError::UpstreamStatus {
+            url: "https://example.org/paper".to_owned(),
+            status: 503,
         };
         let extraction = RecoverableError::Extraction {
             format: "TeX",
             detail: "archive contained no .tex files".to_owned(),
         };
+        let io_error = RecoverableError::Io {
+            context: "reading stream".to_owned(),
+            source: std::io::Error::other("broken pipe"),
+        };
 
-        assert_eq!(concise_error_detail(&transport), "request timed out");
+        assert_eq!(concise_error_detail(&network), "request timed out");
+        assert_eq!(concise_error_detail(&status), "HTTP 503");
         assert_eq!(
             concise_error_detail(&extraction),
             "archive contained no .tex files"
         );
+        assert_eq!(
+            concise_error_detail(&io_error),
+            "I/O error while reading stream: broken pipe"
+        );
+    }
+
+    #[rstest]
+    #[case(
+        RecoverableError::Network {
+            url: "https://example.org/a".to_owned(),
+            detail: "connection reset".to_owned(),
+        },
+        true
+    )]
+    #[case(
+        RecoverableError::UpstreamStatus {
+            url: "https://example.org/a".to_owned(),
+            status: 429,
+        },
+        true
+    )]
+    #[case(
+        RecoverableError::UpstreamStatus {
+            url: "https://example.org/a".to_owned(),
+            status: 500,
+        },
+        true
+    )]
+    #[case(
+        RecoverableError::UpstreamStatus {
+            url: "https://example.org/a".to_owned(),
+            status: 503,
+        },
+        true
+    )]
+    #[case(
+        RecoverableError::UpstreamStatus {
+            url: "https://example.org/a".to_owned(),
+            status: 404,
+        },
+        false
+    )]
+    #[case(
+        RecoverableError::InvalidTarget {
+            input: "bad".to_owned(),
+            reason: "malformed redirect".to_owned(),
+        },
+        false
+    )]
+    #[case(
+        RecoverableError::PayloadTooLarge {
+            url: "https://example.org/a".to_owned(),
+            declared_bytes: None,
+            limit: PayloadSizeLimit::NonPdfBytes(1024),
+        },
+        false
+    )]
+    #[case(
+        RecoverableError::Extraction {
+            format: "HTML",
+            detail: "depth exceeded".to_owned(),
+        },
+        false
+    )]
+    #[case(
+        RecoverableError::Io {
+            context: "reading".to_owned(),
+            source: std::io::Error::other("io"),
+        },
+        false
+    )]
+    fn classifies_transient_recoverable_errors(
+        #[case] error: RecoverableError,
+        #[case] expected_transient: bool,
+    ) {
+        assert_eq!(is_transient_error(&error), expected_transient);
     }
 }

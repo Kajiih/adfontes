@@ -56,8 +56,6 @@ pub const DEFAULT_USER_AGENT: &str = concat!(
     " (+https://github.com/Kajiih/adfontes)"
 );
 
-const TRANSPORT_CONFIG_TARGET: &str = "<transport config>";
-
 /// Runtime configuration for [`HttpClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportConfig {
@@ -129,8 +127,8 @@ impl HttpClient {
     /// # Errors
     ///
     /// Returns [`AdfontesError::SafetyBlock`] if any `ADFONTES_BLOCKED_HOST_SUFFIXES` entry is
-    /// malformed, or [`AdfontesError::Transport`] if `User-Agent` is invalid or `reqwest` fails
-    /// to initialize the TLS/HTTP client.
+    /// malformed, or [`AdfontesError::Configuration`] if `User-Agent` is invalid or `reqwest`
+    /// fails to initialize the TLS/HTTP client.
     pub fn try_new(config: TransportConfig) -> Result<Self, AdfontesError> {
         validate_user_agent(&config.user_agent)?;
         let blocked_host_suffixes = config
@@ -165,7 +163,8 @@ impl HttpClient {
     ///
     /// Returns [`AdfontesError::SafetyBlock`] on SSRF, redirect-cap, or decompression-bomb blocks;
     /// [`AdfontesError::PayloadTooLarge`] when the response exceeds its media-type byte ceiling;
-    /// or [`AdfontesError::Transport`] on network, DNS, header, proxy, timeout, or TLS failures.
+    /// [`AdfontesError::Configuration`] if proxy validation or proxy client initialization fails;
+    /// or [`AdfontesError::Network`] on network, DNS, header, timeout, or TLS failures.
     pub async fn get(
         &self,
         url: &HttpUrl,
@@ -292,7 +291,7 @@ impl HttpClient {
         if let Some(client) = slots.find_by_raw_url(&proxy.raw) {
             return Ok(client.clone());
         }
-        let client = build_proxy_client(&self.config, proxy, url)?;
+        let client = build_proxy_client(&self.config, proxy)?;
         slots.store(
             url.scheme(),
             CachedProxyClient {
@@ -322,8 +321,7 @@ impl fmt::Debug for HttpClient {
 
 fn validate_user_agent(value: &str) -> Result<(), AdfontesError> {
     if value.is_empty() || !value.is_ascii() || HeaderValue::from_str(value).is_err() {
-        return Err(AdfontesError::Transport {
-            url: TRANSPORT_CONFIG_TARGET.to_owned(),
+        return Err(AdfontesError::Configuration {
             detail: "invalid HTTP header value for `User-Agent`".to_owned(),
         });
     }
@@ -338,28 +336,25 @@ fn build_direct_client(
         transport_config.allowed_loopback_addrs.clone(),
     );
     let builder = base_client_builder(transport_config).dns_resolver(Arc::new(resolver));
-    finish_client_builder(builder).map_err(|detail| AdfontesError::Transport {
-        url: TRANSPORT_CONFIG_TARGET.to_owned(),
-        detail,
-    })
+    finish_client_builder(builder).map_err(|detail| AdfontesError::Configuration { detail })
 }
 
 fn build_proxy_client(
     transport_config: &TransportConfig,
     proxy: &ValidatedProxy,
-    url: &HttpUrl,
 ) -> Result<reqwest::Client, AdfontesError> {
     let reqwest_proxy = reqwest::Proxy::all(proxy.parsed.as_str()).map_err(|proxy_error| {
         let sanitized_error = proxy_error.without_url();
         let detail = scrub_proxy_userinfo(&format_error_chain(&sanitized_error), proxy);
-        AdfontesError::Transport {
-            url: redact_proxy_url(&proxy.raw),
-            detail: format!("invalid proxy URL: {detail}"),
+        AdfontesError::Configuration {
+            detail: format!(
+                "invalid proxy URL `{}`: {detail}",
+                redact_proxy_url(&proxy.raw)
+            ),
         }
     })?;
     let builder = base_client_builder(transport_config).proxy(reqwest_proxy);
-    finish_client_builder(builder).map_err(|detail| AdfontesError::Transport {
-        url: url.to_string(),
+    finish_client_builder(builder).map_err(|detail| AdfontesError::Configuration {
         detail: scrub_proxy_userinfo(&detail, proxy),
     })
 }
@@ -397,7 +392,7 @@ async fn send_single_hop(
     }
     tokio::time::timeout(hop_timeout, request.send())
         .await
-        .map_err(|_| AdfontesError::Transport {
+        .map_err(|_| AdfontesError::Network {
             url: url.to_string(),
             detail: "HTTP request timed out waiting for response headers".to_owned(),
         })?
@@ -410,7 +405,7 @@ fn map_reqwest_error(http_error: &reqwest::Error, url: &HttpUrl) -> AdfontesErro
             reason: reason.to_owned(),
         };
     }
-    AdfontesError::Transport {
+    AdfontesError::Network {
         url: url.to_string(),
         detail: format_error_chain(http_error),
     }
@@ -419,14 +414,14 @@ fn map_reqwest_error(http_error: &reqwest::Error, url: &HttpUrl) -> AdfontesErro
 fn extract_single_location_header(headers: &HeaderMap, url: &str) -> Result<String, AdfontesError> {
     let mut locations = Vec::new();
     for raw_value in headers.get_all(LOCATION) {
-        let text = raw_value.to_str().map_err(|_| AdfontesError::Transport {
+        let text = raw_value.to_str().map_err(|_| AdfontesError::Network {
             url: url.to_owned(),
             detail: "HTTP redirect Location header contains non-ASCII bytes".to_owned(),
         })?;
         locations.push(text.to_owned());
     }
     match locations.as_slice() {
-        [] => Err(AdfontesError::Transport {
+        [] => Err(AdfontesError::Network {
             url: url.to_owned(),
             detail: "HTTP redirect response missing Location header".to_owned(),
         }),
@@ -783,7 +778,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            error_text.starts_with("transport failure for "),
+            error_text.starts_with("network failure for "),
             "unexpected error variant: {error_text}"
         );
         assert!(
@@ -825,7 +820,7 @@ mod tests {
             ..TransportConfig::default()
         })
         .unwrap_err();
-        assert!(matches!(error, AdfontesError::Transport { .. }));
+        assert!(matches!(error, AdfontesError::Configuration { .. }));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -999,7 +994,7 @@ mod tests {
         assert!(
             matches!(
                 failure,
-                AdfontesError::Transport { ref detail, .. }
+                AdfontesError::Network { ref detail, .. }
                     if detail.to_ascii_lowercase().contains("invalid peer certificate")
             ),
             "expected TLS certificate rejection, got: {failure}"

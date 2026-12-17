@@ -584,7 +584,7 @@ mod tests {
                 return Ok(RunOutcome::Interrupted);
             }
             self.fetch_results.pop_front().unwrap_or_else(|| {
-                Err(AdfontesError::Transport {
+                Err(AdfontesError::Network {
                     url: format!("{:?}", request.target),
                     detail: "unexpected fetch call in unit test".to_owned(),
                 })

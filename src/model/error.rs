@@ -1,4 +1,4 @@
-//! Domain error types, structural safety-block splitting, and payload byte-limit value types.
+//! Domain error types, fatal-error splitting, and payload byte-limit value types.
 
 use thiserror::Error;
 
@@ -47,12 +47,37 @@ pub enum AdfontesError {
         limit: PayloadSizeLimit,
     },
 
-    /// Upstream HTTP or network transport error.
-    #[error("transport failure for `{url}`: {detail}")]
-    Transport {
+    /// Network, DNS, TLS, timeout, or malformed wire-header failure for a single HTTP request.
+    #[error("network failure for `{url}`: {detail}")]
+    Network {
         /// Target URL being requested.
         url: String,
         /// Underlying failure message.
+        detail: String,
+    },
+
+    /// Non-200 HTTP status returned for a direct-URL request.
+    #[error("upstream returned HTTP {status} for `{url}`")]
+    UpstreamStatus {
+        /// Final target URL that returned the non-200 status.
+        url: String,
+        /// HTTP status code returned by the upstream server.
+        status: u16,
+    },
+
+    /// Invalid local client or proxy configuration.
+    #[error("configuration error: {detail}")]
+    Configuration {
+        /// Redacted description of the invalid configuration or client initialization failure.
+        detail: String,
+    },
+
+    /// All retrieval candidates failed or the request budget expired without yielding metadata.
+    #[error("could not resolve `{target}`: {detail}")]
+    NoSourceSucceeded {
+        /// Canonical target identifier or direct URL being resolved.
+        target: String,
+        /// Aggregated failure summary or budget-exhaustion reason.
         detail: String,
     },
 
@@ -65,8 +90,8 @@ pub enum AdfontesError {
         detail: String,
     },
 
-    /// Local filesystem staging failure.
-    #[error("filesystem error while {context}: {source}")]
+    /// Local OS I/O error (filesystem staging, stdio streaming, or async runtime initialization).
+    #[error("I/O error while {context}: {source}")]
     Io {
         /// Operation description.
         context: String,
@@ -77,15 +102,17 @@ pub enum AdfontesError {
 }
 
 impl AdfontesError {
-    /// Splits off non-security errors so fallback sites cannot swallow [`Self::SafetyBlock`].
+    /// Splits off per-attempt errors so fallback sites cannot swallow fatal errors.
     ///
     /// # Errors
     ///
-    /// Returns `Err(Self::SafetyBlock { .. })` unchanged when `self` represents a security or
-    /// resource-budget block.
+    /// Returns `Err(self)` unchanged when `self` is fatal ([`Self::SafetyBlock`],
+    /// [`Self::Configuration`], or [`Self::NoSourceSucceeded`]).
     pub fn into_recoverable(self) -> Result<RecoverableError, Self> {
         match self {
-            safety @ Self::SafetyBlock { .. } => Err(safety),
+            fatal @ (Self::SafetyBlock { .. }
+            | Self::Configuration { .. }
+            | Self::NoSourceSucceeded { .. }) => Err(fatal),
             Self::InvalidTarget { input, reason } => {
                 Ok(RecoverableError::InvalidTarget { input, reason })
             }
@@ -98,7 +125,10 @@ impl AdfontesError {
                 declared_bytes,
                 limit,
             }),
-            Self::Transport { url, detail } => Ok(RecoverableError::Transport { url, detail }),
+            Self::Network { url, detail } => Ok(RecoverableError::Network { url, detail }),
+            Self::UpstreamStatus { url, status } => {
+                Ok(RecoverableError::UpstreamStatus { url, status })
+            }
             Self::Extraction { format, detail } => {
                 Ok(RecoverableError::Extraction { format, detail })
             }
@@ -107,10 +137,11 @@ impl AdfontesError {
     }
 }
 
-/// Non-security [`AdfontesError`] variants eligible for fallback or endpoint failure recording.
+/// Per-attempt [`AdfontesError`] variants eligible for fallback or endpoint failure recording.
 ///
-/// Constructed through [`AdfontesError::into_recoverable`], which propagates
-/// [`AdfontesError::SafetyBlock`] as `Err(...)` so fallback paths fail closed structurally.
+/// Constructed through [`AdfontesError::into_recoverable`], which propagates fatal variants
+/// ([`AdfontesError::SafetyBlock`], [`AdfontesError::Configuration`], and
+/// [`AdfontesError::NoSourceSucceeded`]) as `Err(...)` so fallback paths fail closed structurally.
 /// Convert back via `AdfontesError::from` whenever an error must be formatted or returned across
 /// a public boundary.
 #[derive(Debug)]
@@ -133,12 +164,20 @@ pub enum RecoverableError {
         limit: PayloadSizeLimit,
     },
 
-    /// Upstream HTTP or network transport error.
-    Transport {
+    /// Network, DNS, TLS, timeout, or malformed wire-header failure for a single HTTP request.
+    Network {
         /// Target URL being requested.
         url: String,
         /// Underlying failure message.
         detail: String,
+    },
+
+    /// Non-200 HTTP status returned for a direct-URL request.
+    UpstreamStatus {
+        /// Final target URL that returned the non-200 status.
+        url: String,
+        /// HTTP status code returned by the upstream server.
+        status: u16,
     },
 
     /// Document parsing or PDF slicing failure.
@@ -149,7 +188,7 @@ pub enum RecoverableError {
         detail: String,
     },
 
-    /// Local filesystem staging failure.
+    /// Local OS I/O error (filesystem staging, stdio streaming, or async runtime initialization).
     Io {
         /// Operation description.
         context: String,
@@ -173,7 +212,10 @@ impl From<RecoverableError> for AdfontesError {
                 declared_bytes,
                 limit,
             },
-            RecoverableError::Transport { url, detail } => Self::Transport { url, detail },
+            RecoverableError::Network { url, detail } => Self::Network { url, detail },
+            RecoverableError::UpstreamStatus { url, status } => {
+                Self::UpstreamStatus { url, status }
+            }
             RecoverableError::Extraction { format, detail } => Self::Extraction { format, detail },
             RecoverableError::Io { context, source } => Self::Io { context, source },
         }
@@ -343,12 +385,32 @@ mod tests {
         assert_eq!(limit.concise_detail(), expected_concise_detail);
     }
 
+    #[rstest]
+    #[case(
+        AdfontesError::SafetyBlock { reason: "SSRF blocked".to_owned() },
+        "safety block: SSRF blocked"
+    )]
+    #[case(
+        AdfontesError::Configuration { detail: "unsupported proxy".to_owned() },
+        "configuration error: unsupported proxy"
+    )]
+    #[case(
+        AdfontesError::NoSourceSucceeded {
+            target: "10.1000/abc".to_owned(),
+            detail: "all endpoints failed".to_owned(),
+        },
+        "could not resolve `10.1000/abc`: all endpoints failed"
+    )]
+    fn into_recoverable_rejects_fatal_variants(
+        #[case] error: AdfontesError,
+        #[case] expected_message: &str,
+    ) {
+        let returned = error.into_recoverable().unwrap_err();
+        assert_eq!(returned.to_string(), expected_message);
+    }
+
     #[test]
-    fn into_recoverable_rejects_safety_block_and_round_trips_non_safety_variants() {
-        let safety_result = AdfontesError::SafetyBlock {
-            reason: "SSRF blocked".to_owned(),
-        }
-        .into_recoverable();
+    fn into_recoverable_round_trips_per_attempt_variants() {
         let invalid = AdfontesError::InvalidTarget {
             input: "bad".to_owned(),
             reason: "malformed".to_owned(),
@@ -358,9 +420,13 @@ mod tests {
             declared_bytes: Some(200),
             limit: PayloadSizeLimit::NonPdfBytes(100),
         };
-        let transport = AdfontesError::Transport {
+        let network = AdfontesError::Network {
             url: "https://example.org/a".to_owned(),
             detail: "timed out".to_owned(),
+        };
+        let upstream_status = AdfontesError::UpstreamStatus {
+            url: "https://example.org/missing".to_owned(),
+            status: 404,
         };
         let extraction = AdfontesError::Extraction {
             format: "HTML",
@@ -374,21 +440,31 @@ mod tests {
         let expected_summaries = [
             (invalid.to_string(), false),
             (oversized.to_string(), false),
-            (transport.to_string(), false),
+            (
+                "network failure for `https://example.org/a`: timed out".to_owned(),
+                false,
+            ),
+            (
+                "upstream returned HTTP 404 for `https://example.org/missing`".to_owned(),
+                false,
+            ),
             (extraction.to_string(), false),
-            (io_error.to_string(), true),
+            ("I/O error while writing file: disk full".to_owned(), true),
         ];
-        let recoverable_items = [invalid, oversized, transport, extraction, io_error]
-            .map(|error| error.into_recoverable().unwrap());
+        let recoverable_items = [
+            invalid,
+            oversized,
+            network,
+            upstream_status,
+            extraction,
+            io_error,
+        ]
+        .map(|error| error.into_recoverable().unwrap());
         let round_trip_summaries = recoverable_items.map(|item| {
             let back = AdfontesError::from(item);
             (back.to_string(), std::error::Error::source(&back).is_some())
         });
 
-        assert!(matches!(
-            safety_result,
-            Err(AdfontesError::SafetyBlock { ref reason }) if reason == "SSRF blocked"
-        ));
         assert_eq!(round_trip_summaries, expected_summaries);
     }
 }

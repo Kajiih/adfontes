@@ -4,8 +4,8 @@ use super::content::{
     LandingExtraction, extract_oa_landing_response, is_arxiv_abs_url, is_pdf_response,
 };
 use super::http::{
-    ACCEPT_PDF, ACCEPT_WEB_PREFERRED, Endpoint, FailureChannel, HTTP_OK, ResolveBudget,
-    concise_error_detail, is_transient_http_status,
+    ACCEPT_PDF, ACCEPT_WEB_PREFERRED, BudgetError, Endpoint, FailureChannel, HTTP_OK,
+    ResolveBudget, concise_error_detail, is_transient_http_status,
 };
 use super::session::{
     AliasEnqueue, DeferredFallback, ResolvedPdf, ResolvedText, WorkResolution,
@@ -75,7 +75,11 @@ pub(super) async fn try_oa_landing_pool(
                     session.record_endpoint_failure(ENDPOINT_OA_LANDING, format!("HTTP {status}"));
                 }
             }
-            Err(error) => {
+            Err(BudgetError::Exhausted(kind)) => {
+                session.record_endpoint_failure(ENDPOINT_OA_LANDING, kind.detail());
+                break;
+            }
+            Err(BudgetError::Request(error)) => {
                 let recoverable = error.into_recoverable()?;
                 let label = if matches!(
                     recoverable,

@@ -18,7 +18,7 @@ use crate::model::{
 
 /// Exit code for successful invocations and clean `BrokenPipe` (`EPIPE`) terminations.
 pub(crate) const EXIT_OK: u8 = 0;
-/// Exit code for operational retrieval, extraction, safety, or filesystem errors.
+/// Exit code for operational retrieval, configuration, extraction, safety, or I/O errors.
 pub(crate) const EXIT_ERROR: u8 = 1;
 /// Exit code for CLI usage or argument parsing errors.
 pub(crate) const EXIT_USAGE: u8 = 2;

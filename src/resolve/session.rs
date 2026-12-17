@@ -130,7 +130,7 @@ pub(super) enum UnavailableOutcome {
     /// At least one open-access PDF exceeded the active PDF size limit and no smaller copy succeeded.
     OversizedPdf(OversizedPdf),
     /// Neither full text nor bibliographic metadata could be retrieved.
-    TransportFailed(UnavailableTrace),
+    Exhausted(UnavailableTrace),
 }
 
 /// Pure work-resolution state machine spanning all equivalent identifiers for one scholarly work.
@@ -443,7 +443,7 @@ impl WorkResolution {
             }));
         }
 
-        UnavailableOutcome::TransportFailed(UnavailableTrace { failure_summary })
+        UnavailableOutcome::Exhausted(UnavailableTrace { failure_summary })
     }
 }
 
@@ -776,10 +776,10 @@ mod tests {
 
         let mut without_meta = WorkResolution::new(arxiv, None, &[]);
         without_meta.record_endpoint_failure("atom", "HTTP 503");
-        let UnavailableOutcome::TransportFailed(trace_error) =
+        let UnavailableOutcome::Exhausted(trace_error) =
             without_meta.finish_unavailable(None, None)
         else {
-            panic!("expected TransportFailed outcome");
+            panic!("expected Exhausted outcome");
         };
 
         assert_eq!(meta_doc.metadata.source_url, Some(fallback_url));

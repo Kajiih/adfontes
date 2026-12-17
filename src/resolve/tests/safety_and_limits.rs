@@ -93,10 +93,10 @@ async fn doi_and_arxiv_surface_unsupported_proxy_error_instead_of_generic_failur
         .unwrap_err();
 
     assert!(
-        matches!(doi_failure, AdfontesError::Transport { ref detail, .. } if detail.contains("socks5"))
+        matches!(doi_failure, AdfontesError::Configuration { ref detail } if detail.contains("socks5"))
     );
     assert!(
-        matches!(arxiv_failure, AdfontesError::Transport { ref detail, .. } if detail.contains("socks5"))
+        matches!(arxiv_failure, AdfontesError::Configuration { ref detail } if detail.contains("socks5"))
     );
 }
 

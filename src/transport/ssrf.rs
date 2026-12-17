@@ -114,7 +114,7 @@ impl reqwest::dns::Resolve for SsrfDnsResolver {
                 Err(HostResolutionError::SafetyBlock(reason)) => {
                     Err(Box::new(SsrfBlockedError { reason }) as Box<dyn StdError + Send + Sync>)
                 }
-                Err(HostResolutionError::Transport(detail)) => {
+                Err(HostResolutionError::Network(detail)) => {
                     Err(Box::new(io::Error::other(detail)) as Box<dyn StdError + Send + Sync>)
                 }
             }
@@ -211,7 +211,7 @@ pub(super) async fn validate_proxied_target_dns(
     {
         Ok(_) => Ok(()),
         Err(HostResolutionError::SafetyBlock(reason)) => Err(AdfontesError::SafetyBlock { reason }),
-        Err(HostResolutionError::Transport(detail)) => Err(AdfontesError::Transport {
+        Err(HostResolutionError::Network(detail)) => Err(AdfontesError::Network {
             url: url.to_string(),
             detail,
         }),
@@ -265,7 +265,7 @@ pub(super) fn normalize_and_validate_blocked_suffix(raw: &str) -> Result<String,
 
 enum HostResolutionError {
     SafetyBlock(String),
-    Transport(String),
+    Network(String),
 }
 
 #[derive(Debug)]
@@ -290,9 +290,9 @@ async fn resolve_and_validate_host(
 ) -> Result<Vec<SocketAddr>, HostResolutionError> {
     let all_addrs = resolve_domain_with_timeout(host, port, timeout)
         .await
-        .map_err(HostResolutionError::Transport)?;
+        .map_err(HostResolutionError::Network)?;
     if all_addrs.is_empty() {
-        return Err(HostResolutionError::Transport(format!(
+        return Err(HostResolutionError::Network(format!(
             "DNS returned no addresses for `{host}`"
         )));
     }

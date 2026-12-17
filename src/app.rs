@@ -43,9 +43,9 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Returns [`AdfontesError::SafetyBlock`] on confinement violations, SSRF, archive/XML/PDF
-    /// safety limits, or proxy errors; returns retrieval, payload-size, extraction, or local I/O
-    /// errors from upstream resolution and staging.
+    /// Returns [`AdfontesError::SafetyBlock`] on confinement violations, SSRF, or archive/XML/PDF
+    /// safety limits; [`AdfontesError::Configuration`] on invalid client or proxy configuration;
+    /// and retrieval, payload-size, extraction, or local I/O errors from resolution and staging.
     pub fn fetch<F>(
         &self,
         request: &FetchRequest,

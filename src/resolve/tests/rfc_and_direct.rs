@@ -1,6 +1,7 @@
 //! Retrieval tests for IETF RFC waterfalls, direct URL dispatch, redirects, and `GitHub` rewrites.
 
 use indoc::indoc;
+use rstest::rstest;
 use serde_json::json;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, ResponseTemplate};
@@ -228,34 +229,75 @@ fn reclassify_redirect_hops_extracts_deduplicated_primary_and_seed_aliases() {
     assert_eq!(same_scholarly, Vec::<ScholarlyId>::new());
 }
 
-#[test]
-fn direct_url_github_rewrite_propagates_safety_and_payload_too_large_only() {
-    let safety = AdfontesError::SafetyBlock {
-        reason: "blocked".to_owned(),
-    };
-    let oversized_pdf = AdfontesError::PayloadTooLarge {
+#[rstest]
+#[case(AdfontesError::SafetyBlock { reason: "blocked".to_owned() }, true)]
+#[case(AdfontesError::Configuration { detail: "bad proxy".to_owned() }, true)]
+#[case(
+    AdfontesError::NoSourceSucceeded {
+        target: "https://raw.githubusercontent.com/org/repo/main/book.pdf".to_owned(),
+        detail: "budget exhausted".to_owned(),
+    },
+    true
+)]
+#[case(
+    AdfontesError::PayloadTooLarge {
         url: "https://raw.githubusercontent.com/org/repo/main/book.pdf".to_owned(),
         declared_bytes: Some(150 * 1024 * 1024),
         limit: PayloadSizeLimit::Pdf(PdfByteLimit::DEFAULT),
-    };
-    let transport = AdfontesError::Transport {
+    },
+    true
+)]
+#[case(
+    AdfontesError::Network {
         url: "https://raw.githubusercontent.com/org/repo/main/book.pdf".to_owned(),
-        detail: "HTTP 404".to_owned(),
-    };
+        detail: "connection reset".to_owned(),
+    },
+    false
+)]
+#[case(
+    AdfontesError::UpstreamStatus {
+        url: "https://raw.githubusercontent.com/org/repo/main/book.pdf".to_owned(),
+        status: 404,
+    },
+    false
+)]
+fn direct_url_github_rewrite_propagates_fatal_and_payload_too_large_only(
+    #[case] error: AdfontesError,
+    #[case] expected_propagated: bool,
+) {
+    assert_eq!(
+        propagate_direct_url_fatal(error).is_err(),
+        expected_propagated
+    );
+}
 
-    let safety_outcome = propagate_direct_url_fatal(safety);
-    let oversized_outcome = propagate_direct_url_fatal(oversized_pdf);
-    let transport_outcome = propagate_direct_url_fatal(transport);
+#[tokio::test(flavor = "current_thread")]
+async fn direct_url_non_200_returns_upstream_status_error() {
+    let env = MockResolverEnv::start().await;
+    Mock::given(method("GET"))
+        .and(path("/missing"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(env.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/overloaded"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(env.server())
+        .await;
+    let missing_url = format!("{}/missing", env.uri());
+    let overloaded_url = format!("{}/overloaded", env.uri());
+
+    let missing_error = env.resolve(&missing_url).await.unwrap_err();
+    let overloaded_error = env.resolve(&overloaded_url).await.unwrap_err();
 
     assert!(matches!(
-        safety_outcome,
-        Err(AdfontesError::SafetyBlock { .. })
+        missing_error,
+        AdfontesError::UpstreamStatus { ref url, status: 404 } if url == &missing_url
     ));
     assert!(matches!(
-        oversized_outcome,
-        Err(AdfontesError::PayloadTooLarge { .. })
+        overloaded_error,
+        AdfontesError::UpstreamStatus { ref url, status: 503 } if url == &overloaded_url
     ));
-    assert!(transport_outcome.is_ok());
 }
 
 #[test]
