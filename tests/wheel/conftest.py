@@ -39,11 +39,13 @@ class SuiteConfig:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class WheelArchive:
-    """Extracted entry inventory and WHEEL metadata of the built wheel archive."""
+    """Extracted entry inventory and core metadata of the built wheel archive."""
 
     entries: frozenset[str]
     script_entries: tuple[str, ...]
+    license_entries: frozenset[str]
     wheel_metadata: str
+    metadata: str
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -109,7 +111,9 @@ class Venv:
         self, command: Sequence[str], *, stdin: str | None = None
     ) -> Outcome:
         """Run `command` with stdout connected to an already-closed pipe read end."""
-        return _run_with_closed_stdout(command, cwd=self.root, env=self.env, stdin=stdin)
+        return _run_with_closed_stdout(
+            command, cwd=self.root, env=self.env, stdin=stdin
+        )
 
     def check(self, command: Sequence[str]) -> None:
         """Run `command` inside the environment and fail loudly on non-zero exit."""
@@ -158,7 +162,9 @@ def suite_config(request: pytest.FixtureRequest) -> SuiteConfig:
     wheel_dir: pathlib.Path | None = request.config.getoption("--wheel-dir")
     sdist_dir: pathlib.Path | None = request.config.getoption("--sdist-dir")
     if wheel_dir is None and sdist_dir is None:
-        raise pytest.UsageError("at least one of --wheel-dir or --sdist-dir is required")
+        raise pytest.UsageError(
+            "at least one of --wheel-dir or --sdist-dir is required"
+        )
     try:
         wheel = _single_match(wheel_dir, "*.whl") if wheel_dir is not None else None
         sdist = _single_match(sdist_dir, "*.tar.gz") if sdist_dir is not None else None
@@ -193,18 +199,41 @@ def wheel_artifact(suite_config: SuiteConfig) -> pathlib.Path:
 
 @pytest.fixture(scope="session")
 def wheel_archive(wheel_artifact: pathlib.Path) -> WheelArchive:
-    """Return the built wheel archive's normalized entry inventory and WHEEL metadata."""
+    """Return the built wheel archive's normalized entry inventory and core metadata."""
     with zipfile.ZipFile(wheel_artifact) as archive:
         entries = frozenset(archive.namelist())
         wheel_files = [entry for entry in entries if entry.endswith(".dist-info/WHEEL")]
         wheel_metadata = (
-            archive.read(wheel_files[0]).decode("utf-8") if len(wheel_files) == 1 else ""
+            archive.read(wheel_files[0]).decode("utf-8")
+            if len(wheel_files) == 1
+            else ""
         )
+        metadata_files = [
+            entry for entry in entries if entry.endswith(".dist-info/METADATA")
+        ]
+        dist_info = (
+            metadata_files[0].removesuffix("/METADATA")
+            if len(metadata_files) == 1
+            else ""
+        )
+        metadata = archive.read(metadata_files[0]).decode("utf-8") if dist_info else ""
     scripts = tuple(sorted(entry for entry in entries if ".data/scripts/" in entry))
+    license_prefix = f"{dist_info}/licenses/"
+    licenses = (
+        frozenset(
+            entry.removeprefix(license_prefix)
+            for entry in entries
+            if entry.startswith(license_prefix) and not entry.endswith("/")
+        )
+        if dist_info
+        else frozenset()
+    )
     return WheelArchive(
         entries=entries,
         script_entries=scripts,
+        license_entries=licenses,
         wheel_metadata=wheel_metadata,
+        metadata=metadata,
     )
 
 
@@ -283,7 +312,9 @@ def _single_match(directory: pathlib.Path, pattern: str) -> pathlib.Path:
     """Return the only file matching `pattern` in `directory`."""
     matches = sorted(directory.glob(pattern))
     if len(matches) != 1:
-        raise ValueError(f"Expected exactly one {pattern} in {directory}, found {matches}")
+        raise ValueError(
+            f"Expected exactly one {pattern} in {directory}, found {matches}"
+        )
     return matches[0].resolve()
 
 

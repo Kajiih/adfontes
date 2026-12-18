@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import dataclasses
+import email.parser
+import inspect
 import pathlib
 import sys
 from collections.abc import Sequence
@@ -97,6 +99,23 @@ def test_wheel_abi3_tag_and_single_extension(wheel_archive: WheelArchive) -> Non
     assert "Tag: cp310-abi3-" in wheel_archive.wheel_metadata
 
 
+def test_wheel_license_metadata(wheel_archive: WheelArchive) -> None:
+    """Verify `.dist-info/METADATA` uses PEP 639 headers without legacy license fields."""
+    headers = email.parser.Parser().parsestr(wheel_archive.metadata, headersonly=True)
+    classifiers = headers.get_all("Classifier", [])
+    assert headers.get("License-Expression")
+    assert "License" not in headers
+    assert not any(entry.startswith("License ::") for entry in classifiers)
+
+
+def test_wheel_license_files(wheel_archive: WheelArchive) -> None:
+    """Verify every declared `License-File` is bundled under `.dist-info/licenses/`."""
+    headers = email.parser.Parser().parsestr(wheel_archive.metadata, headersonly=True)
+    license_files = headers.get_all("License-File", [])
+    assert license_files
+    assert set(license_files) <= wheel_archive.license_entries
+
+
 def test_native_extension_exports_run_cli(installed_venv: Venv) -> None:
     """Verify the compiled extension imports cleanly and exposes callable `run_cli`."""
     outcome = installed_venv.run(
@@ -107,6 +126,61 @@ def test_native_extension_exports_run_cli(installed_venv: Venv) -> None:
         ]
     )
     assert outcome.exit_code == 0, outcome.stderr
+
+
+def test_cli_main_maps_keyboard_interrupt_to_130(installed_venv: Venv) -> None:
+    """Verify `_cli.main` exits with 130 when `run_cli` raises `KeyboardInterrupt`."""
+    script = inspect.cleandoc(
+        """
+        import adfontes._cli as cli
+
+        def interrupt(_args):
+            raise KeyboardInterrupt
+
+        cli.run_cli = interrupt
+        cli.main()
+        """
+    )
+    outcome = installed_venv.run(
+        [str(installed_venv.executable("python")), "-c", script]
+    )
+    assert outcome.exit_code == 130
+    assert outcome.stderr == ""
+
+
+def test_cli_main_preserves_committed_exit_code_on_late_keyboard_interrupt(
+    installed_venv: Venv,
+) -> None:
+    """Verify `_cli.main` keeps Rust's exit code if `KeyboardInterrupt` arrives after `run_cli`."""
+    script = inspect.cleandoc(
+        """
+        import builtins
+        import adfontes._cli as cli
+
+        real_system_exit = builtins.SystemExit
+
+        class LateInterruptSystemExit(real_system_exit):
+            interrupted_once = False
+
+            def __init__(self, *args):
+                if not type(self).interrupted_once:
+                    type(self).interrupted_once = True
+                    raise KeyboardInterrupt
+                super().__init__(*args)
+
+        cli.run_cli = lambda _args: 7
+        builtins.SystemExit = LateInterruptSystemExit
+        try:
+            cli.main()
+        finally:
+            builtins.SystemExit = real_system_exit
+        """
+    )
+    outcome = installed_venv.run(
+        [str(installed_venv.executable("python")), "-c", script]
+    )
+    assert outcome.exit_code == 7
+    assert outcome.stderr == ""
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Mach-O signature check")

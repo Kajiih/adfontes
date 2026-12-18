@@ -27,18 +27,23 @@ fn crate_public_surface_exposes_only_doc_hidden_cli_and_architecture() {
         .join("src")
         .join("lib.rs");
     let lib_source = fs::read_to_string(&lib_path).expect("src/lib.rs must be readable");
-    let public_decls = collect_public_lib_decls(&lib_source);
-    let unhidden_public_decls = collect_unhidden_public_lib_decls(&lib_source);
-    let macro_exports = collect_macro_exports(&lib_source);
+    let surface = scan_lib_surface(&lib_source);
     assert_eq!(
-        public_decls,
+        surface.public_decls,
         BTreeSet::from([
             "pub mod architecture;".to_owned(),
-            "pub mod cli;".to_owned()
+            "pub mod cli;".to_owned(),
         ])
     );
-    assert_eq!(unhidden_public_decls, Vec::<String>::new());
-    assert_eq!(macro_exports, vec!["architecture_component".to_owned()]);
+    assert_eq!(
+        surface.macro_exports,
+        vec!["architecture_component".to_owned()]
+    );
+    assert_eq!(
+        surface.unhidden_exports,
+        Vec::<String>::new(),
+        "CLI crates must mark all crate-root exports in src/lib.rs with `#[doc(hidden)]`"
+    );
 }
 
 #[test]
@@ -129,71 +134,55 @@ fn collocated_skill_documents_cli_and_mcp_surface() {
     assert_eq!(missing, Vec::<&str>::new());
 }
 
-fn collect_public_lib_decls(lib_source: &str) -> BTreeSet<String> {
-    lib_source
-        .lines()
-        .map(strip_line_comment)
-        .filter(|line| line.starts_with("pub ") || line.contains(" pub "))
-        .map(str::to_owned)
-        .collect()
+struct LibSurface {
+    public_decls: BTreeSet<String>,
+    macro_exports: Vec<String>,
+    unhidden_exports: Vec<String>,
 }
 
-fn collect_unhidden_public_lib_decls(lib_source: &str) -> Vec<String> {
-    let mut unhidden = Vec::new();
+fn scan_lib_surface(lib_source: &str) -> LibSurface {
+    let mut public_decls = BTreeSet::new();
+    let mut macro_exports = Vec::new();
+    let mut unhidden_exports = Vec::new();
     let mut saw_doc_hidden = false;
+    let mut saw_macro_export = false;
     for raw_line in lib_source.lines() {
         let line = strip_line_comment(raw_line);
         if line.is_empty() {
-            saw_doc_hidden = false;
             continue;
         }
         if line.starts_with("#[") {
-            if line.contains("doc(hidden)") {
-                saw_doc_hidden = true;
-            }
+            saw_doc_hidden |= line == "#[doc(hidden)]";
+            saw_macro_export |= line == "#[macro_export]";
             continue;
         }
-        if line.starts_with("pub ") || line.contains(" pub ") {
-            if !saw_doc_hidden {
-                unhidden.push(line.to_owned());
-            }
-            saw_doc_hidden = false;
-            continue;
-        }
-        saw_doc_hidden = false;
-    }
-    unhidden
-}
-
-fn collect_macro_exports(lib_source: &str) -> Vec<String> {
-    let mut exports = Vec::new();
-    let mut waiting_for_macro = false;
-    for raw_line in lib_source.lines() {
-        let line = strip_line_comment(raw_line);
-        if line.is_empty() {
-            continue;
-        }
-        if waiting_for_macro {
-            if line.starts_with("#[") {
-                continue;
-            }
-            waiting_for_macro = false;
-            let macro_name = line
+        if saw_macro_export {
+            let name = line
                 .strip_prefix("macro_rules!")
                 .and_then(|rest| rest.trim().split([' ', '{', '(']).next())
-                .filter(|name| !name.is_empty())
+                .filter(|ident| !ident.is_empty())
                 .unwrap_or("<non-macro_rules>");
-            exports.push(macro_name.to_owned());
-            continue;
+            macro_exports.push(name.to_owned());
+            if !saw_doc_hidden {
+                unhidden_exports.push(format!("{name}!"));
+            }
+        } else if line.starts_with("pub ") || line.contains(" pub ") {
+            public_decls.insert(line.to_owned());
+            if !saw_doc_hidden {
+                unhidden_exports.push(line.to_owned());
+            }
         }
-        if line.contains("macro_export") {
-            waiting_for_macro = true;
-        }
+        saw_doc_hidden = false;
+        saw_macro_export = false;
     }
-    if waiting_for_macro {
-        exports.push("<dangling-macro_export>".to_owned());
+    if saw_macro_export {
+        macro_exports.push("<dangling-macro_export>".to_owned());
     }
-    exports
+    LibSurface {
+        public_decls,
+        macro_exports,
+        unhidden_exports,
+    }
 }
 
 fn collect_toml_dependency_headers(toml_source: &str) -> BTreeSet<String> {

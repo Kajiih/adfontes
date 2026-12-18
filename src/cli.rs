@@ -22,6 +22,8 @@ pub(crate) const EXIT_OK: u8 = 0;
 pub(crate) const EXIT_ERROR: u8 = 1;
 /// Exit code for CLI usage or argument parsing errors.
 pub(crate) const EXIT_USAGE: u8 = 2;
+/// Exit code when the host's stop predicate interrupted the command (`128 + SIGINT`).
+pub(crate) const EXIT_INTERRUPTED: u8 = 130;
 
 /// Parses `args` and executes `adfontes` against process `stdin`/`stdout`/`stderr`.
 ///
@@ -41,7 +43,7 @@ where
 ///
 /// Used by language bindings (such as `adfontes-py`) so pending host signals (`SIGINT`) terminate
 /// `adfontes mcp` and `adfontes fetch` cleanly without printing spurious stderr errors while benign
-/// signals are retried.
+/// signals are retried. Returns exit code `130` when `should_stop` interrupted the command.
 #[must_use]
 pub fn run_from_args_with_interrupt<I, T, F>(args: I, should_stop: F) -> u8
 where
@@ -115,6 +117,7 @@ where
         stopped
     });
     match outcome {
+        Ok(()) if stopped => EXIT_INTERRUPTED,
         Ok(()) => EXIT_OK,
         Err(error) => {
             let message = format!("adfontes: {error}\n");
@@ -688,7 +691,7 @@ mod tests {
         );
         let cancel_elapsed = harness.finish();
 
-        assert_eq!(exit_code, EXIT_OK);
+        assert_eq!(exit_code, EXIT_INTERRUPTED);
         assert_eq!(stderr, b"");
         assert_eq!(stdout, b"");
         assert!(
@@ -744,7 +747,7 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(exit_code, EXIT_OK);
+        assert_eq!(exit_code, EXIT_INTERRUPTED);
         assert_eq!(stderr, b"");
         assert_eq!(reply_ids, vec![Some(json!(1))]);
         assert!(
