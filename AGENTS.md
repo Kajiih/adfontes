@@ -37,4 +37,4 @@ uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests
 
 - **EPIPE-safe output:** Write CLI and MCP output via unlocked `io::stdout()` / `io::stderr()` handles (avoiding long-held global locks across network/stdin waits) and treat `io::ErrorKind::BrokenPipe` as exit code `0`.
 - **Propagate `AdfontesError::SafetyBlock` fail-closed:** Never swallow SSRF, XML DTD, archive-bomb, symlink, or confinement safety blocks when falling back across upstream endpoints.
-- **Release license files:** Every distribution ships `LICENSE`. When adding or renaming a license or notice file, list it in `Cargo.toml` (`include`), `.github/workflows/release.yml` (`with.license_files`), and `pyproject.toml` (`license-files`, plus `license` if the SPDX expression changes).
+- **Release license files:** Every distribution ships `LICENSE` and `THIRD_PARTY_NOTICES`. When adding or renaming a license or notice file, list it in `Cargo.toml` (`include`), `.github/workflows/release.yml` (`with.license_files`), and `pyproject.toml` (`license-files`, plus `license` if the SPDX expression changes).

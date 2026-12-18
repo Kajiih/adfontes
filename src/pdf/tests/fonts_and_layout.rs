@@ -162,6 +162,16 @@ fn preserves_monospace_space_width_equal_to_missing_width() {
     assert_eq!(extracted_page_text(&indexed, 0), "foobar baz");
 }
 
+#[test]
+fn decodes_expanded_agl_glyphs_and_ignores_pua_and_control_names_in_differences() {
+    let bytes = build_expanded_agl_differences_pdf();
+    let indexed = index_pdf_bytes(&bytes).unwrap();
+    assert_eq!(
+        extracted_page_text(&indexed, 0),
+        "\u{00C0}\u{010C}\u{0141}\u{0161}\u{0410}j"
+    );
+}
+
 fn build_type1_positioned_test_pdf() -> Vec<u8> {
     let mut doc = Document::with_version("1.5");
     let pages_root = doc.new_object_id();
@@ -627,6 +637,45 @@ fn build_courier_monospace_pdf() -> Vec<u8> {
     let stream_id = doc.add_object(Stream::new(
         Dictionary::new(),
         b"BT /F1 10 Tf 72 720 Td [(foo) -200 (bar) -600 (baz)] TJ ET".to_vec(),
+    ));
+    finish_single_page_pdf(doc, resources_id, Object::Reference(stream_id))
+}
+
+fn build_expanded_agl_differences_pdf() -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    // Bytes 128..=135 stay empty in `StandardEncoding` so rejected PUA/control names emit nothing
+    // instead of falling back to a printable WinAnsi glyph.
+    let encoding_id = doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"Encoding".to_vec())),
+        ("BaseEncoding", Object::Name(b"StandardEncoding".to_vec())),
+        (
+            "Differences",
+            Object::Array(vec![
+                Object::Integer(128),
+                Object::Name(b"Agrave".to_vec()),
+                Object::Name(b"Ccaron".to_vec()),
+                Object::Name(b"Lslash".to_vec()),
+                Object::Name(b"scaron".to_vec()),
+                Object::Name(b"afii10017".to_vec()),
+                Object::Name(b"Asmall".to_vec()),
+                Object::Name(b"controlLF".to_vec()),
+                Object::Name(b"dotlessj".to_vec()),
+            ]),
+        ),
+    ]));
+    let font_id = doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"Font".to_vec())),
+        ("Subtype", Object::Name(b"Type1".to_vec())),
+        ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ("Encoding", Object::Reference(encoding_id)),
+    ]));
+    let resources_id = doc.add_object(Dictionary::from_iter([(
+        "Font",
+        Object::Dictionary(Dictionary::from_iter([("F1", Object::Reference(font_id))])),
+    )]));
+    let stream_id = doc.add_object(Stream::new(
+        Dictionary::new(),
+        b"BT /F1 12 Tf 72 720 Td <8081828384858687> Tj ET".to_vec(),
     ));
     finish_single_page_pdf(doc, resources_id, Object::Reference(stream_id))
 }

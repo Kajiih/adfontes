@@ -29,6 +29,9 @@ jobs:
     with:
       bin_name: "adfontes"
       build_wheels: true
+      license_files: |
+        LICENSE
+        THIRD_PARTY_NOTICES
 
   github-release:
     name: Create GitHub Release

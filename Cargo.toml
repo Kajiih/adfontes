@@ -9,7 +9,7 @@ repository.workspace = true
 license.workspace = true
 keywords.workspace = true
 categories.workspace = true
-include = ["/LICENSE", "/README.md", "/src/**"]
+include = ["/LICENSE", "/README.md", "/THIRD_PARTY_NOTICES", "/src/**"]
 default-run = "adfontes"
 autobins = false
 
@@ -35,7 +35,7 @@ edition = "2024"
 rust-version = "1.98"
 description = "Full-text academic and technical literature reader CLI and stdio MCP server for coding agents"
 repository = "https://github.com/Kajiih/adfontes"
-license = "MIT"
+license = "MIT AND BSD-3-Clause"
 keywords = ["agent", "arxiv", "literature", "mcp", "research"]
 categories = ["command-line-utilities", "development-tools", "science"]
 

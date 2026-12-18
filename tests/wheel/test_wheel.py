@@ -116,6 +116,15 @@ def test_wheel_license_files(wheel_archive: WheelArchive) -> None:
     assert set(license_files) <= wheel_archive.license_entries
 
 
+def test_wheel_bundles_third_party_notices(wheel_archive: WheelArchive) -> None:
+    """Verify the wheel declares the vendored data's license and bundles its notice."""
+    expected_licenses = {"LICENSE", "THIRD_PARTY_NOTICES"}
+    headers = email.parser.Parser().parsestr(wheel_archive.metadata, headersonly=True)
+    assert headers.get("License-Expression") == "MIT AND BSD-3-Clause"
+    assert set(headers.get_all("License-File", [])) == expected_licenses
+    assert wheel_archive.license_entries == expected_licenses
+
+
 def test_native_extension_exports_run_cli(installed_venv: Venv) -> None:
     """Verify the compiled extension imports cleanly and exposes callable `run_cli`."""
     outcome = installed_venv.run(

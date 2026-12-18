@@ -2,8 +2,8 @@
 name = "adfontes"
 requires-python = ">=3.10"
 # Keep static: maturin maps `dynamic = ["license"]` to legacy `License:` instead of PEP 639 `License-Expression:`.
-license = "MIT"
-license-files = ["LICENSE"]
+license = "MIT AND BSD-3-Clause"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
