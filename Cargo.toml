@@ -30,7 +30,7 @@ members = [".", "crates/adfontes-py"]
 default-members = ["."]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Full-text academic and technical literature reader CLI and stdio MCP server for coding agents"

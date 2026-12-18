@@ -1,6 +1,6 @@
 # `adfontes` Roadmap
 
-Tracked follow-up directions and explicit non-goals after `v0.4.0`. Items here represent scoped design areas rather than fixed commitments.
+Tracked follow-up directions and explicit non-goals after `v0.5.0`. Items here represent scoped design areas rather than fixed commitments.
 
 ## 1. Claim & Citation Verification
 
