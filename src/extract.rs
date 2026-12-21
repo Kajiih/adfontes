@@ -4,7 +4,7 @@
 //! without network access, isolating `cssparser`, `html5ever`, `scraper`, `roxmltree`, and
 //! `pulldown_cmark` behind pure domain outputs.
 
-architecture_component!(Extract);
+omnicoach_arch::architecture_component!(Extract);
 
 mod css;
 mod html;

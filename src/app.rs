@@ -6,7 +6,7 @@
 //! Tokio runtime per fetch so idle sockets never linger across blocking MCP reads, polls host
 //! stop signals (`SIGINT`), and enforces `ADFONTES_DISABLE_PDF_SLICE` fail-closed.
 
-architecture_component!(App);
+omnicoach_arch::architecture_component!(App);
 
 use std::time::Duration;
 

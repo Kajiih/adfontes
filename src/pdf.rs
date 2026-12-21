@@ -7,7 +7,7 @@
 //! enforce per-stream load limits plus cumulative indexing/slicing decompression, forward-only
 //! `/ToUnicode` `CMap`, and page text decoding budgets.
 
-architecture_component!(Pdf);
+omnicoach_arch::architecture_component!(Pdf);
 
 mod cmap;
 mod font;

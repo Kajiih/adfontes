@@ -6,7 +6,7 @@
 //! returns honest [`crate::model::ExtractedPayload::MetadataOnly`] outcomes when no legal open-access copy
 //! exists.
 
-architecture_component!(Resolve);
+omnicoach_arch::architecture_component!(Resolve);
 
 mod config;
 mod content;

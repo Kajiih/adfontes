@@ -9,7 +9,7 @@
 //! envelopes and unknown tools, treats absent `id` as a notification, retries interrupted (`EINTR`)
 //! reads unless signaled to stop, and treats `BrokenPipe` (`EPIPE`) on stdout as a clean exit.
 
-architecture_component!(Mcp);
+omnicoach_arch::architecture_component!(Mcp);
 
 mod jsonrpc;
 mod protocol;

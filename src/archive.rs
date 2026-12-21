@@ -5,7 +5,7 @@
 //! HTTP wire decoding (`Transport`) and `arXiv` TeX archive unpacking (`Extract`) share one
 //! auditable safety boundary.
 
-architecture_component!(Archive);
+omnicoach_arch::architecture_component!(Archive);
 
 use std::collections::BTreeSet;
 use std::io::{Cursor, Read};

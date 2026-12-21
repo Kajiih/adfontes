@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: Kajiih/CrabForge/.github/workflows/rust-ci.yml@v0.5.0
+    uses: Kajiih/CrabForge/.github/workflows/rust-ci.yml@v0.6.0
     permissions:
       contents: read
     with:
@@ -23,4 +23,5 @@ jobs:
       check_musl: true
       check_publish: true
       check_omnicoach: true
+      check_omnicoach_arch: true
       check_deny: true

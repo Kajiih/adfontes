@@ -10,6 +10,7 @@ Run the narrowest verification checks covering your changes, and run the full ga
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked`
 - `omnicoach code`
+- `omnicoach arch`
 - `cargo deny --workspace --locked check`
 - `zizmor --offline --strict-collection .` *(when editing `.github/workflows/`)*
 - `cargo publish --dry-run --locked --allow-dirty`
@@ -27,7 +28,7 @@ uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests
 
 ## Architecture & Component Boundaries
 
-`src/architecture.rs` is the single source of truth for the component DAG, submodule layout, and `owns_external` crate ownership; `tests/architecture_conformance.rs` enforces root declarations, top-level module parity, the `#[doc(hidden)]`-only `src/lib.rs` surface (no public Rust library API), and the `crates/adfontes-py` → `adfontes::cli` boundary.
+`src/architecture.rs` is the single source of truth for the component DAG, submodule layout, and `owns_external` crate ownership via `omnicoach_arch::define_architecture!`; `omnicoach arch` enforces root declarations, module coverage, intra-crate component and submodule edges, and `owns_external` crate ownership, while `tests/architecture_conformance.rs` enforces the `#[doc(hidden)]`-only `src/lib.rs` surface (no public Rust library API or `#[macro_export]`), the `crates/adfontes-py` → `adfontes::cli` boundary, and collocated skill metadata.
 
 - **Effect boundaries:** `Resolve` is strictly filesystem-free (no `std::fs` writes or staging); `Stage` is strictly network-free; `Mcp` is strictly synchronous, network-free, and filesystem-free; `Cli` is strictly synchronous and delegates retrieval and staging to `App`.
 - **Dependency encapsulation:** Never bypass `owns_external` boundaries in production code or unit tests (for example, `Stage` tests call `crate::pdf::build_test_pdf` rather than importing `lopdf`); `omnicoach` enforces `owns_external` on production code, while unit-test and `std::fs`/`std::net` effect rules remain review-enforced. `tokio` is owned by `Transport`, `Resolve`, and `App` (keeping all other components, including `Cli`, `Mcp`, and `Stage`, free of `tokio`); `serde_json` remains a shared workspace crate.

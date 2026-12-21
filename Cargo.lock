@@ -17,6 +17,7 @@ dependencies = [
  "ipnet",
  "lopdf",
  "mime",
+ "omnicoach-arch",
  "percent-encoding",
  "pretty_assertions",
  "pulldown-cmark",
@@ -1468,6 +1469,12 @@ checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
 dependencies = [
  "asn1-rs",
 ]
+
+[[package]]
+name = "omnicoach-arch"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbf732ca71e1858aa7d5d1ea2a2280394ebc9c29cf6208541c2371550dfb28e6"
 
 [[package]]
 name = "once_cell"

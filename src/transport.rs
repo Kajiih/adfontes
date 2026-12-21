@@ -5,7 +5,7 @@
 //! scheme-specific HTTP(S) proxy selection, end-to-end request deadlines, bounded body streaming,
 //! and safe `gzip`/`deflate` content decoding.
 
-architecture_component!(Transport);
+omnicoach_arch::architecture_component!(Transport);
 
 mod body;
 mod proxy;

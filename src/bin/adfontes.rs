@@ -1,6 +1,6 @@
 //! Standalone `adfontes` command-line and stdio MCP binary.
 
-adfontes::architecture_component!(Bin);
+omnicoach_arch::architecture_component!(adfontes::Bin);
 
 use std::process::ExitCode;
 

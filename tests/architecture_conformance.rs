@@ -1,25 +1,9 @@
-//! Architecture component catalog completeness, visibility, and Python bridge boundary tests.
+//! Crate public-surface visibility and Python bridge boundary tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-
-use adfontes::architecture::ArchitectureComponent;
-
-#[test]
-fn every_catalog_component_has_matching_root_declaration() {
-    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let missing = collect_missing_declarations(&src_dir);
-    assert_eq!(missing, Vec::<String>::new());
-}
-
-#[test]
-fn top_level_src_modules_match_architecture_catalog() {
-    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let actual = collect_actual_library_stems(&src_dir).expect("src directory must be readable");
-    assert_eq!(actual, collect_expected_library_stems());
-}
 
 #[test]
 fn crate_public_surface_exposes_only_doc_hidden_cli_and_architecture() {
@@ -35,10 +19,7 @@ fn crate_public_surface_exposes_only_doc_hidden_cli_and_architecture() {
             "pub mod cli;".to_owned(),
         ])
     );
-    assert_eq!(
-        surface.macro_exports,
-        vec!["architecture_component".to_owned()]
-    );
+    assert_eq!(surface.macro_exports, Vec::<String>::new());
     assert_eq!(
         surface.unhidden_exports,
         Vec::<String>::new(),
@@ -145,7 +126,6 @@ fn scan_lib_surface(lib_source: &str) -> LibSurface {
     let mut macro_exports = Vec::new();
     let mut unhidden_exports = Vec::new();
     let mut saw_doc_hidden = false;
-    let mut saw_macro_export = false;
     for raw_line in lib_source.lines() {
         let line = strip_line_comment(raw_line);
         if line.is_empty() {
@@ -153,30 +133,18 @@ fn scan_lib_surface(lib_source: &str) -> LibSurface {
         }
         if line.starts_with("#[") {
             saw_doc_hidden |= line == "#[doc(hidden)]";
-            saw_macro_export |= line == "#[macro_export]";
+            if line.contains("#[macro_export") {
+                macro_exports.push(line.to_owned());
+            }
             continue;
         }
-        if saw_macro_export {
-            let name = line
-                .strip_prefix("macro_rules!")
-                .and_then(|rest| rest.trim().split([' ', '{', '(']).next())
-                .filter(|ident| !ident.is_empty())
-                .unwrap_or("<non-macro_rules>");
-            macro_exports.push(name.to_owned());
-            if !saw_doc_hidden {
-                unhidden_exports.push(format!("{name}!"));
-            }
-        } else if line.starts_with("pub ") || line.contains(" pub ") {
+        if line.starts_with("pub ") || line.contains(" pub ") {
             public_decls.insert(line.to_owned());
             if !saw_doc_hidden {
                 unhidden_exports.push(line.to_owned());
             }
         }
         saw_doc_hidden = false;
-        saw_macro_export = false;
-    }
-    if saw_macro_export {
-        macro_exports.push("<dangling-macro_export>".to_owned());
     }
     LibSurface {
         public_decls,
@@ -310,77 +278,4 @@ fn parse_skill_frontmatter(markdown: &str) -> BTreeMap<String, String> {
         }
     }
     fields
-}
-
-fn pascal_to_snake(name: &str) -> String {
-    let mut snake = String::with_capacity(name.len() + 4);
-    for (index, character) in name.chars().enumerate() {
-        if character.is_ascii_uppercase() {
-            if index > 0 {
-                snake.push('_');
-            }
-            snake.push(character.to_ascii_lowercase());
-        } else {
-            snake.push(character);
-        }
-    }
-    snake
-}
-
-fn component_root_path(src_dir: &Path, variant_name: &str) -> PathBuf {
-    if variant_name == "Bin" {
-        src_dir.join("bin").join("adfontes.rs")
-    } else {
-        src_dir.join(format!("{}.rs", pascal_to_snake(variant_name)))
-    }
-}
-
-fn collect_missing_declarations(src_dir: &Path) -> Vec<String> {
-    const CRATE_NAME: &str = "adfontes";
-    ArchitectureComponent::all()
-        .iter()
-        .filter_map(|component| {
-            let variant_name = component.as_ref();
-            let root_path = component_root_path(src_dir, variant_name);
-            let content = match fs::read_to_string(&root_path) {
-                Ok(text) => text,
-                Err(io_error) => {
-                    return Some(format!(
-                        "missing root file {} for component {variant_name}: {io_error}",
-                        root_path.display()
-                    ));
-                }
-            };
-            let direct_decl = format!("architecture_component!({variant_name});");
-            let qualified_decl = format!("{CRATE_NAME}::architecture_component!({variant_name});");
-            let declared = content.lines().any(|line| {
-                let trimmed = line.trim();
-                trimmed == direct_decl || trimmed == qualified_decl
-            });
-            (!declared).then(|| format!("{} must declare {direct_decl}", root_path.display()))
-        })
-        .collect()
-}
-
-fn collect_expected_library_stems() -> BTreeSet<String> {
-    ArchitectureComponent::all()
-        .iter()
-        .map(AsRef::as_ref)
-        .filter(|variant_name| *variant_name != "Bin")
-        .map(pascal_to_snake)
-        .collect()
-}
-
-fn collect_actual_library_stems(src_dir: &Path) -> io::Result<BTreeSet<String>> {
-    let mut stems = BTreeSet::new();
-    for entry in fs::read_dir(src_dir)? {
-        let path = entry?.path();
-        if path.extension().and_then(|extension| extension.to_str()) == Some("rs")
-            && let Some(stem) = path.file_stem().and_then(|value| value.to_str())
-            && stem != "lib"
-        {
-            stems.insert(stem.to_owned());
-        }
-    }
-    Ok(stems)
 }

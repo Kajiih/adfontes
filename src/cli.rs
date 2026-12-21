@@ -1,6 +1,6 @@
 //! Command-line argument parsing, EPIPE-safe stdio dispatch, and top-level wiring.
 
-architecture_component!(Cli);
+omnicoach_arch::architecture_component!(Cli);
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};

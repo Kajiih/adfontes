@@ -3,7 +3,7 @@
 //! External strings are parsed once at the boundary into invariant-preserving value types so
 //! downstream transport, extraction, resolution, and staging layers never re-parse raw strings.
 
-architecture_component!(Model);
+omnicoach_arch::architecture_component!(Model);
 
 mod document;
 mod error;

@@ -1,7 +1,7 @@
 //! Confined filesystem staging, version-aware slugs, companion `<slug>.extracted.md` and
 //! `<slug>.pages.md` files, PDF slicing, and compact (`<= 3,600 B`) navigation manifests.
 
-architecture_component!(Stage);
+omnicoach_arch::architecture_component!(Stage);
 
 mod companion;
 mod manifest;
