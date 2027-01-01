@@ -23,7 +23,10 @@ pub use self::outcome::{PdfTextSummary, StagedOutcome};
 #[cfg(test)]
 pub use self::sandbox::TestSandbox;
 use self::sandbox::{ConfinedDir, read_bounded_confined_pdf, resolve_confined_staging_dir};
-pub use self::sandbox::{StagingPolicy, ValidatedStagingPlan, validate_staging_dir_policy};
+pub use self::sandbox::{
+    ENV_EXTRA_ALLOWED_ROOTS, ENV_FORBIDDEN_PATH_PREFIXES, ENV_STAGING_DIR, StagingPolicy,
+    ValidatedStagingPlan, validate_staging_dir_policy,
+};
 use crate::model::{
     AdfontesError, ExtractedDocument, ExtractedPayload, PageSpan, ParsedTarget, WorkMetadata,
 };

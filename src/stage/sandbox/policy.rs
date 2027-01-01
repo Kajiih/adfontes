@@ -15,7 +15,12 @@ use crate::model::AdfontesError;
 pub(super) const MODE_GROUP_OTHER_MASK: u32 = 0o077;
 
 const DEFAULT_STAGING_NAME: &str = "adfontes";
-const ENV_STAGING_DIR: &str = "ADFONTES_STAGING_DIR";
+/// Environment variable overriding the default staging directory (absolute path).
+pub const ENV_STAGING_DIR: &str = "ADFONTES_STAGING_DIR";
+/// Environment variable listing additional allowed staging roots (OS path list).
+pub const ENV_EXTRA_ALLOWED_ROOTS: &str = "ADFONTES_EXTRA_ALLOWED_ROOTS";
+/// Environment variable listing additional path prefixes blocked from staging (OS path list).
+pub const ENV_FORBIDDEN_PATH_PREFIXES: &str = "ADFONTES_FORBIDDEN_PATH_PREFIXES";
 const LABEL_SYSTEM_TEMP_ROOT: &str = "system temp root";
 const LABEL_CONFIGURED_ROOT: &str = "configured staging root";
 const FORBIDDEN_PATH_SEGMENTS: &[&str] = &[".git", ".jj", ".hg", ".ssh", ".gnupg", ".aws", ".kube"];
@@ -74,9 +79,9 @@ impl StagingPolicy {
         let configured_staging_dir = std::env::var_os(ENV_STAGING_DIR)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
-        let extra_allowed_roots = split_path_list(std::env::var_os("ADFONTES_EXTRA_ALLOWED_ROOTS"));
+        let extra_allowed_roots = split_path_list(std::env::var_os(ENV_EXTRA_ALLOWED_ROOTS));
         let forbidden_path_prefixes =
-            split_path_list(std::env::var_os("ADFONTES_FORBIDDEN_PATH_PREFIXES"));
+            split_path_list(std::env::var_os(ENV_FORBIDDEN_PATH_PREFIXES));
 
         Self {
             temp_dir: std::env::temp_dir(),

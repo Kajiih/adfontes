@@ -14,12 +14,76 @@ use crate::model::{
     AdfontesError, ExtractedDocument, FetchRequest, ParsedTarget, PdfByteLimit, RunOutcome,
     SlicePdfRequest,
 };
-use crate::resolve::{ResolverConfig, resolve_target};
-use crate::stage::{StagingPolicy, slice_staged_pdf, validate_staging_dir_policy};
-use crate::transport::{HttpClient, TransportConfig};
+use crate::resolve::{ENV_CONTACT_EMAIL, ResolverConfig, resolve_target};
+use crate::stage::{
+    ENV_EXTRA_ALLOWED_ROOTS, ENV_FORBIDDEN_PATH_PREFIXES, ENV_STAGING_DIR, StagingPolicy,
+    slice_staged_pdf, validate_staging_dir_policy,
+};
+use crate::transport::{
+    ENV_ALL_PROXY, ENV_BLOCKED_HOST_SUFFIXES, ENV_HTTP_PROXY, ENV_HTTPS_PROXY, ENV_NO_PROXY,
+    HttpClient, TransportConfig,
+};
 
-const ENV_DISABLE_PDF_SLICE: &str = "ADFONTES_DISABLE_PDF_SLICE";
+/// Environment variable disabling local PDF slicing when set to a truthy value.
+pub const ENV_DISABLE_PDF_SLICE: &str = "ADFONTES_DISABLE_PDF_SLICE";
 const INTERRUPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Documented process environment variables honored by [`App::from_env`].
+pub const SUPPORTED_ENV_VARS: &[(&[&str], &str)] = &[
+    (
+        &[ENV_STAGING_DIR],
+        "Default staging directory override (absolute path)",
+    ),
+    (
+        &[ENV_EXTRA_ALLOWED_ROOTS],
+        "Additional allowed staging roots (OS path list)",
+    ),
+    (
+        &[ENV_FORBIDDEN_PATH_PREFIXES],
+        "Additional path prefixes blocked from staging (OS path list)",
+    ),
+    (
+        &[ENV_BLOCKED_HOST_SUFFIXES],
+        "Comma-separated domain suffixes blocked from outbound HTTP(S)",
+    ),
+    (
+        &[ENV_CONTACT_EMAIL],
+        "Contact email enabling Unpaywall and OpenAlex polite-pool queries",
+    ),
+    (
+        &[ENV_DISABLE_PDF_SLICE],
+        "Truthy value (1/true/yes/on) disables local PDF slicing",
+    ),
+    (
+        &[ENV_HTTPS_PROXY, ENV_HTTP_PROXY, ENV_ALL_PROXY, ENV_NO_PROXY],
+        "Standard HTTP(S) proxy settings (SOCKS proxies are rejected)",
+    ),
+];
+
+/// Formats [`SUPPORTED_ENV_VARS`] as a CLI `--help` section.
+#[must_use]
+pub fn format_env_vars_help() -> String {
+    const MAX_INLINE_LABEL_WIDTH: usize = 32;
+    let mut section = String::from("Environment variables:");
+    for (names, description) in SUPPORTED_ENV_VARS {
+        let label = names.join(", ");
+        section.push_str("\n  ");
+        section.push_str(&label);
+        if label.len() <= MAX_INLINE_LABEL_WIDTH {
+            let padding = MAX_INLINE_LABEL_WIDTH - label.len() + 2;
+            for _ in 0..padding {
+                section.push(' ');
+            }
+        } else {
+            section.push('\n');
+            for _ in 0..(MAX_INLINE_LABEL_WIDTH + 4) {
+                section.push(' ');
+            }
+        }
+        section.push_str(description);
+    }
+    section
+}
 
 /// Configured application runtime orchestrating `fetch` and `slice_pdf`.
 #[derive(Debug, Clone)]

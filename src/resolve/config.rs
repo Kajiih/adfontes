@@ -4,6 +4,9 @@ use std::fmt;
 
 use crate::model::{AdfontesError, ArxivId, Doi, HttpUrl, PmcId, Pmid, RfcNumber, ScholarlyId};
 
+/// Environment variable providing a contact email for Unpaywall and OpenAlex polite-pool queries.
+pub const ENV_CONTACT_EMAIL: &str = "ADFONTES_CONTACT_EMAIL";
+
 const MAX_EMAIL_TOTAL_LEN: usize = 254;
 const PLACEHOLDER_EMAIL_DOMAINS: &[&str] = &["example.com", "example.org", "example.net"];
 
@@ -70,7 +73,7 @@ impl ResolverConfig {
     /// Builds a [`ResolverConfig`] from process environment variables once at startup.
     #[must_use]
     pub fn from_env() -> Self {
-        let contact_email = std::env::var("ADFONTES_CONTACT_EMAIL")
+        let contact_email = std::env::var(ENV_CONTACT_EMAIL)
             .ok()
             .map(|raw| raw.trim().to_owned())
             .filter(|email| is_usable_contact_email(email));

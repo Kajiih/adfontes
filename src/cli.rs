@@ -7,9 +7,9 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use clap::error::ErrorKind as ClapErrorKind;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use crate::app::App;
+use crate::app::{App, format_env_vars_help};
 use crate::mcp::{McpTools, serve_io_until};
 use crate::model::{
     AdfontesError, FetchRequest, MAX_ALLOWED_PDF_MIB, PageSpan, ParsedTarget, PdfByteLimit,
@@ -84,7 +84,7 @@ where
     E: Write,
     F: FnMut() -> bool,
 {
-    let parsed = match CliArgs::try_parse_from(args) {
+    let parsed = match parse_cli_args(args) {
         Ok(cli) => cli,
         Err(clap_error) => {
             let rendered = clap_error.to_string();
@@ -168,6 +168,16 @@ enum CliCommand {
     },
     /// Run the newline-delimited JSON-RPC 2.0 stdio MCP server.
     Mcp,
+}
+
+fn parse_cli_args<I, T>(args: I) -> Result<CliArgs, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut command = CliArgs::command().after_long_help(format_env_vars_help());
+    let mut matches = command.try_get_matches_from_mut(args)?;
+    CliArgs::from_arg_matches_mut(&mut matches).map_err(|error| error.format(&mut command))
 }
 
 fn dispatch_command<R, W, F>(
@@ -336,6 +346,52 @@ mod tests {
                 .starts_with("adfontes ")
         );
         assert_eq!(version_stderr, b"");
+    }
+
+    #[test]
+    fn long_help_documents_all_supported_env_vars() {
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app();
+        let mut long_help = Vec::new();
+
+        let long_code = run_from_args_with_io(
+            ["adfontes", "--help"],
+            &app,
+            Cursor::new(b""),
+            &mut long_help,
+            &mut Vec::new(),
+            || false,
+        );
+
+        let long_text = String::from_utf8(long_help).unwrap();
+        let missing: Vec<&str> = crate::app::SUPPORTED_ENV_VARS
+            .iter()
+            .flat_map(|(names, _)| names.iter().copied())
+            .filter(|name| !long_text.contains(name))
+            .collect();
+        assert_eq!(long_code, EXIT_OK);
+        assert!(long_text.contains("Environment variables:"));
+        assert_eq!(missing, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn short_help_omits_environment_variables_section() {
+        let sandbox = TestAppSandbox::new();
+        let app = sandbox.app();
+        let mut short_help = Vec::new();
+
+        let short_code = run_from_args_with_io(
+            ["adfontes", "-h"],
+            &app,
+            Cursor::new(b""),
+            &mut short_help,
+            &mut Vec::new(),
+            || false,
+        );
+
+        let short_text = String::from_utf8(short_help).unwrap();
+        assert_eq!(short_code, EXIT_OK);
+        assert!(!short_text.contains("Environment variables:"));
     }
 
     #[test]

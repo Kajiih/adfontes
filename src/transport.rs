@@ -25,17 +25,20 @@ use self::body::{
     BodyReadLimits, decode_content_encoding, extract_content_encoding_tokens, extract_content_type,
     format_error_chain, read_bounded_http_body, remaining_timeout, select_body_read_policy,
 };
-pub use self::proxy::ProxyConfig;
 use self::proxy::{
     CachedProxyClient, ProxyClientSlots, ValidatedProxies, ValidatedProxy, scrub_hop_error,
     scrub_proxy_userinfo,
 };
+pub use self::proxy::{ENV_ALL_PROXY, ENV_HTTP_PROXY, ENV_HTTPS_PROXY, ENV_NO_PROXY, ProxyConfig};
 use self::ssrf::{
     SsrfDnsResolver, find_ssrf_block_reason, is_loopback_target_allowed,
     normalize_and_validate_blocked_suffix, parse_blocked_host_suffixes, validate_hostname_policy,
     validate_proxied_target_dns,
 };
 use crate::model::{AdfontesError, HttpUrl, PdfByteLimit};
+
+/// Environment variable listing comma-separated domain suffixes blocked from outbound HTTP(S).
+pub const ENV_BLOCKED_HOST_SUFFIXES: &str = "ADFONTES_BLOCKED_HOST_SUFFIXES";
 
 /// Default end-to-end HTTP header, redirect, per-chunk idle, and non-PDF body timeout (`20 s`).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -83,7 +86,7 @@ impl TransportConfig {
     /// Reads proxy settings and optional `ADFONTES_BLOCKED_HOST_SUFFIXES` once at startup.
     #[must_use]
     pub fn from_env() -> Self {
-        let blocked_host_suffixes = std::env::var("ADFONTES_BLOCKED_HOST_SUFFIXES")
+        let blocked_host_suffixes = std::env::var(ENV_BLOCKED_HOST_SUFFIXES)
             .ok()
             .map_or_default(|raw| parse_blocked_host_suffixes(&raw));
         Self {

@@ -13,10 +13,12 @@ use std::path::{Path, PathBuf};
 
 pub(super) use self::confined::{ConfinedDir, ConfinedPdfBytes};
 use self::confined::{ConfinedPdfTarget, WalkMode, read_confined_pdf, walk_confined_dir};
-pub use self::policy::StagingPolicy;
 use self::policy::{
     AllowedRoot, PlatformConfinement, ResolvedPolicy, default_user_temp_subdir,
     direct_staging_subdir, join_normal_segments, match_allowed_root, normalize_candidate_path,
+};
+pub use self::policy::{
+    ENV_EXTRA_ALLOWED_ROOTS, ENV_FORBIDDEN_PATH_PREFIXES, ENV_STAGING_DIR, StagingPolicy,
 };
 use crate::model::AdfontesError;
 

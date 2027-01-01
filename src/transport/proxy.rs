@@ -9,6 +9,15 @@ use ipnet::IpNet;
 use super::body::format_error_chain;
 use crate::model::{AdfontesError, HttpUrl, UrlHost};
 
+/// Environment variable specifying an HTTP proxy URL.
+pub const ENV_HTTP_PROXY: &str = "HTTP_PROXY";
+/// Environment variable specifying an HTTPS proxy URL.
+pub const ENV_HTTPS_PROXY: &str = "HTTPS_PROXY";
+/// Environment variable specifying a fallback HTTP(S) proxy URL.
+pub const ENV_ALL_PROXY: &str = "ALL_PROXY";
+/// Environment variable specifying comma-separated proxy bypass hosts, suffixes, or CIDRs.
+pub const ENV_NO_PROXY: &str = "NO_PROXY";
+
 const SCHEME_HTTP: &str = "http";
 const SCHEME_HTTPS: &str = "https";
 const KEY_HTTP_PROXY: &str = "http_proxy";
@@ -46,10 +55,10 @@ impl ProxyConfig {
     /// Reads scheme-specific proxy settings from standard environment variables once at startup.
     #[must_use]
     pub fn from_env() -> Self {
-        let http = first_non_empty_env(KEY_HTTP_PROXY, "HTTP_PROXY");
-        let https = first_non_empty_env(KEY_HTTPS_PROXY, "HTTPS_PROXY");
-        let all = first_non_empty_env(KEY_ALL_PROXY, "ALL_PROXY");
-        let no_proxy_raw = first_non_empty_env(KEY_NO_PROXY, "NO_PROXY").unwrap_or_default();
+        let http = first_non_empty_env(KEY_HTTP_PROXY, ENV_HTTP_PROXY);
+        let https = first_non_empty_env(KEY_HTTPS_PROXY, ENV_HTTPS_PROXY);
+        let all = first_non_empty_env(KEY_ALL_PROXY, ENV_ALL_PROXY);
+        let no_proxy_raw = first_non_empty_env(KEY_NO_PROXY, ENV_NO_PROXY).unwrap_or_default();
         let no_proxy = no_proxy_raw
             .split(',')
             .map(str::trim)

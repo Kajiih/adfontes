@@ -18,7 +18,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-pub use self::config::ResolverConfig;
+pub use self::config::{ENV_CONTACT_EMAIL, ResolverConfig};
 use self::content::dispatch_http_response;
 use self::http::{ACCEPT_WEB_PREFERRED, BudgetError, HTTP_OK, ResolveBudget};
 use self::oa_pool::{LandingPoolOutcome, try_oa_landing_pool, try_oa_pdf_pool};
