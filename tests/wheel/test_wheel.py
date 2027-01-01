@@ -46,9 +46,7 @@ CLI_CASES = (
     CliCase(("fetch", "--help"), 0, stdout_contains="Usage: adfontes fetch"),
     CliCase(("slice-pdf", "--help"), 0, stdout_contains="Usage: adfontes slice-pdf"),
     CliCase(("mcp", "--help"), 0, stdout_contains="Usage: adfontes mcp"),
-    CliCase(
-        ("fetch", "ftp://example.org/disallowed"), 1, stderr_contains="safety block"
-    ),
+    CliCase(("fetch", "ftp://example.org/disallowed"), 1, stderr_contains="safety block"),
     CliCase(
         ("fetch", "2409.13740", "--max-pdf-mib", "0"),
         2,
@@ -68,10 +66,7 @@ CLOSED_PIPE_CASES = (
 def wheel_cli_outcomes(installed_venv: Venv) -> dict[tuple[str, ...], Outcome]:
     """Run each `CLI_CASES` invocation once per installed-wheel session."""
     executable = str(installed_venv.executable("adfontes"))
-    return {
-        tuple(case.args): installed_venv.run([executable, *case.args])
-        for case in CLI_CASES
-    }
+    return {tuple(case.args): installed_venv.run([executable, *case.args]) for case in CLI_CASES}
 
 
 @pytest.fixture(scope="session")
@@ -150,9 +145,7 @@ def test_cli_main_maps_keyboard_interrupt_to_130(installed_venv: Venv) -> None:
         cli.main()
         """
     )
-    outcome = installed_venv.run(
-        [str(installed_venv.executable("python")), "-c", script]
-    )
+    outcome = installed_venv.run([str(installed_venv.executable("python")), "-c", script])
     assert outcome.exit_code == 130
     assert outcome.stderr == ""
 
@@ -185,9 +178,7 @@ def test_cli_main_preserves_committed_exit_code_on_late_keyboard_interrupt(
             builtins.SystemExit = real_system_exit
         """
     )
-    outcome = installed_venv.run(
-        [str(installed_venv.executable("python")), "-c", script]
-    )
+    outcome = installed_venv.run([str(installed_venv.executable("python")), "-c", script])
     assert outcome.exit_code == 7
     assert outcome.stderr == ""
 
@@ -203,9 +194,7 @@ def test_macos_extension_codesign(installed_venv: Venv) -> None:
         ]
     )
     assert locate.exit_code == 0, locate.stderr
-    installed_venv.check(
-        ["codesign", "--verify", "--strict", locate.stdout.rstrip("\n")]
-    )
+    installed_venv.check(["codesign", "--verify", "--strict", locate.stdout.rstrip("\n")])
 
 
 @pytest.mark.parametrize("case", CLI_CASES, ids=lambda case: "_".join(case.args))
@@ -243,9 +232,7 @@ def test_python_module_entrypoint_parity(
     assert via_module == wheel_cli_outcomes[(cli_flag,)]
 
 
-@pytest.mark.parametrize(
-    "case", CLOSED_PIPE_CASES, ids=lambda case: "_".join(case.args)
-)
+@pytest.mark.parametrize("case", CLOSED_PIPE_CASES, ids=lambda case: "_".join(case.args))
 def test_cli_closed_stdout_epipe(installed_venv: Venv, case: CliCase) -> None:
     """Verify CLI invocations exit cleanly without stderr noise on closed stdout pipes."""
     outcome = installed_venv.run_closed_stdout(

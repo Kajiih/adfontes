@@ -85,9 +85,7 @@ class Venv:
         """Return the path of console script or interpreter `stem` inside the environment."""
         return self.root / "venv" / "bin" / stem
 
-    def install(
-        self, artifact: pathlib.Path, extra_env: Mapping[str, str] | None = None
-    ) -> None:
+    def install(self, artifact: pathlib.Path, extra_env: Mapping[str, str] | None = None) -> None:
         """Install a wheel or sdist into the environment with `uv pip`."""
         _check_command(
             [
@@ -107,13 +105,9 @@ class Venv:
         """Run `command` inside the virtual environment and capture its output."""
         return _run_command(command, cwd=self.root, env=self.env, stdin=stdin)
 
-    def run_closed_stdout(
-        self, command: Sequence[str], *, stdin: str | None = None
-    ) -> Outcome:
+    def run_closed_stdout(self, command: Sequence[str], *, stdin: str | None = None) -> Outcome:
         """Run `command` with stdout connected to an already-closed pipe read end."""
-        return _run_with_closed_stdout(
-            command, cwd=self.root, env=self.env, stdin=stdin
-        )
+        return _run_with_closed_stdout(command, cwd=self.root, env=self.env, stdin=stdin)
 
     def check(self, command: Sequence[str]) -> None:
         """Run `command` inside the environment and fail loudly on non-zero exit."""
@@ -149,6 +143,30 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+def pytest_ignore_collect(collection_path: pathlib.Path, config: pytest.Config) -> bool | None:
+    """Skip wheel tests during ambient discovery unless `tests/wheel` is targeted directly."""
+    if (
+        config.getoption("--wheel-dir", default=None) is not None
+        or config.getoption("--sdist-dir", default=None) is not None
+    ):
+        return None
+    wheel_dir = pathlib.Path(__file__).resolve().parent
+    if _wheel_dir_explicitly_targeted(config, wheel_dir):
+        return None
+    return True if collection_path.resolve().is_relative_to(wheel_dir) else None
+
+
+def _wheel_dir_explicitly_targeted(config: pytest.Config, wheel_dir: pathlib.Path) -> bool:
+    """Return true when pytest was invoked inside `wheel_dir` or passed a path under it."""
+    invocation_dir = config.invocation_params.dir.resolve()
+    if config.args_source == pytest.Config.ArgsSource.ARGS:
+        return any(
+            (invocation_dir / arg.split("::", 1)[0]).resolve().is_relative_to(wheel_dir)
+            for arg in config.args
+        )
+    return invocation_dir.is_relative_to(wheel_dir)
+
+
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     """Parametrize every interpreter-backed fixture over `--python` entries."""
     if "interpreter" in metafunc.fixturenames:
@@ -162,9 +180,7 @@ def suite_config(request: pytest.FixtureRequest) -> SuiteConfig:
     wheel_dir: pathlib.Path | None = request.config.getoption("--wheel-dir")
     sdist_dir: pathlib.Path | None = request.config.getoption("--sdist-dir")
     if wheel_dir is None and sdist_dir is None:
-        raise pytest.UsageError(
-            "at least one of --wheel-dir or --sdist-dir is required"
-        )
+        raise pytest.UsageError("at least one of --wheel-dir or --sdist-dir is required")
     try:
         wheel = _single_match(wheel_dir, "*.whl") if wheel_dir is not None else None
         sdist = _single_match(sdist_dir, "*.tar.gz") if sdist_dir is not None else None
@@ -204,18 +220,10 @@ def wheel_archive(wheel_artifact: pathlib.Path) -> WheelArchive:
         entries = frozenset(archive.namelist())
         wheel_files = [entry for entry in entries if entry.endswith(".dist-info/WHEEL")]
         wheel_metadata = (
-            archive.read(wheel_files[0]).decode("utf-8")
-            if len(wheel_files) == 1
-            else ""
+            archive.read(wheel_files[0]).decode("utf-8") if len(wheel_files) == 1 else ""
         )
-        metadata_files = [
-            entry for entry in entries if entry.endswith(".dist-info/METADATA")
-        ]
-        dist_info = (
-            metadata_files[0].removesuffix("/METADATA")
-            if len(metadata_files) == 1
-            else ""
-        )
+        metadata_files = [entry for entry in entries if entry.endswith(".dist-info/METADATA")]
+        dist_info = metadata_files[0].removesuffix("/METADATA") if len(metadata_files) == 1 else ""
         metadata = archive.read(metadata_files[0]).decode("utf-8") if dist_info else ""
     scripts = tuple(sorted(entry for entry in entries if ".data/scripts/" in entry))
     license_prefix = f"{dist_info}/licenses/"
@@ -312,9 +320,7 @@ def _single_match(directory: pathlib.Path, pattern: str) -> pathlib.Path:
     """Return the only file matching `pattern` in `directory`."""
     matches = sorted(directory.glob(pattern))
     if len(matches) != 1:
-        raise ValueError(
-            f"Expected exactly one {pattern} in {directory}, found {matches}"
-        )
+        raise ValueError(f"Expected exactly one {pattern} in {directory}, found {matches}")
     return matches[0].resolve()
 
 

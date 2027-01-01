@@ -24,6 +24,52 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-x86_64-unknown-linux
 [package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-aarch64-unknown-linux-musl.tar.gz"
 
+[lib]
+name = "adfontes"
+path = "src/lib.rs"
+
+[[bin]]
+name = "adfontes"
+path = "src/bin/adfontes.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+cssparser = "0.38"
+cssparser-color = "0.6"
+encoding_rs = "0.8"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+html5ever = "0.40"
+ipnet = "2.11"
+lopdf = { version = "0.48", default-features = false }
+mime = "0.3"
+omnicoach-arch = "0.0.1"
+percent-encoding = "2.3"
+pulldown-cmark = { version = "0.13", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"] }
+roxmltree = "0.21"
+rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std"] }
+scraper = { version = "0.29", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+thiserror = "2.0"
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
+url = "2.5"
+
+[dev-dependencies]
+indoc = "2.0"
+insta = "1.49"
+pretty_assertions = "1.4"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rstest = "0.29"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tempfile = "3.27"
+wiremock = "0.6"
+
+[lints]
+workspace = true
+
 [workspace]
 resolver = "3"
 members = [".", "crates/adfontes-py"]
@@ -65,71 +111,6 @@ unused_qualifications = "deny"
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
 private_intra_doc_links = "deny"
-
-[lib]
-name = "adfontes"
-path = "src/lib.rs"
-
-[[bin]]
-name = "adfontes"
-path = "src/bin/adfontes.rs"
-
-[dependencies]
-clap = { version = "4.6", features = ["derive"] }
-cssparser = "0.38"
-cssparser-color = "0.6"
-encoding_rs = "0.8"
-flate2 = { version = "1.1", default-features = false, features = [
-    "rust_backend"
-] }
-html5ever = "0.40"
-ipnet = "2.11"
-lopdf = { version = "0.48", default-features = false }
-mime = "0.3"
-omnicoach-arch = "0.0.1"
-percent-encoding = "2.3"
-pulldown-cmark = { version = "0.13", default-features = false }
-reqwest = { version = "0.13", default-features = false, features = [
-    "http2",
-    "rustls"
-] }
-roxmltree = "0.21"
-rustix = { version = "1.1", default-features = false, features = [
-    "fs",
-    "process",
-    "std"
-] }
-scraper = { version = "0.29", default-features = false }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.11"
-tar = { version = "0.4", default-features = false }
-thiserror = "2.0"
-tokio = { version = "1", default-features = false, features = [
-    "macros",
-    "net",
-    "rt",
-    "sync",
-    "time"
-] }
-url = "2.5"
-
-[dev-dependencies]
-indoc = "2.0"
-insta = "1.49"
-pretty_assertions = "1.4"
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
-rstest = "0.29"
-rustls = { version = "0.23", default-features = false, features = [
-    "aws_lc_rs",
-    "std",
-    "tls12"
-] }
-tempfile = "3.27"
-wiremock = "0.6"
-
-[lints]
-workspace = true
 
 [profile.release]
 # Preserve Mach-O linker ad-hoc LC_CODE_SIGNATURE on Apple Silicon binaries and cdylib wheels;

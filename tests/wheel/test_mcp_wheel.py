@@ -88,9 +88,7 @@ def test_mcp_session_exits_cleanly(mcp_roundtrip: McpRoundtrip) -> None:
 
 def test_mcp_handshake_and_tools_list(mcp_roundtrip: McpRoundtrip) -> None:
     """Verify MCP 2025-11-25 initialization negotiation and advertised tool catalog."""
-    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, (
-        mcp_roundtrip.outcome.stderr
-    )
+    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, mcp_roundtrip.outcome.stderr
     init_reply, tools_reply, _, _ = mcp_roundtrip.replies
     assert init_reply["result"]["protocolVersion"] == "2025-11-25"
     tools = tools_reply["result"]["tools"]
@@ -99,9 +97,7 @@ def test_mcp_handshake_and_tools_list(mcp_roundtrip: McpRoundtrip) -> None:
 
 def test_mcp_null_id_rejected(mcp_roundtrip: McpRoundtrip) -> None:
     """Verify incoming null-id requests are rejected with `-32600` per MCP."""
-    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, (
-        mcp_roundtrip.outcome.stderr
-    )
+    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, mcp_roundtrip.outcome.stderr
     _, _, null_id_reply, _ = mcp_roundtrip.replies
     assert null_id_reply["id"] is None
     assert null_id_reply["error"]["code"] == -32600
@@ -109,9 +105,7 @@ def test_mcp_null_id_rejected(mcp_roundtrip: McpRoundtrip) -> None:
 
 def test_mcp_batch_rejection(mcp_roundtrip: McpRoundtrip) -> None:
     """Verify MCP rejects JSON-RPC batch arrays with `-32600`."""
-    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, (
-        mcp_roundtrip.outcome.stderr
-    )
+    assert len(mcp_roundtrip.replies) == MCP_EXPECTED_REPLY_COUNT, mcp_roundtrip.outcome.stderr
     _, _, _, batch_reply = mcp_roundtrip.replies
     assert batch_reply["error"]["code"] == -32600
 

@@ -11,6 +11,8 @@ Run the narrowest verification checks covering your changes, and run the full ga
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked`
 - `omnicoach code`
 - `omnicoach arch`
+- `ruff check .`
+- `ruff format --check .`
 - `cargo deny --workspace --locked check`
 - `zizmor --offline --strict-collection .` *(when editing `.github/workflows/`)*
 - `cargo publish --dry-run --locked --allow-dirty`

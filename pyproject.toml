@@ -36,3 +36,12 @@ include = [
 manifest-path = "crates/adfontes-py/Cargo.toml"
 module-name = "adfontes._adfontes"
 python-source = "crates/adfontes-py/python"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.uv]
+managed = false
