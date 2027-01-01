@@ -35,8 +35,8 @@ impl App {
     }
 
     /// Validates confined staging policy before network egress, retrieves `request.target`
-    /// interruptibly on a short-lived Tokio runtime, and stages the document atomically (`0600`),
-    /// returning the bounded (`<= 3,600 B`) compact navigation manifest.
+    /// interruptibly on a short-lived Tokio runtime, and stages the document atomically (`0600` on
+    /// Unix), returning the bounded (`<= 3,600 B`) compact navigation manifest.
     ///
     /// Returns [`RunOutcome::Interrupted`] without materializing directories if `should_stop`
     /// trips before or during retrieval.
@@ -60,8 +60,8 @@ impl App {
     }
 
     /// Enforces `ADFONTES_DISABLE_PDF_SLICE` fail-closed, then validates, slices, and writes
-    /// (`0600`) a `1..=8`-page vector PDF slice and any companion `.extracted.md` text file,
-    /// returning the compact plain-text slice summary.
+    /// (`0600` on Unix) a `1..=8`-page vector PDF slice and any companion `.extracted.md` text
+    /// file, returning the compact plain-text slice summary.
     ///
     /// # Errors
     ///
@@ -144,7 +144,8 @@ struct AppConfig {
     transport: TransportConfig,
     /// Upstream repository endpoints and optional `ADFONTES_CONTACT_EMAIL`.
     resolver: ResolverConfig,
-    /// Confined filesystem staging policy (`ADFONTES_STAGING_DIR`, allowed/forbidden roots, UID).
+    /// Confined filesystem staging policy (`ADFONTES_STAGING_DIR`, allowed/forbidden roots, and
+    /// Unix UID on POSIX).
     staging: StagingPolicy,
     /// Disables local PDF slicing when `ADFONTES_DISABLE_PDF_SLICE` is truthy.
     disable_pdf_slice: bool,

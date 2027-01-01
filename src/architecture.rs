@@ -71,14 +71,17 @@ omnicoach_arch::define_architecture! {
         oa_pool      => [content, http, session],
     }),
     /// Confined filesystem staging, TOC/page indexing, PDF slicing, and compact manifests (`stage`).
-    Stage        => [Extract, Pdf, Model] (owns_external: ["sha2", "rustix"]) (modules: {
+    Stage        => [Extract, Pdf, Model] (owns_external: ["sha2", "rustix", "dunce"]) (modules: {
         outcome   => [],
         naming    => [],
         companion => [outcome],
         manifest  => [outcome],
         sandbox   => [] (modules: {
             policy   => [],
-            confined => [policy],
+            confined => [policy] (modules: {
+                unix    => [],
+                windows => [],
+            }),
         }),
     }),
     /// Newline-delimited JSON-RPC 2.0 stdio MCP protocol server exposing `fetch` and `slice_pdf` (`mcp`).

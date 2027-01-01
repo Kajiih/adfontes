@@ -1,7 +1,7 @@
-//! Confined filesystem staging policy, symlink guards, and atomic `0600` file writes.
+//! Confined filesystem staging policy, symlink/junction guards, and atomic file writes.
 
-#[cfg(not(unix))]
-compile_error!("adfontes supports Unix/POSIX platforms only");
+#[cfg(not(any(unix, windows)))]
+compile_error!("adfontes supports Unix/POSIX and Windows platforms only");
 
 mod confined;
 mod policy;
@@ -15,8 +15,8 @@ pub(super) use self::confined::{ConfinedDir, ConfinedPdfBytes};
 use self::confined::{ConfinedPdfTarget, WalkMode, read_confined_pdf, walk_confined_dir};
 pub use self::policy::StagingPolicy;
 use self::policy::{
-    AllowedRoot, ResolvedPolicy, RootKind, default_user_temp_subdir, join_normal_segments,
-    match_allowed_root, normalize_candidate_path, private_adfontes_subdir_name,
+    AllowedRoot, PlatformConfinement, ResolvedPolicy, default_user_temp_subdir,
+    direct_staging_subdir, join_normal_segments, match_allowed_root, normalize_candidate_path,
 };
 use crate::model::AdfontesError;
 
@@ -24,22 +24,20 @@ use crate::model::AdfontesError;
 #[derive(Debug, Clone)]
 pub struct ValidatedStagingPlan {
     root: AllowedRoot,
-    shared_temp_roots: Vec<PathBuf>,
+    platform: PlatformConfinement,
     relative_tail: Vec<OsString>,
     expected_path: PathBuf,
-    effective_uid: u32,
 }
 
 impl ValidatedStagingPlan {
-    /// Creates any missing directories below the matched allowed root with `0700` permissions and
-    /// UID ownership enforcement, returning a pinned [`ConfinedDir`] handle.
+    /// Creates any missing directories below the matched allowed root (enforcing `0700`
+    /// permissions and UID ownership on Unix), returning a [`ConfinedDir`] handle.
     pub(super) fn materialize(&self) -> Result<ConfinedDir, AdfontesError> {
         let maybe_dir = walk_confined_dir(
             &self.root,
-            &self.shared_temp_roots,
+            &self.platform,
             &self.relative_tail,
             &self.expected_path,
-            self.effective_uid,
             WalkMode::CreateAndOpen,
         )?;
         maybe_dir.ok_or_else(|| AdfontesError::SafetyBlock {
@@ -61,8 +59,8 @@ impl ValidatedStagingPlan {
 ///
 /// Returns [`AdfontesError::SafetyBlock`] if the target path escapes allowed roots, targets
 /// configured forbidden prefixes, VCS/credential directories, or forbidden config roots,
-/// traverses an existing symlink or non-directory, or contains control characters or `..`
-/// traversal segments.
+/// traverses an existing symlink, junction, or non-directory, or contains control characters or
+/// `..` traversal segments.
 pub fn validate_staging_dir_policy(
     requested: Option<&Path>,
     policy: &StagingPolicy,
@@ -70,10 +68,9 @@ pub fn validate_staging_dir_policy(
     let plan = plan_confined_staging_dir(requested, policy)?;
     let _ = walk_confined_dir(
         &plan.root,
-        &plan.shared_temp_roots,
+        &plan.platform,
         &plan.relative_tail,
         &plan.expected_path,
-        plan.effective_uid,
         WalkMode::ValidateOnly,
     )?;
     Ok(plan)
@@ -98,6 +95,7 @@ impl TestSandbox {
         let dir = tempfile::tempdir().expect("temporary test sandbox must be creatable");
         let stage = dir.path().join("stage");
         std::fs::create_dir(&stage).expect("temporary test staging root must be creatable");
+        #[cfg(unix)]
         std::fs::set_permissions(&stage, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .expect("temporary test staging root mode must be settable");
         Self { _dir: dir, stage }
@@ -140,9 +138,9 @@ impl Default for TestSandbox {
     }
 }
 
-/// Validates and creates (if needed) a confined staging directory with `0700` Unix permissions and
-/// UID ownership enforcement on every directory below the allowed root, returning a pinned
-/// [`ConfinedDir`] handle for TOCTOU-free file operations.
+/// Validates and creates (if needed) a confined staging directory (enforcing `0700` Unix
+/// permissions and UID ownership on Unix), returning a [`ConfinedDir`] handle for confined file
+/// operations.
 pub(super) fn resolve_confined_staging_dir(
     requested: Option<&Path>,
     policy: &StagingPolicy,
@@ -174,12 +172,11 @@ pub(super) fn read_bounded_confined_pdf(
 
     read_confined_pdf(ConfinedPdfTarget {
         root: matched.root,
-        shared_temp_roots: &resolved.shared_temp_roots,
+        platform: &resolved.platform,
         parent_dirs,
         parent_path: &parent_path,
         file_name: file_name.as_os_str(),
         canonical_pdf,
-        effective_uid: resolved.effective_uid,
     })
 }
 
@@ -204,10 +201,12 @@ fn plan_confined_staging_dir(
     let matched = match_allowed_root(&abs_candidate, &resolved.allowed_roots)?;
     let mut relative_tail = matched.tail;
 
-    // Never write directly into shared world-writable `/tmp` or non-private temp root; use a
-    // private per-UID `0700` subdirectory automatically.
-    if relative_tail.is_empty() && matched.root.kind == RootKind::SharedTemp {
-        relative_tail.push(OsString::from(private_adfontes_subdir_name(policy)));
+    // On Unix, never write directly into shared world-writable `/tmp` or a non-private temp root;
+    // descend into a private per-UID `0700` subdirectory automatically.
+    if relative_tail.is_empty()
+        && let Some(subdir) = direct_staging_subdir(matched.root, policy)
+    {
+        relative_tail.push(subdir);
     }
 
     let expected_path = join_normal_segments(&matched.root.canonical, &relative_tail);
@@ -215,9 +214,8 @@ fn plan_confined_staging_dir(
 
     Ok(ValidatedStagingPlan {
         root: matched.root.clone(),
-        shared_temp_roots: resolved.shared_temp_roots,
+        platform: resolved.platform,
         relative_tail,
         expected_path,
-        effective_uid: resolved.effective_uid,
     })
 }

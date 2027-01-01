@@ -45,7 +45,7 @@ pub struct StagedResult {
 pub struct StagedPdfSlice {
     /// Original source PDF path.
     pub source_pdf_path: PathBuf,
-    /// Newly written standalone vector PDF slice path (`0600`).
+    /// Newly written standalone vector PDF slice path (`0600` on Unix).
     pub slice_pdf_path: PathBuf,
     /// Total page count of the source PDF.
     pub total_pages: u32,
@@ -61,8 +61,8 @@ pub struct StagedPdfSlice {
 
 impl ValidatedStagingPlan {
     /// Stages an already-resolved [`ExtractedDocument`] into this pre-validated staging directory
-    /// with per-file atomic (`0600`) writes and builds its bounded (`<= 3,600 B`) navigation
-    /// manifest.
+    /// with per-file atomic writes (`0600` on Unix) and builds its bounded (`<= 3,600 B`)
+    /// navigation manifest.
     ///
     /// For PDF payloads (already validated and indexed during resolution), prepares any companion
     /// `<slug>.extracted.md` text file and [`crate::model::PdfIndex`] in memory and drops raw
@@ -158,12 +158,12 @@ impl ValidatedStagingPlan {
     }
 }
 
-/// Validates, slices, and writes (`0600`) a `1..=8`-page vector PDF slice and any companion
+/// Validates, slices, and writes (`0600` on Unix) a `1..=8`-page vector PDF slice and any companion
 /// `.extracted.md` text file from a local confined staged PDF file.
 ///
 /// Validates, slices, and extracts retained page text in memory before creating directories or
-/// writing per-file `0600` outputs, and removes any stale `*_p*.extracted.md` when re-slicing a
-/// scanned span over an earlier readable slice.
+/// writing per-file outputs (`0600` on Unix), and removes any stale `*_p*.extracted.md` when
+/// re-slicing a scanned span over an earlier readable slice.
 ///
 /// # Errors
 ///
@@ -257,6 +257,7 @@ fn stage_optional_pdf_text(
 mod tests {
     use std::fs;
     use std::num::NonZeroU32;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -267,8 +268,13 @@ mod tests {
     use crate::pdf::{build_test_cmap_bomb_pdf, build_test_pdf, index_pdf_bytes};
 
     fn assert_owner_only_file(path: &Path) {
-        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        #[cfg(not(unix))]
+        assert!(path.is_file());
     }
 
     fn pdf_doc(bytes: Vec<u8>, metadata: WorkMetadata) -> ExtractedDocument {

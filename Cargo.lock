@@ -9,6 +9,7 @@ dependencies = [
  "clap",
  "cssparser",
  "cssparser-color",
+ "dunce",
  "encoding_rs",
  "flate2",
  "html5ever",
