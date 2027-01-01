@@ -9,6 +9,7 @@ import datetime
 import json
 import signal
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -110,6 +111,7 @@ def test_mcp_batch_rejection(mcp_roundtrip: McpRoundtrip) -> None:
     assert batch_reply["error"]["code"] == -32600
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix SIGINT delivery over live stdio")
 def test_mcp_live_sigint_exits_130_without_stderr(installed_venv: Venv) -> None:
     """Verify live `SIGINT` interrupts `adfontes mcp` cleanly with exit `130` and no traceback."""
     result = _run_mcp_interrupt(

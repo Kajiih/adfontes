@@ -33,10 +33,21 @@ jobs:
         LICENSE
         THIRD_PARTY_NOTICES
 
+  build-windows:
+    uses: $/.github/workflows/windows-release-artifacts.yml
+    permissions:
+      contents: read
+    with:
+      bin_name: "adfontes"
+      build_wheels: true
+      license_files: |
+        LICENSE
+        THIRD_PARTY_NOTICES
+
   github-release:
     name: Create GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build]
+    needs: [build, build-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

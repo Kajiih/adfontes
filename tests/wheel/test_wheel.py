@@ -18,7 +18,9 @@ if TYPE_CHECKING:
     from .conftest import NativeRunner, Outcome, Venv, WheelArchive
 
 MAX_WHEEL_BYTES = 15 * 1024 * 1024
-EXTENSION_ENTRY = "adfontes/_adfontes.abi3.so"
+EXTENSION_ENTRY = (
+    "adfontes/_adfontes.pyd" if sys.platform == "win32" else "adfontes/_adfontes.abi3.so"
+)
 REQUIRED_ENTRIES = frozenset(
     {
         "adfontes/__init__.py",
@@ -90,7 +92,7 @@ def test_wheel_archive_entries_and_no_scripts(wheel_archive: WheelArchive) -> No
 def test_wheel_abi3_tag_and_single_extension(wheel_archive: WheelArchive) -> None:
     """Verify `.dist-info/WHEEL` declares `cp310-abi3` and packs one native extension."""
     assert EXTENSION_ENTRY in wheel_archive.entries
-    assert sum(name.endswith(".so") for name in wheel_archive.entries) == 1
+    assert sum(name.endswith((".so", ".pyd")) for name in wheel_archive.entries) == 1
     assert "Tag: cp310-abi3-" in wheel_archive.wheel_metadata
 
 

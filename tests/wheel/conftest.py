@@ -83,7 +83,8 @@ class Venv:
 
     def executable(self, stem: str) -> pathlib.Path:
         """Return the path of console script or interpreter `stem` inside the environment."""
-        return self.root / "venv" / "bin" / stem
+        scripts = ("Scripts", f"{stem}.exe") if os.name == "nt" else ("bin", stem)
+        return self.root.joinpath("venv", *scripts)
 
     def install(self, artifact: pathlib.Path, extra_env: Mapping[str, str] | None = None) -> None:
         """Install a wheel or sdist into the environment with `uv pip`."""
