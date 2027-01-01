@@ -10,8 +10,8 @@ description: >-
   private/internal networks.
 license: MIT
 compatibility: >-
-  Unix/POSIX (Linux, macOS) with the `adfontes` CLI or stdio MCP server and
-  outbound HTTP(S) access.
+  Linux, macOS, and Windows (x86_64, Tier 2) with the `adfontes` CLI or stdio
+  MCP server and outbound HTTP(S) access.
 metadata:
   author: Julian Paquerot
   repository: https://github.com/Kajiih/adfontes
@@ -62,6 +62,6 @@ Inspect the bounded (`≤ 3,600 B`) provenance manifest returned by `fetch`:
 
 ## 3. Staging & Safety Rules
 
-- **Use confined staging directories:** Omit `output_dir` (uses `ADFONTES_STAGING_DIR` or `$TMPDIR/adfontes-<uid>`) or pass a permitted temp/allowed root (`ADFONTES_EXTRA_ALLOWED_ROOTS`). VCS metadata (`.git`, `.jj`, `.hg`), credential directories (`.ssh`, `.aws`, `.kube`), symlinks, and configured forbidden prefixes are rejected fail-closed.
+- **Use confined staging directories:** Omit `output_dir` (uses `ADFONTES_STAGING_DIR`, `$TMPDIR/adfontes-<uid>` on Unix, or `%TEMP%\adfontes` on Windows) or pass a permitted temp/allowed root (`ADFONTES_EXTRA_ALLOWED_ROOTS`). VCS metadata (`.git`, `.jj`, `.hg`), credential directories (`.ssh`, `.aws`, `.kube`), symlinks/junctions, and configured forbidden prefixes are rejected fail-closed.
 - **Escalate client-rendered SPAs:** If a dynamic web page yields `METADATA_ONLY` with no readable body text, switch to a browser tool rather than scraping raw HTML.
 - **MCP server mode:** Start the stdio JSON-RPC `2.0` server with `adfontes mcp`.

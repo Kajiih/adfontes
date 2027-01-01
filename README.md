@@ -23,6 +23,8 @@ cargo binstall adfontes          # prebuilt GitHub Release binary
 cargo install adfontes --locked  # compile from source
 ```
 
+Prebuilt packages are published for Linux (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`, Tier 2 best-effort).
+
 ---
 
 ## Quickstart
@@ -88,10 +90,21 @@ Configure staging confinement, outbound host rules, and polite-pool metadata acc
 
 | Variable | Purpose |
 | :--- | :--- |
-| `ADFONTES_STAGING_DIR` | Default staging directory (absolute path; defaults to `$TMPDIR/adfontes-<uid>`). |
-| `ADFONTES_EXTRA_ALLOWED_ROOTS` | Additional allowed staging roots (colon-separated absolute paths; `-o` is confined to temp and configured roots). |
-| `ADFONTES_FORBIDDEN_PATH_PREFIXES` | Additional path prefixes blocked from staging (colon-separated absolute paths). |
+| `ADFONTES_STAGING_DIR` | Default staging directory override (absolute path). |
+| `ADFONTES_EXTRA_ALLOWED_ROOTS` | Additional allowed staging roots (OS path list; `-o` is confined to temp and configured roots). |
+| `ADFONTES_FORBIDDEN_PATH_PREFIXES` | Additional path prefixes blocked from staging (OS path list). |
 | `ADFONTES_BLOCKED_HOST_SUFFIXES` | Comma-separated domain suffixes blocked from outbound HTTP(S). |
 | `ADFONTES_CONTACT_EMAIL` | Contact email enabling Unpaywall and OpenAlex polite-pool queries. |
 | `ADFONTES_DISABLE_PDF_SLICE` | Truthy value (`1`, `true`, `yes`, `on`) disables local PDF slicing. |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | Standard HTTP(S) proxy settings (SOCKS proxies are rejected). |
+
+### Platform Differences
+
+All platforms confine staging to allowed roots and block symlinks, VCS metadata, and credential directories. Platform-specific defaults and isolation:
+
+| | Linux & macOS (Tier 1) | Windows (Tier 2) |
+| :--- | :--- | :--- |
+| **Default staging dir** | `$TMPDIR/adfontes-<uid>` | `%TEMP%\adfontes` |
+| **Path-list separator** | `:` | `;` |
+| **File permissions** | Owner-only (`0600` / `0700`) | Inherited user-profile ACLs |
+| **Symlink swap races** | Blocked (handle-pinned) | Best-effort (path-checked) |
