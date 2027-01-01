@@ -50,9 +50,9 @@ jobs:
         with:
           target: x64
           args: --release --locked --out dist
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          tool: uv
+          enable-cache: false
       - name: Verify wheel
         shell: bash
         run: uv run --no-project --with 'pytest>=8.3,<10' pytest -q -p no:cacheprovider tests/wheel --wheel-dir dist --python 3.10 --python 3.14
